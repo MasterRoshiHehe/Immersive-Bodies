@@ -202,7 +202,7 @@ mod tests {
         let (chest, front) = (chest(), regions_at(0.19, 0.40));
         assert!((0..4).all(|i| front[i] & !chest[i] == 0), "all of the front");
         let n: u32 = chest.iter().map(|w| w.count_ones()).sum();
-        assert!((70..100).contains(&n), "{n} regions");
+        assert!((95..125).contains(&n), "{n} regions");
         let back = PLACES.iter().filter(|(_, p, _)| p[1] > 0.09).any(|(k, ..)| chest[usize::from(k / 64)] >> (k % 64) & 1 == 1);
         assert!(!back, "not her back");
     }

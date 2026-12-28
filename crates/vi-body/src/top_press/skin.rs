@@ -60,6 +60,8 @@ const EVEN: f32 = 0.020;
 /// A small top presses her in by centimetres: under it her skin is evened out so many times as long, or she would be hollow
 /// where she is pressed the most.
 const SMOOTH: usize = 8;
+/// And bare skin so many times.
+const BARE_SMOOTH: usize = 4;
 /// Points of one breast area in one mesh.
 const MOST: usize = 8_192;
 
@@ -701,12 +703,19 @@ impl Level {
         self.even(&mut roll, self.rounds * 2, |_, v| v);
         let mut lower: Vec<f32> = cells.iter().map(|c| shape::lower(*c)).collect();
         self.even(&mut lower, self.rounds * 2, |_, v| v);
-        let most = |i: usize, way: f32| cells[i].height.map_or(way, |h| way.min(field.under(cells[i], h, edge[i])));
+        let most = |i: usize, way: f32| cells[i].height.map_or(way, |h| way.min(field.under(self.held[i], cells[i], h, edge[i], roll[i])));
         let mut way: Vec<f32> = (0..n).map(|i| {
             let way = most(i, field.level(self.held[i], cells[i], edge[i], roll[i], lower[i]));
             let (out, less) = field.spread((self.places[i].0, faces(i)), self.held[i], cells[i]);
             way * (1.0 - less) + out - field.settle(self.held[i], cells[i], to_the_wall(self.places[i].0, faces(i)).max(ease((-faces(i)[2] - 0.1) / 0.5)))
         }).collect();
+        // Bare skin is one round shape, however ragged the edge beside it. The first millimetres stay as they are: the roll
+        // is steep there.
+        let raw = way.clone();
+        self.even(&mut way, self.rounds * BARE_SMOOTH, |i, v| {
+            let away = if cells[i].height.is_none() { ease((cells[i].edge - 0.002) / 0.010) } else { 0.0 };
+            raw[i] + (v - raw[i]) * away
+        });
         // Deep under the cloth she is smooth, whatever the cloth does. Not near the edge: points at uneven ways from each
         // other would make folds of the lip there.
         let raw = way.clone();
@@ -1589,6 +1598,16 @@ mod tests {
         assert_eq!(wrong, 0);
     }
 
+    /// How far the garments of a folder (TOP_PRESS_EASES) were made to lie off her skin below the nipples.
+    #[test]
+    fn how_far_garments_lie_off_her() {
+        let Ok(dir) = std::env::var("TOP_PRESS_EASES") else { return };
+        for f in std::fs::read_dir(dir).unwrap().flatten() {
+            let ease = shape::ease_of(&garment(&std::fs::read(f.path()).unwrap()));
+            println!("EASE {} {:.1}", f.file_name().to_string_lossy(), ease.map_or(-1.0, |e| e * 1e3));
+        }
+    }
+
     /// A garment as the game has it: `file;size word`.
     fn raw(line: &str) -> Piece {
         let (file, size) = line.split_once(';').unwrap();
@@ -1656,6 +1675,8 @@ mod tests {
         (0..8).for_each(|i| base[i] = 1);
         for top in tops.split(';') {
             let mut made = garment(&std::fs::read(top).unwrap());
+            let ease = shape::ease_of(&made).filter(|_| alone.is_none());
+            println!("{} EASE {:.1}", top.rsplit('/').next().unwrap(), ease.map_or(-1.0, |e| e * 1e3));
             if let Some(size) = std::env::var("TOP_PRESS_FIT").ok().and_then(|t| t.parse().ok()).filter(|s| *s != 1.0) {
                 let small = made.sized(size);
                 let fit = super::super::fit::Fit::new(&made.points, &made.faces, size);
@@ -1680,7 +1701,7 @@ mod tests {
             let tight = std::env::var("TOP_PRESS_TIGHT").ok().and_then(|t| t.parse().ok()).unwrap_or(1.0);
             let size = std::env::var("TOP_PRESS_SIZE").ok().and_then(|t| t.parse().ok()).unwrap_or(2.1);
             let start = std::time::Instant::now();
-            let mut field = Field::solve(&cloth[0].cells, tight, size).alone(alone.is_some());
+            let mut field = Field::solve_for(&cloth[0].cells, tight, size, ease).alone(alone.is_some());
             println!("{} SOLVE {:.0} us", top.rsplit('/').next().unwrap(), start.elapsed().as_secs_f64() * 1e6);
             let lies = lies(top);
             let on = |l: &Arc<Level>, cloth: &[shape::Cloth]| on_her(l.clone(), cloth, lies.as_deref().unwrap_or(&[]), ways.as_ref());

@@ -812,6 +812,11 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             underwear::menu_open();
             reset_shower_outfit_guard(false);
         }
+        // Clothes that go on or off in our own menus are the player's doing: no shower, and nothing to put back.
+        let our_menu_open = wardrobe_studio::our_menu_open();
+        if our_menu_open {
+            reset_shower_outfit_guard(true);
+        }
         let prev_in_clothing_store =
             PREV_IN_CLOTHING_STORE.swap(cur_in_clothing_store, Ordering::AcqRel);
         if prev_in_clothing_store && !cur_in_clothing_store {
@@ -1320,6 +1325,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         // Stay 100% hands-off while showering so the game's shower script cleanly
                         // washes off makeup AND preserves the player's exact pre-shower outfit!
                         let bare_now = is_player
+                            && !our_menu_open
                             && !in_wardrobe
                             && !wardrobe_exiting
                             && !wardrobe_naked::is_committed_naked()

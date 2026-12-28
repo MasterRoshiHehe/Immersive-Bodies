@@ -1107,6 +1107,11 @@ pub(crate) fn set_in_our_refresh(v: bool) {
 static IN_WARDROBE: AtomicBool = AtomicBool::new(false);
 static ON_BODY_TAB: AtomicBool = AtomicBool::new(false);
 
+/// RaceMenu or the outfit menu is up.
+pub(crate) fn our_menu_open() -> bool {
+    race_menu::is_open()
+}
+
 pub(crate) fn wears_saved_outfit(lead: CharacterSlot, worn: &[wardrobe_naked::WornPiece]) -> bool {
     outfit_menu::wears_saved(lead, worn)
 }

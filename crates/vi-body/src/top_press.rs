@@ -19,6 +19,7 @@ pub(crate) mod shape;
 pub(crate) mod sits;
 pub(crate) mod skin;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::cloth_marks::pointer;
@@ -210,6 +211,10 @@ struct Found {
     shown: Vec<(usize, Option<f32>)>,
     /// How many points and faces each of them has: another top can come to lie at the same address.
     meshes: Vec<(usize, usize)>,
+    /// How far each of them was made to lie off her skin below the nipples ([`shape::ease_of`]).
+    eases: Vec<Option<f32>>,
+    /// Where ogc-cloth has the points of each of them, as they sit on her.
+    sat: Vec<Vec<V>>,
     /// How often this outfit was read, with breasts of this size.
     times: usize,
     /// Regions of her skin to draw although these clothes leave them out: what they covered as made and do not in the size
@@ -218,6 +223,22 @@ struct Found {
     /// How far the edges had moved since the last reading.
     moved: f32,
     took_ms: f32,
+}
+
+/// Cloth slides on her while she moves, by millimetres from one reading to the next, and her pressed skin moves it again. So
+/// each reading goes half of the way there from the last one. Cloth that is further off than this was laid anew.
+const SLIDES: f32 = 0.015;
+
+fn settle(now: &mut [V], old: &[V]) {
+    if now.len() != old.len() {
+        return;
+    }
+    for (n, o) in now.iter_mut().zip(old) {
+        let off: V = std::array::from_fn(|k| n[k] - o[k]);
+        if off.iter().map(|v| v * v).sum::<f32>() < SLIDES * SLIDES {
+            *n = std::array::from_fn(|k| o[k] + off[k] * 0.5);
+        }
+    }
 }
 
 /// `body`: her bones now and as made. `before`: what was found the last time. `hers`: she and her stand-in.
@@ -232,6 +253,7 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
     let (mut as_made, mut in_size, mut held) = (Vec::new(), Vec::new(), 0);
     let points: Vec<usize> = own.iter().map(|l| l.points).collect();
     own.extend(skin::levels(pieces, &points));
+    let same_size = |b: &Found| match (&b.now, &body) { (Some(a), Some((b, _))) => a.same_size(b), (None, None) => true, _ => false };
     let ways = body.as_ref().map(|(now, rest)| Ways::new(now, rest, &[]));
     let skin = ways.as_ref().and_then(|w| { let middle = own.iter().find(|l| l.middle)?; Some(sits::Skin::new(middle, w)?.pressed(middle, &pressed)) });
     for piece in pieces {
@@ -265,11 +287,26 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
             (Over::Skin, _) => out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0)),
             (_, None) => {}
             (_, Some(cloth)) => {
-                let sits = sits().and_then(|m| shape::look(&m).1);
+                let mut sat = sits();
+                if let Some(m) = &mut sat {
+                    let i = out.shown.len();
+                    let old = before.filter(|b| b.shown.get(i) == Some(&(at, size)) && same_size(b)).and_then(|b| b.sat.get(i));
+                    settle(&mut m.lifted, old.map_or(&[], Vec::as_slice));
+                }
+                out.sat.push(sat.as_ref().map_or_else(Vec::new, |m| m.lifted.clone()));
+                let sits = sat.and_then(|m| shape::look(&m).1);
                 out.sitting += usize::from(sits.is_some());
                 held += usize::from(!lifted.is_empty());
                 out.shown.push((at, size));
                 out.meshes.push((made.points.len(), made.faces.len()));
+                // It was made once: what was found stays.
+                let i = out.eases.len();
+                let known = before.and_then(|b| (b.shown.get(i)?.0 == at && b.meshes.get(i) == out.meshes.last()).then(|| b.eases[i]));
+                out.eases.push(known.unwrap_or_else(|| {
+                    let ease = shape::ease_of(&Mesh { points: points.clone(), faces: made.faces.clone(), ..Mesh::default() });
+                    tell_ease(piece, ease);
+                    ease
+                }));
                 as_made.push((points, made.faces.clone()));
                 in_size.push((made.points.clone(), made.faces.clone()));
                 lies.extend(body.as_ref().and_then(|(now, rest)| Some((sits::posed(&made, &Ways::new(now, rest, &sits::brought(at)))?, made.faces.clone()))));
@@ -294,8 +331,7 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
         // ogc-cloth would start over, for every way she stands. Only at first can it be wrong, while the meshes load. But
         // her pressed skin moves the cloth again, and her skin follows its edges until they stay. That ends by itself: an
         // outfit is only read so many times.
-        let same_size = match (&b.now, &body) { (Some(a), Some((b, _))) => a.same_size(b), (None, None) => true, _ => false };
-        if b.cells.is_some() && out.cells.is_some() && same_size {
+        if b.cells.is_some() && out.cells.is_some() && same_size(b) {
             out.times = b.times + 1;
             let lifted = shape::is_lifted(&b.cloth);
             let moved = if lifted && shape::is_lifted(&out.cloth) { shape::edges_moved(&b.cloth, &out.cloth) } else { 0.0 };
@@ -528,7 +564,9 @@ impl Watch {
             self.field = None;
             self.press = cells.map_or(Press::default(), |(c, tight)| {
                 let (tight, size) = (tight as f32 / 40.0, of.1 as f32 / 40.0);
-                let mut field = Field::solve(&c, tight, size).alone(of.2);
+                // The closest of them carries her. Where nothing lifts the cloth onto her she stays as she is.
+                let ease = self.found.as_ref().filter(|_| !of.2).and_then(|f| f.eases.iter().flatten().copied().reduce(f32::min));
+                let mut field = Field::solve_for(&c, tight, size, ease).alone(of.2);
                 if let Some(found) = &self.found {
                     match found.own.iter().find(|o| o.0.middle && o.0.places.len() == o.1.len()) {
                         Some((level, cells, bends)) => field.swell(level.spots_of(cells, bends)),
@@ -550,6 +588,29 @@ impl Watch {
         }
         self.press
     }
+}
+
+/// How far the tops that are worn were made to lie off her skin, by every drawable of their pieces.
+static EASES: Mutex<BTreeMap<usize, Option<f32>>> = Mutex::new(BTreeMap::new());
+
+const MOST_EASES: usize = 512;
+
+fn tell_ease(piece: &Piece, ease: Option<f32>) {
+    let of = |word: usize| std::iter::once(word).chain((0..REACH).step_by(8).filter_map(move |o| pointer(word + o))).find(|&at| drawable(at).is_some());
+    let mut eases = EASES.lock().unwrap_or_else(|e| e.into_inner());
+    if eases.len() > MOST_EASES {
+        eases.clear();
+    }
+    eases.extend(DRAWABLES.iter().map(|&w| piece[w] as usize).filter(|&w| plain(w)).filter_map(of).map(|at| (at, ease)));
+}
+
+/// For ogc-cloth, from any thread: how far the garment with this drawable was made to lie off her skin below the nipples,
+/// in millimetres and in no size but the one it was made in. Up to 12 it is tight and carries the breasts, from 15.5 on it
+/// hangs loose from them. -1: not known, or it leaves some of them bare there.
+#[unsafe(no_mangle)]
+pub extern "C" fn vi_body_top_ease(drawable: u64) -> f32 {
+    let eases = EASES.lock().unwrap_or_else(|e| e.into_inner());
+    eases.get(&(drawable as usize)).copied().flatten().map_or(-1.0, |e| e * 1e3)
 }
 
 /// For ogc-cloth: how far each point of her body mesh was moved. Null until her own mesh was found.
