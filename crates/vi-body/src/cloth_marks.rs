@@ -32,6 +32,9 @@ const NUMBERS: u64 = 0x0000_0FFF_0000_0FFF;
 const CHECK_MS: u64 = 1_000;
 /// While a search is under way.
 const SOON_MS: u64 = 150;
+/// When the cleared fronts are shown once more, counted from putting them on. The renderer draws from its own copy, and
+/// for a garment that was just loaded that copy may be made from the old words after ours were shown.
+const AGAIN_MS: [u64; 5] = [0, 1_000, 3_000, 6_000, 10_000];
 const RETRY_MS: u64 = 2_000;
 /// Worn pieces can read as fewer for a moment while they change.
 const KEEP_MS: u64 = 3_000;
@@ -215,6 +218,14 @@ impl Front {
         self.cleared = clear;
         Write::Done
     }
+
+    /// Shows our words once more, if they are still in the mesh.
+    fn show_again(&self, renderer: Renderer, base: usize) -> bool {
+        self.cleared
+            && Mesh::read(self.mesh.piece, self.mesh.geometry) == Some(self.mesh)
+            && self.mesh.words().as_ref() == Some(&self.ours)
+            && face_mesh::show(renderer, base, self.mesh.points, self.mesh.len)
+    }
 }
 
 #[derive(Default)]
@@ -232,6 +243,9 @@ struct State {
     looked: Option<Vec<usize>>,
     search: Option<(Vec<usize>, mpsc::Receiver<Vec<(Mesh, Vec<u64>)>>)>,
     fronts: Vec<Front>,
+    /// When they were taken or last cleared, and how often they were shown again since.
+    cleared_at: u64,
+    shown_again: usize,
     sample: usize,
     /// The game's own words of meshes that were left without marks, by address.
     left: HashMap<usize, (Mesh, Vec<u64>)>,
@@ -318,7 +332,14 @@ impl State {
             self.say(Status::Waiting);
             return;
         }
-        let done = self.as_left() || self.clear(base);
+        let left = self.as_left();
+        let done = left || self.clear(base);
+        if !left {
+            (self.cleared_at, self.shown_again) = (now, 0);
+        }
+        if done {
+            self.show_again(now, base);
+        }
         self.ready = if done { self.wanted.iter().map(|w| w.0).collect() } else { Vec::new() };
         self.say(match done {
             false => Status::Failed,
@@ -406,6 +427,7 @@ impl State {
             }
         }
         self.looked = Some(worn.to_vec());
+        (self.cleared_at, self.shown_again) = (self.last_tick, 0);
         let points: usize = self.fronts.iter().map(|f| f.own.chunks_exact(2).filter(|p| marked(p)).count()).sum();
         tracing::info!("vi_body [jacket front]: {} meshes with {points} points on the game's own cloth", self.fronts.len());
     }
@@ -430,6 +452,15 @@ impl State {
             self.looked = None;
         }
         done.iter().all(|d| *d == Write::Done)
+    }
+
+    /// The steps of `AGAIN_MS` that are due.
+    fn show_again(&mut self, now: u64, base: usize) {
+        let due = AGAIN_MS.iter().filter(|&&ms| now >= self.cleared_at + ms).count();
+        let Some(renderer) = self.renderer.filter(|_| due > self.shown_again && !self.fronts.is_empty()) else { return };
+        self.shown_again = due;
+        let shown = self.fronts.iter().filter(|f| f.show_again(renderer, base)).count();
+        tracing::info!("vi_body [jacket front]: shown again, {shown} of {} meshes, step {due}", self.fronts.len());
     }
 
     /// Puts the marks back into fronts that are in none of `needed`. `false` while one has to be tried again.
@@ -515,7 +546,8 @@ mod tests {
         let list = block(2);
         put(list, 0, at(models));
         put(list, 8, 1u16);
-        let drawable = block(16);
+        // As much as `find` looks through: past a shorter block it could meet the garments of other tests.
+        let drawable = block(REACH / 8);
         put(drawable, LEVELS[0], at(list));
         (at(drawable), at(points) + bones)
     }
@@ -642,6 +674,25 @@ mod tests {
         assert_eq!((s.status, read_words(jb, 200).unwrap()), (Status::Idle, own));
         // Nobody wore the other one when its turn to be given back came: never written to again.
         assert_eq!(read_words(ob, 200).unwrap(), own_other.iter().map(|w| w & NUMBERS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_cleared_front_is_shown_more_than_once() {
+        let (jacket, jb) = garment(100, 100);
+        let ((ped, _), (other, _)) = (person(&[jacket]), person(&[jacket, garment(100, 0).0]));
+        let (base, mut s) = (game(), state());
+        let shown = || SHOWN.lock().unwrap().iter().filter(|s| s.0 == jb - 0x80 - 100 * 8).count();
+        run(&mut s, base, &[(ped, true)], 100, 14_000);
+        assert_eq!((s.status, shown()), (Status::Cleared, 1 + AGAIN_MS.len()));
+        run(&mut s, base, &[(ped, true)], 14_000, 30_000);
+        assert_eq!(shown(), 1 + AGAIN_MS.len(), "then it is left in peace");
+        // Someone else puts the same jacket on: nothing to write, but it is shown again.
+        run(&mut s, base, &[(ped, true), (other, true)], 30_000, 44_000);
+        assert_eq!((s.status, shown()), (Status::Cleared, 1 + 2 * AGAIN_MS.len()));
+        // A mesh that was changed by somebody else is not touched.
+        assert!(write_words(jb, &[1, 2]));
+        run(&mut s, base, &[(ped, true), (other, true)], 44_000, 50_000);
+        assert_eq!(shown(), 1 + 2 * AGAIN_MS.len());
     }
 
     #[test]
