@@ -5,7 +5,7 @@
 //! `chest_fit` and `skin_room` only place bones, so they cannot keep a top behind cloth that is not on the bones. Points
 //! without these marks, such as the sleeves of the same jacket, follow their bones. So while a jacket is worn over a top
 //! the marks are taken out of the mesh in the game's memory, and they are put back when it is not. That goes for the
-//! played person and for the stand-in the wardrobe shows; both can wear the same mesh.
+//! played person only: while the wardrobe shows a stand-in, the game's own words stay in.
 //!
 //! How the game lays out a drawable is from vicerpf's docs/FORMAT.md (MIT) and JUNKYARD's part.py (GPL-3), how a person
 //! leads to the pieces from Modmee (GPL-3). `face_mesh` has the rules for writing to a mesh; they are the same here.
@@ -287,15 +287,21 @@ pub fn tick(now: u64) {
 }
 
 impl State {
-    fn step(&mut self, now: u64, base: usize, (player, people): &Target, busy: bool) {
-        let any = people.iter().any(|p| p.1);
+    fn step(&mut self, now: u64, base: usize, &(player, ref people): &Target, busy: bool) {
+        let any = people.iter().any(|p| p.1 && Some(p.0) == player);
         if self.quiet(now, player.unwrap_or(0), busy) {
             self.say(if any { Status::Waiting } else { Status::Idle });
             return;
         }
         // Whoever is gone is left at once, whoever only took something off a little later.
         self.wanted.retain(|w| people.iter().any(|p| p.0 == w.0) && now - w.1 < KEEP_MS);
-        for &(ped, _) in people.iter().filter(|p| p.1) {
+        // The stand-in of the wardrobe or a shop: without its marks a front hangs flat on her, seen in the game with every
+        // bone in place. Why is not known. She can wear the same mesh as the player, who is out of sight meanwhile.
+        let stand_in = people.iter().any(|p| Some(p.0) != player);
+        if stand_in {
+            self.wanted.clear();
+        }
+        for &(ped, _) in people.iter().filter(|p| p.1 && !stand_in) {
             match self.wanted.iter_mut().find(|w| w.0 == ped) {
                 Some(w) => w.1 = now,
                 None => {
@@ -306,7 +312,8 @@ impl State {
         }
         self.ready.retain(|ped| self.wanted.iter().any(|w| w.0 == *ped));
         let want = !self.wanted.is_empty();
-        if player.is_none() || now < self.next_check || (!want && self.fronts.is_empty() && self.status == Status::Idle) {
+        let idle = !want && self.fronts.is_empty() && self.left.is_empty() && self.status == Status::Idle;
+        if player.is_none() || now < self.next_check || idle {
             return;
         }
         self.next_check = now + CHECK_MS;
@@ -320,6 +327,10 @@ impl State {
         worn.dedup();
         let shown: Vec<usize> = people.iter().flat_map(|p| pieces(p.0)).collect();
         self.drop_unworn(&shown);
+        if !want {
+            // One that was taken off without its marks can still be in memory, and someone puts it on.
+            self.recall(&shown);
+        }
         let given_back = self.give_back(base, &worn);
         if !want {
             if given_back {
@@ -419,13 +430,7 @@ impl State {
                 self.fronts.push(Front { mesh, own, ours, cleared: false });
             }
         }
-        // Meshes that are worn again and still without marks.
-        for (_, (mesh, own)) in self.left.extract_if(|_, (m, _)| worn.contains(&m.piece)) {
-            let ours: Vec<u64> = own.iter().map(|w| w & NUMBERS).collect();
-            if Mesh::read(mesh.piece, mesh.geometry) == Some(mesh) && mesh.words().as_ref() == Some(&ours) {
-                self.fronts.push(Front { mesh, own, ours, cleared: true });
-            }
-        }
+        self.recall(worn);
         self.looked = Some(worn.to_vec());
         (self.cleared_at, self.shown_again) = (self.last_tick, 0);
         let points: usize = self.fronts.iter().map(|f| f.own.chunks_exact(2).filter(|p| marked(p)).count()).sum();
@@ -440,6 +445,16 @@ impl State {
         self.sample = (self.sample + 1) % self.fronts.len();
         let f = &self.fronts[self.sample];
         Mesh::read(f.mesh.piece, f.mesh.geometry) == Some(f.mesh) && f.mesh.words().as_ref() == Some(&f.ours)
+    }
+
+    /// Meshes that are worn again and still without marks.
+    fn recall(&mut self, worn: &[usize]) {
+        for (_, (mesh, own)) in self.left.extract_if(|_, (m, _)| worn.contains(&m.piece)) {
+            let ours: Vec<u64> = own.iter().map(|w| w & NUMBERS).collect();
+            if Mesh::read(mesh.piece, mesh.geometry) == Some(mesh) && mesh.words().as_ref() == Some(&ours) {
+                self.fronts.push(Front { mesh, own, ours, cleared: true });
+            }
+        }
     }
 
     /// Takes the marks out. `false` where a mesh could not be changed or is not as it was left.
@@ -652,46 +667,59 @@ mod tests {
     }
 
     #[test]
-    fn the_stand_in_is_looked_after_too() {
-        let ((jacket, jb), (other, ob)) = (garment(100, 100), garment(100, 100));
-        let ((player, _), (stand_in, _), (next, _)) = (person(&[jacket]), person(&[jacket]), person(&[other]));
-        let (own, own_other) = (read_words(jb, 200).unwrap(), read_words(ob, 200).unwrap());
+    fn a_stand_in_keeps_the_games_own_cloth() {
+        let (jacket, jb) = garment(100, 100);
+        let ((player, _), (stand_in, _)) = (person(&[jacket]), person(&[jacket]));
+        let own = read_words(jb, 200).unwrap();
         let (base, mut s) = (game(), state());
-        // Only the stand-in has a top under it; the player wears the same jacket on its own.
-        run(&mut s, base, &[(player, false), (stand_in, true)], 100, 1_500);
-        assert_eq!((s.status, marks(jb, 100), s.ready.clone()), (Status::Cleared, 0, vec![stand_in]));
-        // The next outfit is shown: the first front is given back, the second one is ready within half a second.
-        run(&mut s, base, &[(player, false), (stand_in, false), (next, true)], 1_500, 2_000);
-        assert_eq!((marks(ob, 100), s.ready.contains(&next)), (0, true));
-        run(&mut s, base, &[(player, false), (stand_in, false), (next, true)], 2_000, 6_500);
-        assert_eq!((s.status, read_words(jb, 200).unwrap(), marks(ob, 100)), (Status::Cleared, own.clone(), 0));
-        // Both with a top, then the stand-in is gone: the player's front stays on the bones.
-        run(&mut s, base, &[(player, true), (stand_in, true)], 6_500, 9_000);
-        assert_eq!((marks(jb, 100), s.ready.len()), (0, 2));
-        run(&mut s, base, &[(player, true)], 9_000, 14_000);
+        run(&mut s, base, &[(player, false), (stand_in, true)], 100, 5_000);
+        assert_eq!((s.status, read_words(jb, 200).unwrap(), s.ready.len()), (Status::Idle, own.clone(), 0));
+        // She puts it on and leaves the wardrobe.
+        run(&mut s, base, &[(player, true)], 5_000, 8_000);
         assert_eq!((s.status, marks(jb, 100), s.ready.clone()), (Status::Cleared, 0, vec![player]));
-        run(&mut s, base, &[(player, false)], 14_000, 19_000);
+        // Back in the wardrobe the stand-in wears the same mesh: the marks are back within a second or so.
+        run(&mut s, base, &[(player, true), (stand_in, true)], 8_000, 9_200);
+        assert_eq!((s.status, read_words(jb, 200).unwrap(), s.ready.len()), (Status::Idle, own.clone(), 0));
+        run(&mut s, base, &[(player, true)], 9_200, 12_000);
+        assert_eq!((s.status, marks(jb, 100)), (Status::Cleared, 0));
+        run(&mut s, base, &[(player, false)], 12_000, 17_000);
         assert_eq!((s.status, read_words(jb, 200).unwrap()), (Status::Idle, own));
-        // Nobody wore the other one when its turn to be given back came: never written to again.
-        assert_eq!(read_words(ob, 200).unwrap(), own_other.iter().map(|w| w & NUMBERS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_jacket_taken_off_gets_its_cloth_back_when_the_stand_in_shows_it() {
+        let (jacket, jb) = garment(100, 100);
+        let ((player, count), (stand_in, _)) = (person(&[garment(100, 0).0, jacket]), person(&[jacket]));
+        let own = read_words(jb, 200).unwrap();
+        let (base, mut s) = (game(), state());
+        run(&mut s, base, &[(player, true)], 100, 3_000);
+        assert_eq!((s.status, marks(jb, 100)), (Status::Cleared, 0));
+        unsafe { (count as *mut u32).write(1) };
+        run(&mut s, base, &[(player, false)], 3_000, 9_000);
+        assert_eq!((s.status, marks(jb, 100)), (Status::Idle, 0), "nobody wears it, so nobody touches it");
+        run(&mut s, base, &[(player, false), (stand_in, true)], 9_000, 10_200);
+        assert_eq!((s.status, read_words(jb, 200).unwrap()), (Status::Idle, own));
     }
 
     #[test]
     fn a_cleared_front_is_shown_more_than_once() {
         let (jacket, jb) = garment(100, 100);
-        let ((ped, _), (other, _)) = (person(&[jacket]), person(&[jacket, garment(100, 0).0]));
+        let (ped, count) = person(&[jacket, garment(100, 0).0]);
+        let show = |n: u32| unsafe { (count as *mut u32).write(n) };
+        show(1);
         let (base, mut s) = (game(), state());
         let shown = || SHOWN.lock().unwrap().iter().filter(|s| s.0 == jb - 0x80 - 100 * 8).count();
         run(&mut s, base, &[(ped, true)], 100, 14_000);
         assert_eq!((s.status, shown()), (Status::Cleared, 1 + AGAIN_MS.len()));
         run(&mut s, base, &[(ped, true)], 14_000, 30_000);
         assert_eq!(shown(), 1 + AGAIN_MS.len(), "then it is left in peace");
-        // Someone else puts the same jacket on: nothing to write, but it is shown again.
-        run(&mut s, base, &[(ped, true), (other, true)], 30_000, 44_000);
+        // One more piece is put on: nothing to write, but the jacket may be a new one to the renderer.
+        show(2);
+        run(&mut s, base, &[(ped, true)], 30_000, 44_000);
         assert_eq!((s.status, shown()), (Status::Cleared, 1 + 2 * AGAIN_MS.len()));
         // A mesh that was changed by somebody else is not touched.
         assert!(write_words(jb, &[1, 2]));
-        run(&mut s, base, &[(ped, true), (other, true)], 44_000, 50_000);
+        run(&mut s, base, &[(ped, true)], 44_000, 50_000);
         assert_eq!(shown(), 1 + 2 * AGAIN_MS.len());
     }
 
