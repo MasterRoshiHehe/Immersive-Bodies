@@ -43,31 +43,33 @@ const SPRING_TAGS: [u32; 4] = [
 ];
 
 /// Garment bones, the spring they lie over and their share of its swing (Modmee's `cf_follow`).
+/// The shares over the breasts are fitted offline to 197 of the game's women's tops: how much of the swing the skin
+/// under each bone takes. A bra that takes all of it moves further than the skin it lies on.
 const FOLLOWERS: [(u32, usize, f32); 36] = [
-    (joaat32("GM_BRA_L_Strap01_C"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast01_C"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast02_C"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast02_I"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast02_O"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast03_C"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast03_I"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast03_O"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast04_C"), 0, 1.0),
-    (joaat32("GM_BRA_L_Breast04_I"), 0, 1.0),
-    (joaat32("GM_BRA_R_Strap01_C"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast01_C"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast02_C"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast02_I"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast02_O"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast03_C"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast03_I"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast03_O"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast04_C"), 1, 1.0),
-    (joaat32("GM_BRA_R_Breast04_I"), 1, 1.0),
-    (joaat32("GM_U01_C_Spine4_LF"), 0, 0.6),
-    (joaat32("GM_U01_C_Spine5_LF"), 0, 0.6),
-    (joaat32("GM_U01_C_Spine4_RF"), 1, 0.6),
-    (joaat32("GM_U01_C_Spine5_RF"), 1, 0.6),
+    (joaat32("GM_BRA_L_Strap01_C"), 0, 0.05),
+    (joaat32("GM_BRA_L_Breast01_C"), 0, 0.61),
+    (joaat32("GM_BRA_L_Breast02_C"), 0, 0.63),
+    (joaat32("GM_BRA_L_Breast02_I"), 0, 0.28),
+    (joaat32("GM_BRA_L_Breast02_O"), 0, 0.44),
+    (joaat32("GM_BRA_L_Breast03_C"), 0, 0.50),
+    (joaat32("GM_BRA_L_Breast03_I"), 0, 0.47),
+    (joaat32("GM_BRA_L_Breast03_O"), 0, 0.46),
+    (joaat32("GM_BRA_L_Breast04_C"), 0, 0.24),
+    (joaat32("GM_BRA_L_Breast04_I"), 0, 0.21),
+    (joaat32("GM_BRA_R_Strap01_C"), 1, 0.05),
+    (joaat32("GM_BRA_R_Breast01_C"), 1, 0.61),
+    (joaat32("GM_BRA_R_Breast02_C"), 1, 0.63),
+    (joaat32("GM_BRA_R_Breast02_I"), 1, 0.28),
+    (joaat32("GM_BRA_R_Breast02_O"), 1, 0.44),
+    (joaat32("GM_BRA_R_Breast03_C"), 1, 0.50),
+    (joaat32("GM_BRA_R_Breast03_I"), 1, 0.47),
+    (joaat32("GM_BRA_R_Breast03_O"), 1, 0.46),
+    (joaat32("GM_BRA_R_Breast04_C"), 1, 0.24),
+    (joaat32("GM_BRA_R_Breast04_I"), 1, 0.21),
+    (joaat32("GM_U01_C_Spine4_LF"), 0, 0.64),
+    (joaat32("GM_U01_C_Spine3_LF"), 0, 0.12),
+    (joaat32("GM_U01_C_Spine4_RF"), 1, 0.64),
+    (joaat32("GM_U01_C_Spine3_RF"), 1, 0.12),
     (joaat32("GM_L01_L_ThighButt_CB"), 2, 1.0),
     (joaat32("GM_U01_L_ThighButt_CB"), 2, 1.0),
     (joaat32("GM_L01_C_Pelvis_LB"), 2, 0.6),
@@ -622,6 +624,11 @@ mod tests {
         tags.sort_unstable();
         tags.dedup();
         assert_eq!(tags.len(), FOLLOWERS.len());
+        // Left and right take the same share, and clothes never swing further than the body.
+        let shares = |spring: usize| FOLLOWERS.iter().filter(|f| f.1 == spring).map(|f| f.2).collect::<Vec<_>>();
+        assert_eq!(shares(0), shares(1));
+        assert_eq!(shares(2), shares(3));
+        assert!(FOLLOWERS.iter().all(|f| f.2 > 0.0 && f.2 <= 1.0));
     }
 
     #[test]
@@ -641,7 +648,7 @@ mod tests {
             peak = peak.max(got);
             assert!(got <= MAX_OFF);
             let off = dist(f.object(2), rest);
-            assert!((dist(f.object(8), shirt) - off * 0.6).abs() < 1e-5, "the shirt takes its share");
+            assert!((dist(f.object(8), shirt) - off * 0.64).abs() < 1e-5, "the shirt takes its share");
             assert!((dist(f.object(4), f.object(2)) - 0.05).abs() < 1e-5, "children move along");
             assert_eq!(f.object(9), arm, "nothing else moves");
         }

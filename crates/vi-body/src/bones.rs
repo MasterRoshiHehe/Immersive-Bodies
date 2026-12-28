@@ -289,6 +289,8 @@ struct TrackedSkel {
     gm_thigh_scale: f32,
     gm_calf_scale: f32,
     gm_shoulder_push: f32,
+    /// Breast bone scale past 100% that the clothes have to follow.
+    gm_breast_grow: f32,
     penis_idx: [i32; 6],
     scrotum_idx: [i32; 3],
     breast_idx: [i32; 2],
@@ -309,7 +311,54 @@ struct TrackedSkel {
     gm_thigh_idx: [i32; 14],
     gm_calf_idx: [i32; 16],
     gm_shoulder_idx: [i32; 9],
+    gm_breast_idx: [i32; BREAST_FOLLOW.len()],
 }
+
+/// Smallest and largest breast bone scale that is applied.
+const BREAST_SCALE: (f32, f32) = (0.55, 2.20);
+
+/// Where a bone of the clothes over the chest goes when the breast bones grow by 100%: metres in the space of its
+/// parent spine bone (x up the spine, y forward, z to her left). It grows in step with the breast bone slider.
+///
+/// Fitted offline to the game's own files: 197 women's tops against Lucia's skin, each skin point that a top covers
+/// but does not hide has to stay under the cloth. The skin moves up to 48 mm forward at 200%, and it is these
+/// bones, not the breast bones, that most tops hang on.
+const BREAST_FOLLOW: [(u32, [f32; 3]); 34] = [
+    (0x0808_83DC, [-0.0050, 0.0187, 0.0000]), // between the breasts, higher up
+    (joaat32("GM_BRA_L_Breast01_C"), [-0.0474, 0.0354, 0.0155]),
+    (joaat32("GM_BRA_L_Breast02_C"), [-0.0257, 0.0511, 0.0272]),
+    (joaat32("GM_BRA_L_Breast02_I"), [-0.0135, 0.0253, -0.0135]),
+    (joaat32("GM_BRA_L_Breast02_O"), [-0.0154, -0.0010, 0.0419]),
+    (joaat32("GM_BRA_L_Breast03_C"), [0.0060, 0.0400, 0.0213]),
+    (joaat32("GM_BRA_L_Breast03_I"), [-0.0026, 0.0425, -0.0084]),
+    (joaat32("GM_BRA_L_Breast03_O"), [0.0035, 0.0173, 0.0405]),
+    (joaat32("GM_BRA_L_Breast04_C"), [0.0152, 0.0148, 0.0087]),
+    (joaat32("GM_BRA_L_Breast04_I"), [0.0122, 0.0136, -0.0037]),
+    (joaat32("GM_BRA_L_Strap01_C"), [0.0070, 0.0019, 0.0016]),
+    (joaat32("GM_U01_C_Spine3_CF"), [-0.0262, 0.0110, 0.0000]),
+    (joaat32("GM_U01_C_Spine3_L"), [-0.0014, -0.0085, 0.0345]),
+    (joaat32("GM_U01_C_Spine3_LF"), [-0.0268, -0.0124, -0.0097]),
+    (joaat32("GM_U01_C_Spine4_CF"), [0.0020, 0.0207, 0.0000]),
+    (joaat32("GM_U01_C_Spine4_LF"), [-0.0441, 0.0574, 0.0405]),
+    (joaat32("GM_U01_C_Spine5_CF"), [-0.0019, 0.0005, 0.0000]),
+    (joaat32("GM_U01_C_Spine5_LF"), [0.0019, 0.0108, 0.0056]),
+    (0xF3B0_FE98, [0.0015, -0.0037, 0.0021]), // at the outside of the left breast
+    (joaat32("GM_BRA_R_Breast01_C"), [-0.0474, 0.0354, -0.0155]),
+    (joaat32("GM_BRA_R_Breast02_C"), [-0.0257, 0.0511, -0.0272]),
+    (joaat32("GM_BRA_R_Breast02_I"), [-0.0135, 0.0253, 0.0135]),
+    (joaat32("GM_BRA_R_Breast02_O"), [-0.0154, -0.0010, -0.0419]),
+    (joaat32("GM_BRA_R_Breast03_C"), [0.0060, 0.0400, -0.0213]),
+    (joaat32("GM_BRA_R_Breast03_I"), [-0.0026, 0.0425, 0.0084]),
+    (joaat32("GM_BRA_R_Breast03_O"), [0.0035, 0.0173, -0.0405]),
+    (joaat32("GM_BRA_R_Breast04_C"), [0.0152, 0.0148, -0.0087]),
+    (joaat32("GM_BRA_R_Breast04_I"), [0.0122, 0.0136, 0.0037]),
+    (joaat32("GM_BRA_R_Strap01_C"), [0.0070, 0.0019, -0.0016]),
+    (joaat32("GM_U01_C_Spine3_R"), [-0.0014, -0.0085, -0.0345]),
+    (joaat32("GM_U01_C_Spine3_RF"), [-0.0268, -0.0124, 0.0097]),
+    (joaat32("GM_U01_C_Spine4_RF"), [-0.0441, 0.0574, -0.0405]),
+    (joaat32("GM_U01_C_Spine5_RF"), [0.0019, 0.0108, -0.0056]),
+    (0xEB83_B360, [0.0015, -0.0037, -0.0021]), // at the outside of the right breast
+];
 
 /// Shoulders and neckline. Clothes have no such helper bones on the sleeves.
 const GM_SHOULDER_TAGS: [u32; 9] = [
@@ -329,6 +378,24 @@ static ORIG_SKEL_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static HAS_ACTIVE_BONES: AtomicBool = AtomicBool::new(false);
 static TRACKED: Mutex<Vec<TrackedSkel>> = Mutex::new(Vec::new());
 
+/// How far the clothes follow the breast bones, as breast bone scale past 100%. Smaller breast bones leave the clothes
+/// where they are, and so does "clothes follow the body" switched off.
+fn breast_grow(is_male: bool, bones: &BoneSculpt, refit: &GarmentRefitConfig) -> f32 {
+    if is_male || !refit.enabled {
+        return 0.0;
+    }
+    let grow = bones.breast_bone_scale.clamp(BREAST_SCALE.0, BREAST_SCALE.1) - 1.0;
+    if grow > 0.005 { grow } else { 0.0 }
+}
+
+/// New place of a clothing bone in the space of its spine bone. `None` for a bone that holds no place yet.
+fn breast_follow(rest: [f32; 3], dir: [f32; 3], grow: f32) -> Option<[f32; 3]> {
+    if rest.iter().map(|v| v * v).sum::<f32>() < 0.015 * 0.015 {
+        return None;
+    }
+    Some(std::array::from_fn(|i| rest[i] + dir[i] * grow))
+}
+
 /// Computes per-zone `GM_*` garment-surface radial outward offset in meters (NOT uniform scale!).
 /// Surface helper bones (`GM_U01_*`, `GM_L01_*`) sit on the body surface relative to their parent
 /// spine/pelvis/thigh bone — translating them radially outward along their parent-relative offset
@@ -338,6 +405,8 @@ pub fn garment_zone_offsets_m(preset: &BodyPreset, refit: &GarmentRefitConfig) -
     garment_zone_offsets_m_with(preset, refit, [0.0; 6])
 }
 
+/// The breast bone slider is not in here: `BREAST_FOLLOW` moves the clothes for that, bone by bone.
+///
 /// Same as `garment_zone_offsets_m`, plus a per-ped `extra` push in metres (per-piece fixes from
 /// `garment_fixes.json`, player and wardrobe stand-in only). Each zone keeps its own clamp.
 pub fn garment_zone_offsets_m_with(preset: &BodyPreset, refit: &GarmentRefitConfig, extra: [f32; 6]) -> [f32; 6] {
@@ -355,7 +424,6 @@ pub fn garment_zone_offsets_m_with(preset: &BodyPreset, refit: &GarmentRefitConf
         + uncapped_excess("gcweightchest") * 0.006
         + uncapped_excess("gcmusclechest") * 0.008
         + uncapped_excess("gcmuscleback") * 0.008
-        + (preset.bones.breast_bone_scale - 1.0).max(0.0) * 0.024
         + refit.chest_push.clamp(0.0, 1.0) * 0.012
         + extra[0])
         .clamp(0.0, 0.025);
@@ -433,6 +501,8 @@ pub fn refresh_tracked_skeletons(
         let mut gm_thigh_idx = [-1i32; 14];
         let mut gm_calf_idx = [-1i32; 16];
         let mut gm_shoulder_idx = [-1i32; 9];
+        let mut gm_breast_idx = [-1i32; BREAST_FOLLOW.len()];
+        let gm_breast_grow = breast_grow(is_male, &bones, refit);
 
         if is_male {
             for (i, &tag) in PENIS_CHAIN_TAGS.iter().enumerate() {
@@ -480,6 +550,11 @@ pub fn refresh_tracked_skeletons(
         for (i, &tag) in CALF_CHILD_R_TAGS.iter().enumerate() {
             calf_child_r_idx[i] = bone_index_from_tag(skel, tag).unwrap_or(-1);
         }
+        if gm_breast_grow > 0.0 {
+            for (i, &(tag, _)) in BREAST_FOLLOW.iter().enumerate() {
+                gm_breast_idx[i] = bone_index_from_tag(skel, tag).unwrap_or(-1);
+            }
+        }
         if gm_active {
             for (i, &tag) in GM_CHEST_TAGS.iter().enumerate() {
                 gm_chest_idx[i] = bone_index_from_tag(skel, tag).unwrap_or(-1);
@@ -511,6 +586,7 @@ pub fn refresh_tracked_skeletons(
             gm_thigh_scale: gm[3],
             gm_calf_scale: gm[4],
             gm_shoulder_push: gm[5],
+            gm_breast_grow,
             penis_idx,
             scrotum_idx,
             breast_idx,
@@ -531,6 +607,7 @@ pub fn refresh_tracked_skeletons(
             gm_thigh_idx,
             gm_calf_idx,
             gm_shoulder_idx,
+            gm_breast_idx,
         });
     }
     let any = !next.is_empty();
@@ -711,7 +788,39 @@ unsafe fn push_gm_bone_radially(
     // Only away from the line of the parent bone (its x axis), not along it.
     across: bool,
 ) {
-    if bone_idx < 0 || bone_idx >= total_bones || push_m.abs() < 1e-4 {
+    if push_m.abs() < 1e-4 {
+        return;
+    }
+    unsafe {
+        move_gm_bone(
+            pose_buf, obj_base, remap_base, total_bones, active_slots,
+            part0_count, part0_parents, extra_parents, bone_idx, |t| {
+                let along = if across { 0.0 } else { t[0] };
+                let len = (along * along + t[1] * t[1] + t[2] * t[2]).sqrt();
+                if len < 0.015 {
+                    return None;
+                }
+                let scale = ((len + push_m) / len).clamp(0.80, 1.35);
+                Some([if across { t[0] } else { t[0] * scale }, t[1] * scale, t[2] * scale])
+            },
+        );
+    }
+}
+
+/// Gives a `GM_*` bone a new place in the space of its parent, and brings its object transform along.
+unsafe fn move_gm_bone(
+    pose_buf: usize,
+    obj_base: usize,
+    remap_base: usize,
+    total_bones: i32,
+    active_slots: i32,
+    part0_count: i32,
+    part0_parents: usize,
+    extra_parents: usize,
+    bone_idx: i32,
+    place: impl Fn([f32; 3]) -> Option<[f32; 3]>,
+) {
+    if bone_idx < 0 || bone_idx >= total_bones {
         return;
     }
     let sl = unsafe { rd::<i16>(remap_base + (bone_idx as usize) * 2) }.unwrap_or(-1);
@@ -720,13 +829,8 @@ unsafe fn push_gm_bone_radially(
     }
     let lp = pose_buf + (sl as usize) * 0x30;
     let lt_r = unsafe { rd::<[f32; 4]>(lp + 0x10) }.unwrap_or([0.0; 4]);
-    let along = if across { 0.0 } else { lt_r[0] };
-    let len = (along * along + lt_r[1] * lt_r[1] + lt_r[2] * lt_r[2]).sqrt();
-    if len < 0.015 {
-        return;
-    }
-    let scale = ((len + push_m) / len).clamp(0.80, 1.35);
-    let new_lt = [if across { lt_r[0] } else { lt_r[0] * scale }, lt_r[1] * scale, lt_r[2] * scale, lt_r[3]];
+    let Some([x, y, z]) = place([lt_r[0], lt_r[1], lt_r[2]]) else { return };
+    let new_lt = [x, y, z, lt_r[3]];
     unsafe { std::ptr::write_unaligned((lp + 0x10) as *mut [f32; 4], new_lt) };
 
     let pidx = unsafe { get_bone_parent(bone_idx, part0_count, part0_parents, extra_parents) };
@@ -842,7 +946,7 @@ unsafe fn apply_bones_to_skel(skel: usize, entry: &TrackedSkel) {
     //    Always re-propagates skinned child bones in strict parent -> child topological order at `[1,1,1]`
     //    so every vertex skinned to child bones inherits the parent's scale cleanly without compounding!
     if !entry.is_male && (b.breast_bone_scale - 1.0).abs() > 0.005 {
-        let s = b.breast_bone_scale.clamp(0.55, 2.20);
+        let s = b.breast_bone_scale.clamp(BREAST_SCALE.0, BREAST_SCALE.1);
         for &bidx in &entry.breast_idx {
             if bidx >= 0 {
                 unsafe {
@@ -1003,6 +1107,19 @@ unsafe fn apply_bones_to_skel(skel: usize, entry: &TrackedSkel) {
                         part0_count, part0_parents, extra_parents, bidx, child_r_m,
                     );
                 }
+            }
+        }
+    }
+
+    // The clothes over the chest go where the breast bones take the skin under them. Before the room below, which
+    // comes on top.
+    if entry.gm_breast_grow > 0.0 {
+        for (&bidx, (_, dir)) in entry.gm_breast_idx.iter().zip(&BREAST_FOLLOW) {
+            unsafe {
+                move_gm_bone(
+                    pose_buf, obj_base, remap_base, total_bones, active_slots,
+                    part0_count, part0_parents, extra_parents, bidx, |t| breast_follow(t, *dir, entry.gm_breast_grow),
+                );
             }
         }
     }
@@ -1475,6 +1592,93 @@ mod tests {
             assert!(more[zone] > normal[zone] + 0.002 && more[zone] < 0.025, "{zone}: {more:?}");
         }
         assert_eq!(more[2], normal[2]);
+    }
+
+    #[test]
+    fn clothes_follow_bigger_breast_bones_only() {
+        let refit = GarmentRefitConfig { enabled: true, ..Default::default() };
+        let mut b = BodyPreset::stock("x", body_core::BodyGender::Female).bones;
+        for (scale, grow) in [(0.6, 0.0), (1.0, 0.0), (1.5, 0.5), (1.9, 0.9), (2.0, 1.0), (9.0, 1.2)] {
+            b.breast_bone_scale = scale;
+            assert!((breast_grow(false, &b, &refit) - grow).abs() < 1e-5, "{scale}");
+            assert_eq!(breast_grow(true, &b, &refit), 0.0, "never for him");
+            assert_eq!(breast_grow(false, &b, &GarmentRefitConfig { enabled: false, ..Default::default() }), 0.0);
+        }
+        // The old way, one push for the whole chest, must not come on top.
+        let mut p = BodyPreset::stock("x", body_core::BodyGender::Female);
+        let normal = garment_zone_offsets_m(&p, &refit);
+        p.bones.breast_bone_scale = 2.0;
+        assert_eq!(garment_zone_offsets_m(&p, &refit), normal);
+    }
+
+    #[test]
+    fn breast_follow_table_is_the_same_left_and_right() {
+        let find = |name: &str| BREAST_FOLLOW.iter().find(|(t, _)| *t == joaat32(name)).map(|(_, d)| *d);
+        for (l, r) in [
+            ("GM_U01_C_Spine3_L", "GM_U01_C_Spine3_R"),
+            ("GM_U01_C_Spine3_LF", "GM_U01_C_Spine3_RF"),
+            ("GM_U01_C_Spine4_LF", "GM_U01_C_Spine4_RF"),
+            ("GM_U01_C_Spine5_LF", "GM_U01_C_Spine5_RF"),
+            ("GM_BRA_L_Breast01_C", "GM_BRA_R_Breast01_C"),
+            ("GM_BRA_L_Breast02_C", "GM_BRA_R_Breast02_C"),
+            ("GM_BRA_L_Breast02_I", "GM_BRA_R_Breast02_I"),
+            ("GM_BRA_L_Breast02_O", "GM_BRA_R_Breast02_O"),
+            ("GM_BRA_L_Breast03_C", "GM_BRA_R_Breast03_C"),
+            ("GM_BRA_L_Breast03_I", "GM_BRA_R_Breast03_I"),
+            ("GM_BRA_L_Breast03_O", "GM_BRA_R_Breast03_O"),
+            ("GM_BRA_L_Breast04_C", "GM_BRA_R_Breast04_C"),
+            ("GM_BRA_L_Breast04_I", "GM_BRA_R_Breast04_I"),
+            ("GM_BRA_L_Strap01_C", "GM_BRA_R_Strap01_C"),
+        ] {
+            let (a, b) = (find(l).expect(l), find(r).expect(r));
+            assert_eq!([a[0], a[1], -a[2]], b, "{l}");
+        }
+        let mut tags: Vec<u32> = BREAST_FOLLOW.iter().map(|f| f.0).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(tags.len(), BREAST_FOLLOW.len());
+        assert!(BREAST_FOLLOW.iter().flat_map(|f| f.1).all(|v| v.abs() < 0.07));
+    }
+
+    #[test]
+    fn a_clothing_bone_moves_in_the_space_of_its_spine_bone() {
+        // Root, spine bone turned a quarter about z, clothing bone, one bone beside it.
+        const N: usize = 4;
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        let parents: [i16; N] = [-1, 0, 1, 1];
+        let mut buf = vec![0f32; N * 24 + 12 + N];
+        let pose = buf.as_mut_ptr() as usize;
+        let (obj, remap) = (pose + N * 0x30 + 0x30, pose + N * 0x60 + 0x30);
+        let rest = [0.027f32, 0.165, 0.087];
+        unsafe {
+            for i in 0..N {
+                ((remap + i * 2) as *mut i16).write(i as i16);
+            }
+            ((pose + 2 * 0x30 + 0x10) as *mut [f32; 3]).write(rest);
+            ((pose + 2 * 0x30 + 0x20) as *mut [f32; 3]).write([1.0; 3]);
+            ((obj + 0x30) as *mut [f32; 4]).write([0.0, 0.0, q, q]);
+            ((obj + 0x30 + 0x10) as *mut [f32; 3]).write([1.0, 2.0, 3.0]);
+            ((obj + 0x30 + 0x20) as *mut [f32; 3]).write([1.0; 3]);
+        }
+        let dir = BREAST_FOLLOW.iter().find(|f| f.0 == joaat32("GM_U01_C_Spine4_LF")).unwrap().1;
+        let n = N as i32;
+        let go = |bone: i32| unsafe {
+            move_gm_bone(pose, obj, remap, n, n, n, parents.as_ptr() as usize, 0, bone, |t| breast_follow(t, dir, 0.9))
+        };
+        go(2);
+        go(3); // holds no place yet, so it stays
+        go(-1); // not on this skeleton
+        let read = |at: usize| unsafe { ((at + 0x10) as *const [f32; 3]).read_unaligned() };
+        let want: [f32; 3] = std::array::from_fn(|i| rest[i] + dir[i] * 0.9);
+        let got = read(pose + 2 * 0x30);
+        // A quarter turn about z: x goes to y, y goes to -x.
+        let placed = read(obj + 2 * 0x30);
+        let expect = [1.0 - want[1], 2.0 + want[0], 3.0 + want[2]];
+        for i in 0..3 {
+            assert!((got[i] - want[i]).abs() < 1e-6, "{got:?}");
+            assert!((placed[i] - expect[i]).abs() < 1e-5, "{placed:?} {expect:?}");
+        }
+        assert_eq!(read(pose + 3 * 0x30), [0.0; 3]);
     }
 
     #[test]

@@ -1353,7 +1353,7 @@ fn next_breast_share(now: f32) -> f32 {
     if tenths > 10.0 { 0.0 } else { tenths / 10.0 }
 }
 
-fn preset_display_name_for_slug(slug: &str) -> String {
+pub(crate) fn preset_display_name_for_slug(slug: &str) -> String {
     if slug.is_empty() {
         return "Vanilla Stock".to_owned();
     }
@@ -1694,7 +1694,7 @@ fn open_window_for_target(now_ms: u64, own_body: bool, page: Page) {
 ///   `npc_overrides` whenever Tier 4 is active so independent Face Presets stay merged and future
 ///   Wardrobe Body Studio changes are never shadowed).
 /// - All other NPCs -> `obody.json` (`npc_model_assignments`) + live `(ped, handle)` override.
-fn commit_target_preset(target: &TargetedPed, chosen: Option<String>) -> Result<(), String> {
+pub(crate) fn commit_target_preset(target: &TargetedPed, chosen: Option<String>) -> Result<(), String> {
     let key = (target.ped, target.handle);
     state::save_preset_for_target(target.story_slot, target.model_key, chosen.clone())?;
     state::clear_obody_preview();
@@ -1738,6 +1738,13 @@ fn apply_and_save_selection(sess: &mut ObodySession, slug: Option<&str>) -> (&'s
             lead.map(mix_note).unwrap_or_default()
         ),
     )
+}
+
+/// Holds somebody in the street still for the race menu, as this window does for its own target. 0 lets go.
+pub(crate) fn hold_still(ped: usize) {
+    if !OPEN.load(Ordering::Acquire) && (ped == 0 || state::obody_config().hold_npc_still) {
+        HELD_NPC_PED.store(ped, Ordering::Release);
+    }
 }
 
 fn clear_workout_looks() {

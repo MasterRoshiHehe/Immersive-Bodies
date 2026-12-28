@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use body_core::CharacterSlot;
 
+use crate::body_details::SLOT_MALE_GENITALS;
 use crate::detour;
 use crate::female_skin_table;
 use crate::rva::{
@@ -45,6 +46,8 @@ const ITEM_GENITALS_DEEP_BROWN: u32 = 0xCDA1_A082;
 const ITEM_GENITALS_OLIVE_LATINA: u32 = 0x2B55_A578;
 const ITEM_GENITALS_FAIR_ASIAN: u32 = 0xF4E0_C036;
 const ITEM_FR1_PUBIC_HAIR: u32 = 0x1058_A252;
+/// The part the game itself allows for Jason, see `wardrobe_naked::whitelist_nude_token_locked`.
+const ITEM_MR1_GENITALS: u32 = 0x7D49_E472;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FemaleNudeProfile {
@@ -55,6 +58,8 @@ pub struct FemaleNudeProfile {
     pub genitals_variant: u32,
     pub pubic_hair: u32,
     pub is_mandy: bool,
+    /// Jason's own part, worn only when nothing is there yet. The women have none.
+    pub male_part: u32,
 }
 
 impl FemaleNudeProfile {
@@ -67,6 +72,21 @@ impl FemaleNudeProfile {
             genitals_variant: BASE_VARIANT,
             pubic_hair: ITEM_FR1_PUBIC_HAIR,
             is_mandy: false,
+            male_part: 0,
+        }
+    }
+
+    /// Jason needs nothing of the women: his own body is below his clothes.
+    pub const fn jason() -> Self {
+        Self {
+            nipples: 0,
+            areolas: 0,
+            stage_skin: 0,
+            genitals: 0,
+            genitals_variant: BASE_VARIANT,
+            pubic_hair: 0,
+            is_mandy: false,
+            male_part: ITEM_MR1_GENITALS,
         }
     }
 
@@ -79,6 +99,7 @@ impl FemaleNudeProfile {
             genitals_variant: BASE_VARIANT,
             pubic_hair: 0,
             is_mandy: true,
+            male_part: 0,
         }
     }
 
@@ -91,6 +112,7 @@ impl FemaleNudeProfile {
             genitals_variant: BASE_VARIANT,
             pubic_hair: 0,
             is_mandy: false,
+            male_part: 0,
         }
     }
 
@@ -104,6 +126,7 @@ impl FemaleNudeProfile {
                 genitals_variant: GENITAL_VARIANT_V2,
                 pubic_hair: 0,
                 is_mandy: false,
+                male_part: 0,
             },
             1 => Self {
                 nipples: 0x42D6_759A,
@@ -113,6 +136,7 @@ impl FemaleNudeProfile {
                 genitals_variant: GENITAL_VARIANT_V2,
                 pubic_hair: 0,
                 is_mandy: false,
+                male_part: 0,
             },
             3 => Self {
                 nipples: 0x1E03_60B1,
@@ -122,6 +146,7 @@ impl FemaleNudeProfile {
                 genitals_variant: GENITAL_VARIANT_V2,
                 pubic_hair: 0,
                 is_mandy: false,
+                male_part: 0,
             },
             _ => Self {
                 nipples: 0xC132_81A0,
@@ -131,6 +156,7 @@ impl FemaleNudeProfile {
                 genitals_variant: GENITAL_VARIANT_V4,
                 pubic_hair: 0,
                 is_mandy: false,
+                male_part: 0,
             },
         }
     }
@@ -144,7 +170,7 @@ pub fn resolve_female_nude_profile(
         Some(CharacterSlot::Mandy) => return FemaleNudeProfile::mandy(),
         Some(CharacterSlot::Vicky) => return FemaleNudeProfile::vicky(),
         Some(CharacterSlot::Lucia) => return FemaleNudeProfile::lucia(),
-        Some(CharacterSlot::Jason) => return FemaleNudeProfile::lucia(),
+        Some(CharacterSlot::Jason) => return FemaleNudeProfile::jason(),
         None => {}
     }
     for p in worn {
@@ -170,6 +196,9 @@ struct NakedNpcEntry {
 struct PendingRestore {
     ped: usize,
     handle: u32,
+    /// Everything goes back to what it was: the strip went wrong, or nothing else changes this ped. Otherwise only the
+    /// clothes do. A lead may have got another face, hair or body since (the race menu).
+    whole: bool,
     request: Option<u32>,
     matched_once: bool,
     pre_strip_worn: Vec<WornPiece>,
@@ -406,6 +435,12 @@ pub(crate) fn on_every_frame_stream() {
     IN_STREAM_PRELOAD.with(|f| f.set(false));
 }
 
+/// Whether this feature took the clothes off this ped. They count as off until they are all on again.
+pub(crate) fn is_stripped(ped: usize) -> bool {
+    let off = naked_map().lock().unwrap_or_else(|e| e.into_inner()).values().any(|e| e.ped == ped && e.request.is_some());
+    off || pending_restores().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.ped == ped)
+}
+
 pub fn toggle_label(ped: usize, handle: u32) -> &'static str {
     if let Some(label) = restore_label(ped, handle) {
         return label;
@@ -514,6 +549,14 @@ fn build_strip_steps_for_profile(
     }
     drop(ensure);
 
+    if prof.male_part != 0
+        && !cur.iter().any(|p| p.slot == SLOT_MALE_GENITALS && p.item != 0)
+        && wardrobe_naked::item_def_exists(prof.male_part)
+    {
+        steps.push(Step { item: prof.male_part, variant: BASE_VARIANT, add: true });
+        added_items.push(prof.male_part);
+    }
+
     if prof.stage_skin != 0 && !cur.iter().any(|p| p.item == prof.stage_skin) {
         if wardrobe_naked::item_def_exists(prof.stage_skin) {
             steps.push(Step {
@@ -532,13 +575,28 @@ fn build_strip_steps_for_profile(
     (steps, added_items, waiting_for_stream)
 }
 
-/// Builds the atomic restore steps to remove any nude overlays we added and put back `pre_strip_worn`.
-pub(crate) fn build_restore_steps(
+/// Parts nobody can be without. A restore of the clothes alone puts them back only where nothing is.
+const NEVER_EMPTY: [u32; 8] = [
+    crate::body_details::SLOT_HEADS,
+    crate::body_details::SLOT_EYES,
+    crate::body_details::SLOT_BODYUPPERS,
+    crate::body_details::SLOT_BODYLOWERS,
+    SLOT_BODYNIPPLES,
+    SLOT_AREOLAS,
+    SLOT_FEMALE_GENITALS,
+    SLOT_MALE_GENITALS,
+];
+
+/// Builds the atomic restore steps to remove any nude overlays we added and put back `pre_strip_worn`, or of it only the
+/// clothes if not `whole`.
+fn build_restore_steps(
     cur: &[WornPiece],
     pre_strip_worn: &[WornPiece],
     added_nude_items: &[u32],
+    whole: bool,
 ) -> Vec<Step> {
     let mut steps = Vec::new();
+    let has = |slot: u32| cur.iter().any(|c| c.slot == slot && c.item != 0 && !added_nude_items.contains(&c.item));
     for p in cur {
         if added_nude_items.contains(&p.item) && !pre_strip_worn.iter().any(|w| w.item == p.item) {
             steps.push(Step {
@@ -549,6 +607,9 @@ pub(crate) fn build_restore_steps(
         }
     }
     for orig in pre_strip_worn {
+        if !whole && !FULL_NAKED_STRIP.contains(&orig.slot) && (!NEVER_EMPTY.contains(&orig.slot) || has(orig.slot)) {
+            continue;
+        }
         if !cur.iter().any(|c| c.item == orig.item && c.slot == orig.slot
             && swatch(c.variant) == swatch(orig.variant)) {
             steps.push(Step {
@@ -622,6 +683,10 @@ impl NakedNpcEntry {
         }
         match wardrobe_naked::apply_obody_locked(self.ped, original, &steps) {
             Ok(id) => {
+                if self.story_slot == Some(CharacterSlot::Jason) {
+                    let worn = original.iter().find(|p| p.slot == SLOT_MALE_GENITALS).map_or(0, |p| p.item);
+                    tracing::info!("vi_body [obody]: Jason's own part: worn {worn:#010x}, added {added:x?}");
+                }
                 self.added_nude_items = added;
                 self.request = Some(id);
                 self.retries_left = POLLS;
@@ -630,6 +695,8 @@ impl NakedNpcEntry {
             Err(wardrobe_naked::INCOMPLETE_OUTFIT) => {
                 tracing::warn!("vi_body [obody]: incomplete strip request on ped={:#x}, waiting for wardrobe assets", self.ped);
                 crate::char_mix::queue_own_wardrobe(self.ped, now_ms);
+                // Rather without the part than not at all.
+                self.profile.male_part = 0;
                 wait_for_stream(now_ms, &mut self.retries_left, &mut self.next_retry_ms);
             }
             Err(code) => {
@@ -638,10 +705,11 @@ impl NakedNpcEntry {
         }
     }
 
-    fn into_restore(self, handle: u32, now_ms: u64) -> PendingRestore {
+    fn into_restore(self, handle: u32, whole: bool, now_ms: u64) -> PendingRestore {
         PendingRestore {
             ped: self.ped,
             handle,
+            whole,
             request: self.request,
             matched_once: false,
             pre_strip_worn: self.pre_strip_worn,
@@ -666,7 +734,7 @@ impl PendingRestore {
             return false;
         }
         self.request = None;
-        let steps = build_restore_steps(cur, &self.pre_strip_worn, &self.added_nude_items);
+        let steps = build_restore_steps(cur, &self.pre_strip_worn, &self.added_nude_items, self.whole);
         if steps.is_empty() {
             return std::mem::replace(&mut self.matched_once, true);
         }
@@ -729,8 +797,10 @@ pub fn toggle_naked_for_ped(
             // Cancel an unsubmitted strip without touching the actor.
             return Ok(ToggleResult::Cancelled);
         }
+        // Asked for before the strip was seen to be whole, it has to look after every piece.
+        let whole = entry.story_slot.is_none() || entry.retries_left > 0;
         pending_restores().lock().unwrap_or_else(|e| e.into_inner())
-            .push(entry.into_restore(handle, now_ms));
+            .push(entry.into_restore(handle, whole, now_ms));
         return Ok(ToggleResult::Restoring);
     }
 
@@ -802,7 +872,7 @@ pub fn tick(now_ms: u64) -> bool {
             if restore {
                 tracing::warn!("vi_body [obody]: incomplete strip on ped={ped:#x}, restoring original outfit");
                 pending_restores().lock().unwrap_or_else(|e| e.into_inner())
-                    .push(entry.into_restore(handle, now_ms));
+                    .push(entry.into_restore(handle, true, now_ms));
             } else {
                 tracing::warn!("vi_body [obody]: outfit changed or unavailable, cancelled strip on ped={ped:#x}");
             }
@@ -863,7 +933,7 @@ mod tests {
             ped: 1, story_slot: None, profile: FemaleNudeProfile::ambient_tier(0),
             request: Some(0x10042), pre_strip_worn: vec![HEAD, TOP],
             added_nude_items: vec![], retries_left: 0, next_retry_ms: 0,
-        }.into_restore(12, 100)
+        }.into_restore(12, true, 100)
     }
 
     #[test]
@@ -932,16 +1002,32 @@ mod tests {
         let zero = WornPiece { variant: 0, ..TOP };
         let base = WornPiece { variant: BASE_VARIANT, ..TOP };
         let wrong_slot = WornPiece { slot: HEAD.slot, ..TOP };
-        assert!(build_restore_steps(&[zero], &[base], &[]).is_empty());
-        assert_eq!(build_restore_steps(&[zero], &[TOP], &[])[0].variant, TOP.variant);
-        assert_eq!(build_restore_steps(&[TOP], &[zero], &[])[0].variant, BASE_VARIANT);
-        assert_eq!(build_restore_steps(&[wrong_slot], &[TOP], &[]).len(), 1);
+        assert!(build_restore_steps(&[zero], &[base], &[], true).is_empty());
+        assert_eq!(build_restore_steps(&[zero], &[TOP], &[], true)[0].variant, TOP.variant);
+        assert_eq!(build_restore_steps(&[TOP], &[zero], &[], true)[0].variant, BASE_VARIANT);
+        assert_eq!(build_restore_steps(&[wrong_slot], &[TOP], &[], true).len(), 1);
+    }
+
+    #[test]
+    fn a_leads_clothes_come_back_without_undoing_what_changed_meanwhile() {
+        let hair = WornPiece { item: 0x22, slot: 0x864B_03AE, ..HEAD };
+        let lowers = WornPiece { item: 0x33, slot: crate::body_details::SLOT_BODYLOWERS, ..HEAD };
+        let before = [HEAD, hair, lowers, TOP];
+        let head = WornPiece { item: 0x44, ..HEAD };
+        let other_hair = WornPiece { item: 0x55, ..hair };
+        let extra = WornPiece { item: 0x66, slot: SLOT_FEMALE_GENITALS, ..HEAD };
+        let steps = build_restore_steps(&[head, other_hair, lowers, extra], &before, &[extra.item], false);
+        let steps: Vec<_> = steps.iter().map(|s| (s.item, s.add)).collect();
+        assert_eq!(steps, [(extra.item, false), (TOP.item, true)]);
+        // A part that got lost comes back, hair that was taken off does not.
+        let steps = build_restore_steps(&[head, TOP], &before, &[], false);
+        assert_eq!(steps.iter().map(|s| s.item).collect::<Vec<_>>(), [lowers.item]);
     }
 
     #[test]
     fn exhausted_restore_stays_recoverable() {
         let mut r = PendingRestore {
-            ped: 1, handle: 12, pre_strip_worn: vec![WornPiece { item: 42, slot: 5, variant: 9 }],
+            ped: 1, handle: 12, whole: true, pre_strip_worn: vec![WornPiece { item: 42, slot: 5, variant: 9 }],
             request: None, matched_once: false,
             added_nude_items: vec![3], retries_left: 1, next_retry_ms: 0,
         };
@@ -957,11 +1043,27 @@ mod tests {
     fn restoration_waits_for_the_original_swatch() {
         let want = WornPiece { item: 5, slot: 2, variant: 4 };
         let cur = WornPiece { variant: 9, ..want };
-        let steps = build_restore_steps(&[cur], &[want], &[]);
+        let steps = build_restore_steps(&[cur], &[want], &[], true);
         assert_eq!(steps.len(), 1);
         assert!(steps[0].add);
         assert_eq!(steps[0].variant, 4);
-        assert!(build_restore_steps(&[want], &[want], &[]).is_empty());
+        assert!(build_restore_steps(&[want], &[want], &[], true).is_empty());
+    }
+
+    #[test]
+    fn jason_only_loses_clothes() {
+        let own = WornPiece { item: 0x77, slot: SLOT_MALE_GENITALS, ..HEAD };
+        let shoes = WornPiece { item: 0x88, slot: 0xD7C6_BADD, ..TOP };
+        let worn = [HEAD, own, TOP, shoes];
+        let jason = Some(CharacterSlot::Jason);
+        let profile = resolve_female_nude_profile(jason, &worn);
+        let (steps, added, waiting) = build_strip_steps_for_profile(&worn, jason, profile, &worn);
+        assert_eq!(steps.iter().map(|s| (s.item, s.add)).collect::<Vec<_>>(), [(TOP.item, false), (shoes.item, false)]);
+        assert!(added.is_empty() && !waiting);
+        let back = build_restore_steps(&[HEAD, own], &worn, &added, false);
+        assert_eq!(back.iter().map(|s| (s.item, s.add)).collect::<Vec<_>>(), [(TOP.item, true), (shoes.item, true)]);
+        // The game took his own part away with the clothes.
+        assert!(build_restore_steps(&[HEAD], &worn, &added, false).iter().any(|s| s.item == own.item && s.add));
     }
 
     #[test]
@@ -1010,7 +1112,7 @@ mod tests {
         let cur = vec![orig_body, orig_nip, added_gen];
         let added = vec![ITEM_GENITALS_DEEP_BROWN, ITEM_LUCIA_NIPPLES];
 
-        let steps = build_restore_steps(&cur, &pre, &added);
+        let steps = build_restore_steps(&cur, &pre, &added, true);
         assert_eq!(steps.len(), 2);
         // Removes added genitals (not in pre), keeps orig_nip (was in pre), re-adds orig_top.
         assert!(steps.iter().any(|s| s.item == ITEM_GENITALS_DEEP_BROWN && !s.add));

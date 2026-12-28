@@ -447,9 +447,18 @@ pub fn format_key64(key: u64) -> Option<String> {
 
 /// Lock-free check used by `rva::identify_ped` so mixing another character's body (e.g. Mandy or
 /// Vicki) onto Lucia never causes Lucia's ped to flip into `CharacterSlot::Mandy`/`Vicky`.
+/// Back on Stock, she wears the other body until her own has streamed in, so the pending restore counts too.
 #[inline]
 pub fn is_lucia_body_mixed() -> bool {
-    ACTIVE_BODY_MIX_KEYS[slot_idx(CharacterSlot::Lucia)].load(Ordering::Acquire) != 0
+    let si = slot_idx(CharacterSlot::Lucia);
+    ACTIVE_BODY_MIX_KEYS[si].load(Ordering::Acquire) != 0
+        || PENDING_STOCK_RESTORE[si].load(Ordering::Acquire) & ch_bit(MixChannel::Body) != 0
+}
+
+/// Marks a channel that goes back to Stock. Called before the new key is saved: from then on nothing else
+/// tells that the ped still wears the other character's pieces.
+fn mark_stock_restore(slot: CharacterSlot, ch: MixChannel) {
+    PENDING_STOCK_RESTORE[slot_idx(slot)].fetch_or(ch_bit(ch), Ordering::AcqRel);
 }
 
 /// Lock-free check: `true` whenever `slot` has a non-stock `Character Face` active.
@@ -784,6 +793,11 @@ pub fn has_pending_mix_apply(now_ms: u64) -> bool {
         .ok()
         .map(|st| !st.pending.is_empty())
         .unwrap_or(false)
+}
+
+/// Whether a chosen character is still being put on.
+pub(crate) fn is_putting_on() -> bool {
+    STATE.try_lock().map_or(true, |st| !st.pending.is_empty())
 }
 
 fn mix_state_path() -> std::path::PathBuf {
@@ -1664,6 +1678,11 @@ pub fn queue_apply_preset_mix(
     now_ms: u64,
 ) {
     let prev = persisted_mix(slot);
+    for (ch, new) in [(MixChannel::Face, face), (MixChannel::Hair, hair), (MixChannel::Body, body)] {
+        if prev.key_for(ch) != 0 && new.and_then(parse_hex_u64).unwrap_or(0) == 0 {
+            mark_stock_restore(slot, ch);
+        }
+    }
     set_persisted_mix_keys(slot, face, hair, body);
     let m = persisted_mix(slot);
     if prev == m {
@@ -1682,9 +1701,7 @@ pub fn queue_apply_preset_mix(
                 clear_face_skin_match_atomics(slot);
                 hair_makeup::clear_live_skin_tone_override(slot);
             }
-            if key == 0 {
-                PENDING_STOCK_RESTORE[slot_idx(slot)].fetch_or(ch_bit(ch), Ordering::AcqRel);
-            } else {
+            if key != 0 {
                 PENDING_STOCK_RESTORE[slot_idx(slot)].fetch_and(!ch_bit(ch), Ordering::AcqRel);
                 if let Some((_, opt)) = find_option_by_key(st.roster(slot.is_male()), key) {
                     if let Some(target_num) = target_lead_model_num(slot) {
@@ -1830,9 +1847,11 @@ fn put_on(st: &mut MixState, slot: CharacterSlot, ch: MixChannel, next: usize, n
         clear_face_skin_match_atomics(slot);
         hair_makeup::clear_live_skin_tone_override(slot);
     }
+    if opt.key64 == 0 && prev_key != 0 {
+        mark_stock_restore(slot, ch);
+    }
     save_mix_state_to_disk();
     if opt.key64 == 0 && prev_key != 0 {
-        PENDING_STOCK_RESTORE[slot_idx(slot)].fetch_or(ch_bit(ch), Ordering::AcqRel);
         if ch == MixChannel::Hair {
             hair_makeup::record_external_hair_piece(slot, 0, 0);
         }
@@ -1988,10 +2007,10 @@ pub fn reset_channel(slot: CharacterSlot, ch: MixChannel, now_ms: u64) {
         clear_face_skin_match_atomics(slot);
         hair_makeup::clear_live_skin_tone_override(slot);
     }
-    save_mix_state_to_disk();
     if prev_key != 0 {
-        PENDING_STOCK_RESTORE[slot_idx(slot)].fetch_or(ch_bit(ch), Ordering::AcqRel);
+        mark_stock_restore(slot, ch);
     }
+    save_mix_state_to_disk();
     if ch == MixChannel::Hair {
         hair_makeup::record_external_hair_piece(slot, 0, 0);
     }
@@ -2020,6 +2039,11 @@ pub fn reset_all_channels(slot: CharacterSlot, now_ms: u64) {
     }
     clear_face_skin_match_atomics(slot);
     hair_makeup::clear_live_skin_tone_override(slot);
+    for ch in MixChannel::ALL {
+        if prev.key_for(ch) != 0 {
+            mark_stock_restore(slot, ch);
+        }
+    }
     save_mix_state_to_disk();
     crate::body_details::set_custom_body_items(slot, 0, 0);
     if prev.hair_key != 0 {
@@ -2030,7 +2054,6 @@ pub fn reset_all_channels(slot: CharacterSlot, now_ms: u64) {
         st.pending.clear();
         for ch in MixChannel::ALL {
             if prev.key_for(ch) != 0 {
-                PENDING_STOCK_RESTORE[slot_idx(slot)].fetch_or(ch_bit(ch), Ordering::AcqRel);
                 st.pending.push_back(PendingMixApply {
                     slot,
                     channel: ch,
@@ -2772,6 +2795,20 @@ mod tests {
         loaded[2].hair_key = 0;
         let back = deserialize_mix_state(&serialize_mix_state(&loaded), initial);
         assert_eq!((back[2].face_key, back[2].hair_key), (3,0));
+    }
+
+    #[test]
+    fn lucia_stays_lucia_until_her_own_body_is_back() {
+        let si = slot_idx(CharacterSlot::Lucia);
+        assert!(!is_lucia_body_mixed());
+        ACTIVE_BODY_MIX_KEYS[si].store(9, Ordering::Release);
+        assert!(is_lucia_body_mixed());
+        mark_stock_restore(CharacterSlot::Lucia, MixChannel::Body);
+        ACTIVE_BODY_MIX_KEYS[si].store(0, Ordering::Release);
+        assert!(is_lucia_body_mixed(), "she still wears the other one");
+        PENDING_STOCK_RESTORE[si].store(ch_bit(MixChannel::Face), Ordering::Release);
+        assert!(!is_lucia_body_mixed());
+        PENDING_STOCK_RESTORE[si].store(0, Ordering::Release);
     }
 
     #[test]

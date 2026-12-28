@@ -239,8 +239,3 @@ For the complete wardrobe changes, use [BBC Mods v0.7.62](https://github.com/fxc
   copy when that one came with the mod or also stands in another place.
 - `state.rs`: `overwrite_custom_preset`, `free_preset_name`, `save_named_new_preset` with `assign`.
 - `workout.rs`, `body-core/src/lib.rs`: `WorkoutConfig::carry_over`, by the CBBE thread.
-
-## A lead followed for the first time (2026-12-25, on 23dc293c)
-
-- `workout.rs`: with nothing saved for a lead yet, the body starts at the level already trained (`Growth::fresh`), once the
-  record is trusted, instead of growing there from the default body. Meant for Jason; Lucia has a saved body.

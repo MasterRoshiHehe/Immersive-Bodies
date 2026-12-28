@@ -700,6 +700,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         let on_body_tab = wardrobe_studio::on_body_tab();
         if in_wardrobe {
             underwear::start_over();
+            underwear::menu_open();
             reset_shower_outfit_guard(false);
             let last_req = obody_naked::last_native_req_apply_ms();
             if last_req != 0 && now.saturating_sub(last_req) >= 100 {
@@ -719,6 +720,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         }
         let cur_in_clothing_store = hair_makeup::is_clothing_store_catalog(active_shop_cat);
         if cur_in_clothing_store {
+            underwear::menu_open();
             reset_shower_outfit_guard(false);
         }
         let prev_in_clothing_store =
@@ -1109,6 +1111,15 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     && !wardrobe_exiting
                     && allow_bg_persist
                     && accessory_guard::has_pending_post_reload_restore(row.ped, now);
+                if is_player
+                    && in_wardrobe
+                    && state::is_enabled()
+                    && underwear::active(slot)
+                    && now.saturating_sub(last_native_req) >= 400
+                    && underwear::look_due(now)
+                {
+                    underwear::note_player_look(slot, &wardrobe_naked::worn_pieces(row.ped));
+                }
                 let check_underwear = (is_player || in_wardrobe)
                     && allow_bg_persist
                     && groom_due
@@ -1137,6 +1148,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         || check_underwear
                     {
                         let cur_worn = wardrobe_naked::worn_pieces(row.ped);
+                        // Clothes that this mod took off are no shower, and nothing may put a part of them on.
+                        let stripped = obody_naked::is_stripped(row.ped);
                         // Detect when the game natively strips `player_ped` 100% naked for an in-world
                         // activity such as taking a Shower (NOT our Wardrobe "Naked" outfit).
                         // Stay 100% hands-off while showering so the game's shower script cleanly
@@ -1145,6 +1158,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             && !in_wardrobe
                             && !wardrobe_exiting
                             && !wardrobe_naked::is_committed_naked()
+                            && !stripped
                             && !cur_worn.is_empty()
                             && !underwear::bare_by_choice(slot, &cur_worn)
                             && !wardrobe_naked::has_any_garment_piece(&cur_worn);
@@ -1334,6 +1348,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                                 && !wardrobe_exiting
                                 && !cur_in_clothing_store
                                 && !wardrobe_naked::is_committed_naked()
+                                && !stripped
                                 && has_active_shower_outfit_restore(slot, now)
                             {
                                 let shower_steps =
@@ -1344,7 +1359,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                                     }
                                 }
                             }
-                            if check_underwear {
+                            if check_underwear && !stripped {
                                 underwear::extend_steps(slot, row.ped, &cur_worn, is_player, now, &mut groom_steps);
                             }
                             (
@@ -1548,6 +1563,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         && !in_wardrobe
                         && !wardrobe_exiting
                         && !wardrobe_naked::is_committed_naked()
+                        && !obody_naked::is_stripped(row.ped)
                         && !mix_worn.is_empty()
                         && !underwear::bare_by_choice(slot, &mix_worn)
                         && !wardrobe_naked::has_any_garment_piece(&mix_worn);

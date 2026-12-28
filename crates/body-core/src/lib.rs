@@ -4028,6 +4028,8 @@ pub struct HiddenUnderwear {
     /// What the game put on by itself since it was switched on.
     pub forced: Vec<u32>,
     /// Underwear the player picked in the wardrobe or a shop since then. It stays on.
+    /// `picked` in older files also holds pieces the wardrobe only tried on.
+    #[serde(rename = "chosen")]
     pub picked: Vec<u32>,
     /// The player's own bottom layer, worn wherever the game would put its underwear or nothing.
     pub layer: Vec<UnderwearPiece>,
@@ -4527,6 +4529,7 @@ impl BodyStore {
             return (added, errors);
         };
         let before = done.clone();
+        let mut empty = self.empty_male_presets();
         for path in files {
             let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let bytes = match fs::read(&path) {
@@ -4539,10 +4542,21 @@ impl BodyStore {
             let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
                 (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
             });
-            if done.get(&file) == Some(&hash) {
+            let known = done.get(&file) == Some(&hash);
+            if known && empty.is_empty() {
                 continue;
             }
             let text = cbbe_import::decode_text_bytes(&bytes);
+            if known {
+                let list = cbbe_import::import_xml_str(&text, cbbe_import::WeightTarget::Big100).unwrap_or_default();
+                for item in &list {
+                    match self.fill_empty_conversion(item, &mut empty) {
+                        Ok(name) => added.extend(name),
+                        Err(e) => errors.push(format!("{file}: {e}")),
+                    }
+                }
+                continue;
+            }
             // Still being copied, or not a BodySlide file.
             if !text.contains("</SliderPresets>") {
                 errors.push(format!("{file}: not a complete BodySlide preset file"));
@@ -4576,6 +4590,29 @@ impl BodyStore {
             }
         }
         (added, errors)
+    }
+
+    fn empty_male_presets(&self) -> BTreeMap<String, BodyPreset> {
+        let mut all = self.load_all_presets();
+        all.retain(|_, p| p.gender == BodyGender::Male && p.morphs.is_empty());
+        all
+    }
+
+    /// Gives a male preset from a file that was converted before HIMBO's sliders were known the shape it lacks, in its
+    /// own place and under its own name. One that was changed since, or deleted, stays so.
+    fn fill_empty_conversion(
+        &self,
+        item: &cbbe_import::ImportedPreset,
+        empty: &mut BTreeMap<String, BodyPreset>,
+    ) -> Result<Option<String>, String> {
+        let Some(old) = cbbe_import::old_empty_conversion(item).filter(|_| !item.preset.morphs.is_empty()) else {
+            return Ok(None);
+        };
+        let found = empty.iter().find(|(_, p)| **p == BodyPreset { name: p.name.clone(), ..old.clone() });
+        let Some((slug, name)) = found.map(|(s, p)| (s.clone(), p.name.clone())) else { return Ok(None) };
+        self.save_preset(&slug, &BodyPreset { name: name.clone(), ..item.preset.clone() })?;
+        empty.remove(&slug);
+        Ok(Some(name))
     }
 
     /// Saves a preset under a free name. `None` if the same preset is already there.
@@ -4898,6 +4935,60 @@ mod tests {
         assert_eq!(store.import_dropped_xml().0, ["Drop Test (2)"]);
         assert_eq!(store.load_preset("drop_test").unwrap(), p, "never overwritten");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn empty_himbo_conversions_get_their_shape_once() {
+        let root = std::env::temp_dir().join(format!("vi_body_himbo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = BodyStore::new(root.clone());
+        let dir = store.presets_dir().join("Male");
+        fs::create_dir_all(&dir).unwrap();
+        let one = |name: &str| {
+            format!("<Preset name=\"{name}\" set=\"HIMBUTT Body\"><SetSlider name=\"ArmsBiceps\" size=\"big\" value=\"80\"/><SetSlider name=\"PecsSize\" size=\"big\" value=\"50\"/><SetSlider name=\"TorsoBackSize\" size=\"big\" value=\"70\"/></Preset>")
+        };
+        let names = ["Big's body", "Edited", "Deleted"];
+        fs::write(dir.join("a.xml"), format!("<SliderPresets>{}</SliderPresets>", names.map(one).concat())).unwrap();
+        assert_eq!(store.import_dropped_xml(), (names.map(str::to_owned).to_vec(), vec![]));
+        let good = store.load_preset("edited").unwrap();
+        assert!(good.gender == BodyGender::Male && !good.morphs.is_empty(), "male by its sliders");
+
+        // As the older version left them.
+        let old = |name: &str| BodyPreset {
+            author: "Imported from Skyrim (HIMBUTT Body)".into(),
+            description: format!("Calibrated 1:1 from Skyrim BodySlide XML preset '{name}' (set: HIMBUTT Body)."),
+            ..BodyPreset::stock(name, BodyGender::Male)
+        };
+        let slug = slugify(names[0]);
+        store.save_preset(&slug, &old(names[0])).unwrap();
+        let mut mine = old("Edited");
+        mine.details.body_oil = 0.5;
+        store.save_preset("edited", &mine).unwrap();
+        store.delete_preset("deleted").unwrap();
+
+        assert_eq!(store.import_dropped_xml(), (vec![names[0].to_owned()], vec![]));
+        assert_eq!(store.load_preset(&slug).unwrap(), BodyPreset {
+            name: names[0].into(),
+            description: good.description.replace("Edited", names[0]),
+            ..good
+        });
+        assert_eq!(store.load_preset("edited").unwrap(), mine, "a changed one is the player's");
+        assert_eq!(store.preset_index().len(), 2, "no copies, and a deleted one stays deleted");
+        assert_eq!(store.import_dropped_xml(), (vec![], vec![]));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Run on a copy of a player's folder: `HIMBO_DIR` holds `body_studio`-like `presets` and `imported_xml.json`.
+    #[test]
+    #[ignore]
+    fn himbo_folder() {
+        let store = BodyStore::new(PathBuf::from(std::env::var("HIMBO_DIR").unwrap()));
+        let (added, errors) = store.import_dropped_xml();
+        println!("{added:?}\n{errors:?}");
+        assert_eq!(store.import_dropped_xml(), (vec![], vec![]));
+        for (slug, p) in store.load_all_presets() {
+            println!("{slug} | {} | {:?} | {:?}", p.name, p.normal_tier, p.morphs);
+        }
     }
 
     #[test]

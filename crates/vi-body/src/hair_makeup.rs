@@ -5344,6 +5344,11 @@ pub(crate) fn choices(cat: GroomCategory) -> (usize, Vec<String>) {
     })
 }
 
+/// Whether a chosen piece is still being put on.
+pub(crate) fn is_putting_on() -> bool {
+    STATE.try_lock().map_or(true, |st| st.as_ref().is_some_and(|st| !st.pending.is_empty()))
+}
+
 /// The `(item, variant)` chosen in every category. Unlike the place in a list it stays true when a list changes.
 pub(crate) fn picks() -> HashMap<GroomCategory, (u32, u32)> {
     with_state(|st| {

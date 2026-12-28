@@ -517,6 +517,22 @@ fn solve_female_calibrated(target_dm: &[f32; 24]) -> [f32; 20] {
     x
 }
 
+fn calibrated_text(name: &str, set: &str) -> String {
+    let set = if set.is_empty() { "CBBE/3BA/OBody" } else { set };
+    format!("Calibrated 1:1 from Skyrim BodySlide XML preset '{name}' (set: {set}).")
+}
+
+/// What the converter made of a male preset before it knew the sliders of HIMBO: a body without any shape. `None` for
+/// presets that are not male. The name is left to the caller, a second one of the same name got a number.
+pub(crate) fn old_empty_conversion(item: &ImportedPreset) -> Option<BodyPreset> {
+    let new = &item.preset;
+    (new.gender == BodyGender::Male).then(|| BodyPreset {
+        author: new.author.clone(),
+        description: calibrated_text(&new.name, &item.source_set),
+        ..BodyPreset::stock(new.name.clone(), BodyGender::Male)
+    })
+}
+
 fn convert_raw_preset(rp: RawXmlPreset, weight: WeightTarget) -> ImportedPreset {
     // "female" contains "male".
     let set_lower = rp.set.to_ascii_lowercase().replace("female", "");
@@ -526,7 +542,8 @@ fn convert_raw_preset(rp: RawXmlPreset, weight: WeightTarget) -> ImportedPreset 
         || set_lower.contains("male")
         || set_lower.contains("sam ")
         || name_lower.contains("himbo")
-        || name_lower.contains("male");
+        || name_lower.contains("male")
+        || is_himbo(&rp);
 
     let gender = if is_male {
         BodyGender::Male
@@ -556,13 +573,10 @@ fn convert_raw_preset(rp: RawXmlPreset, weight: WeightTarget) -> ImportedPreset 
     } else {
         format!("Imported from Skyrim ({})", rp.set)
     };
-    preset.description = format!(
-        "Calibrated 1:1 from Skyrim BodySlide XML preset '{}' (set: {}).",
-        rp.name,
-        if rp.set.is_empty() { "CBBE/3BA/OBody" } else { &rp.set }
-    );
+    preset.description = calibrated_text(&rp.name, &rp.set);
 
     if is_male {
+        preset.description = format!("Converted from the BodySlide preset '{}' (set: {}) for HIMBO.", rp.name, rp.set);
         let matched = convert_male_himbo(&sliders, &mut preset);
         let slug = slugify(&preset.name);
         return ImportedPreset {
@@ -821,7 +835,200 @@ fn convert_raw_preset(rp: RawXmlPreset, weight: WeightTarget) -> ImportedPreset 
     }
 }
 
+/// Every muscle and every softness channel a male body has.
+const MALE_MUSCLES: [&str; 14] = [
+    "gcmusclechest", "gcmuscleback", "gcmuscleneck", "gcmuscleshoulder", "gcmuscleupperarm", "gcmusclebiceps",
+    "gcmuscletriceps", "gcmuscleforearm", "gcmusclebelly", "gcmusclemuffin", "gcmusclehip", "gcmusclebutt",
+    "gcmusclethigh", "gcmusclecalf",
+];
+const MALE_WEIGHTS: [&str; 12] = [
+    "gcweightchest", "gcweightback", "gcweightneck", "gcweightshoulder", "gcweightupperarm", "gcweightforearm",
+    "gcweightbelly", "gcweightmuffin", "gcweighthip", "gcweightbutt", "gcweightthigh", "gcweightcalf",
+];
+
+/// The body HIMBO starts from is trained already, all its sliders at zero.
+const HIMBO_MUSCLE: f32 = 0.25;
+
+/// The sliders of HIMBO (Highly Improved Male Body Overhaul) by their real names in lower case, and what a slider at 100
+/// adds. HIMBO has many sliders for one muscle, so each adds a part and [`settle`] keeps the sum in range. Sliders that
+/// only move a crease, a nipple or a texture have no counterpart and are not here.
+#[rustfmt::skip]
+const HIMBO_SLIDERS: &[(&str, &[(&str, f32)])] = &[
+    // Arms and shoulders
+    ("armsbiceps", &[("gcmusclebiceps", 0.6), ("gcmuscleupperarm", 0.35)]),
+    ("armsbicepsback", &[("gcmuscletriceps", 0.6), ("gcmuscleupperarm", 0.25)]),
+    ("armsside", &[("gcmuscleupperarm", 0.35), ("gcmuscletriceps", 0.2), ("gcweightupperarm", 0.15)]),
+    ("armsfore", &[("gcmuscleforearm", 0.6), ("gcweightforearm", 0.15)]),
+    ("armsbrachio", &[("gcmuscleforearm", 0.4)]),
+    ("armsshoulders", &[("gcmuscleshoulder", 0.45), ("gcweightshoulder", 0.25)]),
+    ("armsdelts", &[("gcmuscleshoulder", 0.3)]),
+    ("armsdeltsback", &[("gcmuscleshoulder", 0.2)]),
+    ("armsdeltslower", &[("gcmuscleshoulder", 0.2)]),
+    ("armsdeltsupper", &[("gcmuscleshoulder", 0.2)]),
+    ("armsdeltsshape", &[("gcmuscleshoulder", 0.1)]),
+    ("armstraps", &[("gcmuscleneck", 0.4)]),
+    ("armstrapsmeat", &[("gcmuscleneck", 0.5), ("gcweightneck", 0.1)]),
+    ("armstrapspush", &[("gcmuscleneck", 0.2)]),
+    ("armstrapsvalleys", &[("gcmuscleneck", 0.1)]),
+    // Chest
+    ("pecssize", &[("gcmusclechest", 0.4), ("gcweightchest", 0.3)]),
+    ("pecsmass", &[("gcmusclechest", 0.5), ("gcweightchest", 0.2)]),
+    ("pecspush", &[("gcmusclechest", 0.3)]),
+    ("pecswidth", &[("gcmusclechest", 0.25)]),
+    ("pecsside", &[("gcmusclechest", 0.15)]),
+    ("pecslower", &[("gcmusclechest", 0.15)]),
+    ("pecslowerside", &[("gcmusclechest", 0.1)]),
+    ("pecsclavicle", &[("gcmusclechest", 0.1)]),
+    ("pecsminor", &[("gcmusclechest", 0.1)]),
+    ("pecscrease", &[("gcmusclechest", 0.1)]),
+    ("pecssaggy", &[("gcweightchest", 0.2), ("gcchestheight", -0.15)]),
+    ("pecsflatten", &[("gcmusclechest", -0.25), ("gcweightchest", -0.2)]),
+    ("pecsdecrease", &[("gcmusclechest", -0.35), ("gcweightchest", -0.25)]),
+    ("torsosterdepth", &[("gcmusclechest", 0.1)]),
+    ("femmebooba", &[("gcweightchest", 0.4)]),
+    ("femmeboobabig", &[("gcweightchest", 0.6)]),
+    // Torso
+    ("torsowidth", &[("gcweightback", 0.25), ("gcweightshoulder", 0.15), ("gcweightmuffin", 0.1)]),
+    ("torsomass", &[("gcmuscleback", 0.25), ("gcweightback", 0.3), ("gcweightchest", 0.15), ("gcweightmuffin", 0.25), ("gcweightbelly", 0.15)]),
+    ("torsomasssmooth", &[("gcweightback", 0.2), ("gcweightmuffin", 0.2), ("gcweightbelly", 0.2), ("gcmusclebelly", -0.2)]),
+    ("torsolower", &[("gcweightmuffin", 0.15), ("gcweightbelly", 0.1)]),
+    ("torsowaistsize", &[("gcweightmuffin", 0.5)]),
+    ("torsoshoulderinc", &[("gcweightshoulder", 0.45)]),
+    ("torsoshoulderdec", &[("gcweightshoulder", -0.45)]),
+    ("torsohip", &[("gchipwidth", 0.35)]),
+    ("torsohiplarge", &[("gchipwidth", 0.35), ("gcweighthip", 0.2)]),
+    ("torsohipsmooth", &[("gcweighthip", 0.2)]),
+    ("torsovline", &[("gcmusclehip", 0.5), ("gcmusclemuffin", 0.3)]),
+    ("torsoribsdefinition", &[("gcmusclemuffin", 0.35), ("gcmusclebelly", 0.15)]),
+    ("torsoflatabs", &[("gcmusclebelly", -0.35)]),
+    ("torsobelly", &[("gcweightbelly", 0.6), ("gcmusclebelly", -0.15)]),
+    ("torsobellychub", &[("gcweightbelly", 0.5), ("gcmusclebelly", -0.2)]),
+    ("torsobellylhandles", &[("gcweightmuffin", 0.5)]),
+    ("bellypot", &[("gcweightbelly", 0.6)]),
+    ("bellyrounder", &[("gcweightbelly", 0.5)]),
+    ("bellyupper", &[("gcweightbelly", 0.3)]),
+    ("bellysmooth", &[("gcmusclebelly", -0.3)]),
+    ("pregnancybelly", &[("gcweightbelly", 1.0), ("gcmusclebelly", -0.3)]),
+    ("fatbellyreduced", &[("gcweightbelly", -0.4)]),
+    ("torsobacksize", &[("gcmuscleback", 0.35), ("gcweightback", 0.2)]),
+    ("torsobackshape", &[("gcmuscleback", 0.25)]),
+    ("torsobackdefinition", &[("gcmuscleback", 0.25)]),
+    ("torsobackcenter", &[("gcmuscleback", 0.15)]),
+    ("torsobackslope", &[("gcmuscleback", 0.1), ("gcmuscleneck", 0.1)]),
+    ("torsobackobliques", &[("gcmusclemuffin", 0.25), ("gcmuscleback", 0.1)]),
+    ("torsobackserratusmid", &[("gcmusclemuffin", 0.15), ("gcmuscleback", 0.1)]),
+    ("torsospine", &[("gcmuscleback", 0.1)]),
+    // Butt
+    ("buttbooty", &[("gcbutt", 0.45), ("gcweightbutt", 0.25)]),
+    ("bubblebutt", &[("gcbutt", 0.5), ("gcmusclebutt", 0.25)]),
+    ("buttroundy", &[("gcbutt", 0.3)]),
+    ("butttighten", &[("gcmusclebutt", 0.5)]),
+    ("legsglutes", &[("gcmusclebutt", 0.35), ("gcweightbutt", 0.1)]),
+    ("buttside", &[("gcweightbutt", 0.15), ("gcweighthip", 0.15)]),
+    ("buttlower", &[("gcweightbutt", 0.15)]),
+    ("buttupper", &[("gcweightbutt", 0.15)]),
+    ("buttsaggy", &[("gcweightbutt", 0.2), ("gcmusclebutt", -0.15)]),
+    // Legs
+    ("legssize", &[("gcmusclethigh", 0.35), ("gcweightthigh", 0.25), ("gcmusclecalf", 0.25), ("gcweightcalf", 0.15)]),
+    ("legsthigh", &[("gcmusclethigh", 0.35), ("gcweightthigh", 0.25)]),
+    ("legsthighin", &[("gcweightthigh", 0.15)]),
+    ("legsthighinnerside", &[("gcweightthigh", 0.15)]),
+    ("legsthighupperside", &[("gcmusclethigh", 0.15)]),
+    ("legsfemurlower", &[("gcmusclethigh", 0.15)]),
+    ("legsfemurupper", &[("gcmusclethigh", 0.15)]),
+    ("legsfemurback", &[("gcmusclethigh", 0.15)]),
+    ("legsfemurside", &[("gcmusclethigh", 0.15)]),
+    ("legsvastusmreduction", &[("gcmusclethigh", -0.15)]),
+    ("legschubby", &[("gcweightthigh", 0.45), ("gcweightcalf", 0.2)]),
+    ("legsthinner", &[("gcweightthigh", -0.45), ("gcweightcalf", -0.3)]),
+    ("legscalfsize", &[("gcmusclecalf", 0.5), ("gcweightcalf", 0.15)]),
+    ("legscalfwidth", &[("gcmusclecalf", 0.2), ("gcweightcalf", 0.15)]),
+    ("legscalfout", &[("gcmusclecalf", 0.2)]),
+    ("legscalfsidein", &[("gcmusclecalf", 0.2)]),
+    ("legscalfupper", &[("gcmusclecalf", 0.15)]),
+    ("legscalflower", &[("gcmusclecalf", 0.1)]),
+    ("legscalfflatten", &[("gcmusclecalf", -0.25)]),
+];
+
+/// The sliders of HIMBO that change the whole body: what 100 adds to every muscle, to every softness, and on top of that
+/// to the belly and the abs.
+const HIMBO_WHOLE: &[(&str, [f32; 4])] = &[
+    ("bodymass", [0.2, 0.3, 0.0, 0.0]),
+    ("muscle", [0.6, 0.1, -0.1, 0.2]),
+    ("samuellike", [0.45, 0.1, -0.1, 0.1]),
+    ("soslike", [0.2, 0.0, -0.1, 0.2]),
+    ("lean", [-0.1, -0.35, -0.1, 0.25]),
+    ("chubby", [-0.1, 0.4, 0.2, -0.25]),
+    ("ssbbw_muscled", [0.35, 0.3, 0.1, 0.0]),
+    ("ssbbw2 body", [-0.1, 0.8, 0.2, -0.3]),
+    ("ssbbw3 body", [-0.1, 0.8, 0.2, -0.3]),
+    ("ssbbw ultkir body", [-0.1, 0.8, 0.2, -0.3]),
+];
+
+/// Whether the sliders are those of HIMBO, whatever the set is called.
+fn is_himbo(rp: &RawXmlPreset) -> bool {
+    let known = |k: &&String| ["arms", "pecs", "torso"].iter().any(|p| k.starts_with(p)) && HIMBO_SLIDERS.iter().any(|(n, _)| n == k);
+    rp.big.keys().chain(rp.small.keys()).filter(known).count() >= 3
+}
+
+/// Brings a sum of many sliders into what the body can show: small ones stay as they are, big ones come ever closer to
+/// the limit, so that a strong body and an extreme one still differ.
+fn settle(sum: f32) -> f32 {
+    const NEAR: f32 = 1.4;
+    sum.signum() * NEAR * (1.0 - (-sum.abs() * 1.15 / NEAR).exp())
+}
+
+/// Shapes a body from the real sliders of HIMBO. Returns how many had a counterpart, 0 if the preset has none of them.
+/// All of them at zero still are the body HIMBO starts from.
+fn convert_himbo(sliders: &BTreeMap<String, f32>, preset: &mut BodyPreset) -> usize {
+    let mut sums: BTreeMap<&str, f32> = BTreeMap::new();
+    let mut matched = 0;
+    for (name, &v) in sliders {
+        if let Some((_, parts)) = HIMBO_SLIDERS.iter().find(|(n, _)| n == name) {
+            for &(channel, part) in *parts {
+                *sums.entry(channel).or_default() += v * part;
+            }
+        } else if let Some((_, [muscle, weight, belly, abs])) = HIMBO_WHOLE.iter().find(|(n, _)| n == name) {
+            let all = MALE_MUSCLES.iter().map(|&c| (c, *muscle)).chain(MALE_WEIGHTS.iter().map(|&c| (c, *weight)));
+            for (channel, part) in all.chain([("gcweightbelly", *belly), ("gcmusclebelly", *abs)]) {
+                *sums.entry(channel).or_default() += v * part;
+            }
+        } else {
+            continue;
+        }
+        matched += 1;
+    }
+    if matched == 0 {
+        return 0;
+    }
+    for channel in MALE_MUSCLES {
+        *sums.entry(channel).or_default() += HIMBO_MUSCLE;
+    }
+    // HIMBO has no slider for the abs. They show on a trained body as far as nothing soft lies on them.
+    let trained = MALE_MUSCLES.iter().map(|c| sums[c]).sum::<f32>() / MALE_MUSCLES.len() as f32;
+    let soft = sums.get("gcweightbelly").copied().unwrap_or(0.0);
+    *sums.entry("gcmusclebelly").or_default() += (trained * 0.6 - soft.max(0.0) * 0.5).max(0.0);
+
+    for (channel, sum) in sums {
+        let Some(meta) = crate::find_morph_channel(channel) else { continue };
+        let v = (settle(sum) * 100.0).round() / 100.0;
+        if v != 0.0 {
+            preset.set_morph(channel, v.clamp(meta.std_min, meta.std_max));
+        }
+    }
+    let trained = MALE_MUSCLES.iter().map(|c| preset.get_morph(c)).sum::<f32>() / MALE_MUSCLES.len() as f32;
+    let soft = preset.get_morph("gcweightbelly");
+    preset.normal_tier = match () {
+        _ if soft >= 0.5 && preset.get_morph("gcmusclebelly") < 0.4 => NormalTier::Heavy,
+        _ if trained >= 0.78 => NormalTier::Ripped,
+        _ if trained >= 0.45 => NormalTier::SixPackAbs,
+        _ => NormalTier::Athletic,
+    };
+    matched
+}
+
 fn convert_male_himbo(sliders: &BTreeMap<String, f32>, preset: &mut BodyPreset) -> usize {
+    let himbo = convert_himbo(sliders, preset);
     let mut acc: BTreeMap<&'static str, f32> = BTreeMap::new();
     let mut add = |ch: &'static str, delta: f32| {
         if delta.abs() > 1e-4 {
@@ -904,6 +1111,10 @@ fn convert_male_himbo(sliders: &BTreeMap<String, f32>, preset: &mut BodyPreset) 
         }
     }
 
+    if himbo > 0 {
+        return himbo + matched;
+    }
+
     let mut needs_uncapped = false;
     for (ch_id, raw_v) in acc {
         let clamped = if let Some(meta) = crate::find_morph_channel(ch_id) {
@@ -979,6 +1190,39 @@ mod tests {
         assert_eq!(m.preset.normal_tier, NormalTier::SixPackAbs);
         assert!(m.preset.bones.penis_length > 1.4);
         assert!(m.preset.bones.penis_girth > 1.2);
+    }
+
+    fn himbo(sliders: &[(&str, i32)]) -> BodyPreset {
+        let sliders = sliders.iter().map(|(n, v)| format!("<SetSlider name=\"{n}\" size=\"big\" value=\"{v}\"/>"));
+        let xml = format!("<SliderPresets><Preset name=\"B\" set=\"HIMBO Body\">{}</Preset></SliderPresets>", sliders.collect::<String>());
+        import_xml_str(&xml, WeightTarget::Big100).unwrap().remove(0).preset
+    }
+
+    #[test]
+    fn real_himbo_sliders_shape_the_body() {
+        for (name, parts) in HIMBO_SLIDERS {
+            assert_eq!(*name, name.to_lowercase());
+            assert!(parts.iter().all(|(c, _)| crate::find_morph_channel(c).is_some()), "{name}");
+            assert_eq!(HIMBO_SLIDERS.iter().filter(|(n, _)| n == name).count(), 1, "{name}");
+        }
+        assert!(MALE_MUSCLES.iter().chain(&MALE_WEIGHTS).all(|c| crate::find_morph_channel(c).is_some()));
+
+        let base = himbo(&[("ArmsBiceps", 0), ("PecsSize", 0)]);
+        assert!(base.get_morph("gcmusclebiceps") > 0.2, "HIMBO starts from a trained body");
+        let arms = himbo(&[("ArmsBiceps", 90), ("PecsSize", 0)]);
+        assert!(arms.get_morph("gcmusclebiceps") > base.get_morph("gcmusclebiceps") + 0.3);
+        assert_eq!(arms.get_morph("gcmusclechest"), base.get_morph("gcmusclechest"));
+
+        // Many sliders for one muscle never leave the range, and more is still more.
+        let strong = himbo(&[("PecsSize", 60), ("PecsMass", 60), ("PecsPush", 60)]).get_morph("gcmusclechest");
+        let huge = himbo(&[("PecsSize", 100), ("PecsMass", 100), ("PecsPush", 100)]);
+        assert!(strong < huge.get_morph("gcmusclechest") && huge.get_morph("gcmusclechest") <= 1.0 && !huge.uncapped);
+
+        let slim = himbo(&[("TorsoWaistSize", -40), ("PecsMass", 0)]);
+        assert!(slim.get_morph("gcweightmuffin") < -0.1, "less than nothing counts too");
+        let heavy = himbo(&[("Chubby", 100), ("TorsoBelly", 100)]);
+        assert_eq!(heavy.normal_tier, NormalTier::Heavy);
+        assert_eq!(himbo(&[("Muscle", 100), ("SamuelLike", 80)]).normal_tier, NormalTier::Ripped);
     }
 
     #[test]

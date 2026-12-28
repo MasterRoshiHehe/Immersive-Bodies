@@ -18,13 +18,14 @@ use std::sync::{Mutex, MutexGuard};
 use body_core::face_shape::{self, FACE_CONTROLS, How};
 
 use super::*;
-use crate::{face_mesh, obody_ui};
+use crate::obody_target::{self, TargetedPed};
+use crate::{face_mesh, obody_naked, obody_ui, underwear};
 
 /// The menu's tabs, and under each one its headings in order. A heading belongs to one tab.
 const TABS: &[(&str, &[&str])] = &[
-    ("Presets", &["Body Preset", "Open One of Your Bodies", "Use This Preset as", "Face Preset", "Everything"]),
+    ("Presets", &["Body Preset", "Open One of Your Bodies", "Use This Preset as", "Face Preset", "Everything", "The Woman You Looked At"]),
     ("Character", &["Character Swap", "Skin Colour"]),
-    ("Body", &["Chest", "Waist", "Hips and Butt", "Legs", "Shoulders and Back", "Arms", "Anatomy", "Motion", "Limits"]),
+    ("Body", &["Clothes", "Chest", "Waist", "Hips and Butt", "Legs", "Shoulders and Back", "Arms", "Anatomy", "Motion", "Limits"]),
     ("Skin", &["Skin Details", "Body Hair"]),
     ("Head", &["Head", "Ears", "Neck"]),
     ("Face", &["Jaw", "Chin", "Cheeks", "Nose"]),
@@ -44,6 +45,10 @@ const MOST_UNDO: usize = 60;
 const SILENT_TICKS: u32 = 900;
 /// Things also change by themselves (a character that streams in), so the state is read again this often.
 const REREAD_MS: u64 = 200;
+/// The same while pictures are made, which wait for each choice to be on.
+const REREAD_TRYING_MS: u64 = 30;
+/// A swapped body streams in piece by piece. Only a character who stays another one for this long is one.
+const OTHER_SELF_MS: u64 = 4_000;
 /// The bones the camera follows; hands and feet have the tags of `wardrobe_cam`.
 const LOOK_BONES: [(&str, u32); 8] = [
     ("head", bones::SKEL_HEAD_TAG),
@@ -78,6 +83,23 @@ enum Act {
     UseMuscular,
     UseFat,
     UseBoth,
+    Bare,
+    HideUnderwear,
+    BottomLayer,
+    RandomBody,
+    HerBody,
+    HerBare,
+}
+
+impl Act {
+    /// Not of the character the menu is open for, but of the woman in front of them.
+    fn is_hers(self) -> bool {
+        matches!(self, Self::HerBody | Self::HerBare)
+    }
+
+    fn is_switch(self) -> bool {
+        matches!(self, Self::Bare | Self::HideUnderwear | Self::HerBare)
+    }
 }
 
 /// A preset is one of the lead's bodies when it stands in one of these places: the body worn, and the three that the
@@ -256,6 +278,10 @@ fn rows(slot: CharacterSlot) -> Vec<(Row, &'static str)> {
     let studio = studio.filter_map(|(i, &r)| heading(r).map(|h| (Row::Studio(i, r), h)));
     let face = FACE_CONTROLS.iter().enumerate().map(|(i, c)| (Row::Face(i), c.section));
     let acts = [
+        (Act::Bare, "Clothes"),
+        (Act::HideUnderwear, "Clothes"),
+        (Act::BottomLayer, "Clothes"),
+        (Act::RandomBody, "Body Preset"),
         (Act::SaveBody, "Body Preset"),
         (Act::NewBody, "Body Preset"),
         (Act::RenameBody, "Body Preset"),
@@ -275,8 +301,10 @@ fn rows(slot: CharacterSlot) -> Vec<(Row, &'static str)> {
         (Act::ResetAll, "Everything"),
         (Act::ClearMakeup, "Makeup"),
         (Act::RemoveHair, "Body Hair"),
+        (Act::HerBody, "The Woman You Looked At"),
+        (Act::HerBare, "The Woman You Looked At"),
     ];
-    let mut all: Vec<_> = studio.chain(face).chain(acts.map(|(a, h)| (Row::Act(a), h))).collect();
+    let mut all: Vec<_> = studio.chain(face).chain(acts.into_iter().map(|(a, h)| (Row::Act(a), h))).collect();
     let order: HashMap<&str, usize> = TABS.iter().flat_map(|(_, h)| h.iter().copied()).zip(0..).collect();
     all.sort_by_key(|(_, h)| order.get(h).copied().unwrap_or(usize::MAX));
     all
@@ -395,6 +423,23 @@ fn put_number(row: Row, d: &mut BodyPreset, v: f32) {
             }
         }
         Row::Act(_) => {}
+    }
+}
+
+/// Whether the choices of a row get pictures. Not for what only shows without clothes, and not for what no picture shows.
+fn has_pictures(kind: WardrobeRowKind) -> bool {
+    use GroomCategory as G;
+    use WardrobeRowKind as W;
+    match kind {
+        W::PresetCycle | W::FacePresetCycle | W::CharFace | W::CharHair | W::CharBody | W::HeadEthnicity
+        | W::BodySkinShade | W::EyeColor | W::EyebrowColor | W::LipPreset | W::FacepaintStyle | W::FacepaintColor
+        | W::FacepaintFinish => true,
+        W::Groom(cat) => !matches!(
+            cat,
+            G::ChestHair | G::LegHair | G::FullBodyHair | G::Toenails | G::TattooChest | G::TattooBack
+                | G::TattooLeftLeg | G::TattooRightLeg
+        ),
+        _ => false,
     }
 }
 
@@ -742,6 +787,13 @@ impl Shot {
 struct Menu {
     slot: CharacterSlot,
     ped: usize,
+    handle: u32,
+    /// Since when the ped seems to be another character.
+    other_since: Option<u64>,
+    /// The menu took the clothes off, so it puts them on again when it closes.
+    bared: bool,
+    /// The woman in front of the character when the menu opened.
+    her: Option<TargetedPed>,
     tab: usize,
     search: String,
     focus: Option<Row>,
@@ -752,6 +804,8 @@ struct Menu {
     undo: Vec<(String, Shot)>,
     redo: Vec<(String, Shot)>,
     last_edit: Option<(String, u64)>,
+    /// While pictures are made: how the character was before, and the choice that is tried on.
+    trying: Option<(Shot, usize)>,
     silent: u32,
 }
 
@@ -797,6 +851,14 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             tracing::info!("vi_body [race menu]: closed, {why}");
             menu.take().map(|m| m.close(false, now));
             say(format!("Closed and saved: {why}"));
+        } else if m.is_other_self(now)
+            && let Some(old) = menu.take()
+        {
+            // The same person with the body of another character, whom the game now takes for that one.
+            match old.go_on_as_other(in_wardrobe, now) {
+                Ok(m) => menu = Some(m),
+                Err(why) => say(format!("Closed and saved: {why}")),
+            }
         }
     }
     for line in commands {
@@ -827,7 +889,7 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
     }
     OPEN.store(open, Ordering::Release);
     let text = (busy || !open || now >= next_read).then(|| write_state(menu.as_ref(), &notice));
-    let look = menu.as_ref().and_then(|m| write_look(m.ped));
+    let look = menu.as_ref().and_then(Menu::write_look);
 
     let mut guard = wire();
     let w = guard.get_or_insert_default();
@@ -842,7 +904,8 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
         }
     }
     if text.is_some() {
-        w.next_read = now + REREAD_MS;
+        let trying = w.menu.as_ref().is_some_and(|m| m.trying.is_some());
+        w.next_read = now + if trying { REREAD_TRYING_MS } else { REREAD_MS };
     }
     open
 }
@@ -862,6 +925,9 @@ impl Menu {
         let Some((ped, slot)) = ped.and_then(|p| rva::identify_ped(p).map(|s| (p, s))) else {
             return Err("Only for Lucia and Jason, once the game has loaded.");
         };
+        let handle = obody_target::target_local_player().map_or(0, |t| t.handle);
+        // Now, while the camera is still the player's.
+        let her = obody_target::find_stared_female_npc(state::obody_config().max_target_dist_m);
         let draft = {
             let mut s = SESSION.lock().unwrap_or_else(|e| e.into_inner());
             start_session(&mut s, slot)
@@ -875,6 +941,10 @@ impl Menu {
         Ok(Self {
             slot,
             ped,
+            handle,
+            other_since: None,
+            bared: false,
+            her,
             tab: 0,
             search: String::new(),
             focus: None,
@@ -883,6 +953,7 @@ impl Menu {
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: None,
+            trying: None,
             silent: 0,
         })
     }
@@ -890,7 +961,7 @@ impl Menu {
     fn must_close(&self, in_wardrobe: bool) -> Option<&'static str> {
         if in_wardrobe || is_non_wardrobe_catalog_active(LAST_CATALOG.load(Ordering::Acquire)) {
             Some("a wardrobe or shop was opened")
-        } else if rva::local_player_ped() != Some(self.ped) || rva::identify_ped(self.ped) != Some(self.slot) {
+        } else if rva::local_player_ped() != Some(self.ped) || !rva::is_ped_handle_live(self.ped, self.handle) {
             Some("the character changed")
         } else if rva::is_ped_dead_or_dying(self.ped) {
             Some("the character is down")
@@ -901,7 +972,30 @@ impl Menu {
         }
     }
 
-    fn close(self, discard: bool, now: u64) {
+    /// Whether the same ped has become another character for good. While a swapped body streams in, it can look so.
+    fn is_other_self(&mut self, now: u64) -> bool {
+        if rva::identify_ped(self.ped) == Some(self.slot) {
+            self.other_since = None;
+            return false;
+        }
+        now.saturating_sub(*self.other_since.get_or_insert(now)) >= OTHER_SELF_MS
+    }
+
+    /// Saves, and opens again for who the ped is now, at the same place.
+    fn go_on_as_other(mut self, in_wardrobe: bool, now: u64) -> Result<Self, &'static str> {
+        let (tab, search, bared, her) =
+            (self.tab, std::mem::take(&mut self.search), std::mem::take(&mut self.bared), self.her.take());
+        tracing::info!("vi_body [race menu]: {} is another character now, going on", self.slot.display_name());
+        self.close(false, now);
+        Self::open(in_wardrobe, now).map(|m| Self { tab, search, bared, her, ..m })
+    }
+
+    fn close(mut self, discard: bool, now: u64) {
+        self.end_trying(now);
+        obody_ui::hold_still(0);
+        if self.bared && matches!(obody_naked::toggle_label(self.ped, self.handle), "ON" | "Preparing...") {
+            let _ = obody_naked::toggle_naked_for_ped(self.ped, self.handle, Some(self.slot), now);
+        }
         if discard {
             self.saved.restore(self.slot, &self.start, now);
         }
@@ -920,6 +1014,30 @@ impl Menu {
         state::set_ingame_draft(None);
         refresh_all_labels(now);
         tracing::info!("vi_body [race menu]: closed, discard={discard}");
+    }
+
+    /// Puts one choice on for its picture. Nothing of it can be undone or is kept, see [`Self::end_trying`].
+    fn try_on(&mut self, row: Row, to: usize, now: u64) -> Option<String> {
+        if !matches!(row, Row::Studio(_, kind) if has_pictures(kind)) {
+            return None;
+        }
+        if obody_naked::toggle_label(self.ped, self.handle) != "OFF" {
+            return Some("Put the clothes on first.".to_owned());
+        }
+        let before = match self.trying.take() {
+            Some((before, _)) => before,
+            None => Shot::take(self.slot)?,
+        };
+        self.trying = Some((before, to));
+        choose(row, to, self.slot, now);
+        None
+    }
+
+    /// The character is again as before the pictures.
+    fn end_trying(&mut self, now: u64) {
+        if let Some((before, _)) = self.trying.take() {
+            before.restore(self.slot, &self.start, now);
+        }
     }
 
     /// Every tick while it is open: a swapped character streams in, and mouth or arms open for what is looked at.
@@ -947,11 +1065,95 @@ impl Menu {
         let bones_for = |on: bool| if on { rva::entity_skeleton(self.ped).into_iter().collect() } else { Vec::new() };
         face_lips::set_grills_preview(teeth, &bones_for(teeth), now);
         bones::set_armpit_preview(arms, &bones_for(arms), now);
+        // Companions of the story have scripts that do not stand being held, see the body window.
+        obody_ui::hold_still(self.seen_her().filter(|h| h.story_slot.is_none()).map_or(0, |h| h.ped));
+    }
+
+    /// The woman in front, while she is there.
+    fn her(&self) -> Option<&TargetedPed> {
+        self.her.as_ref().filter(|h| rva::is_ped_handle_live(h.ped, h.handle) && !rva::is_ped_dead_or_dying(h.ped))
+    }
+
+    /// The same, while one of her rows is chosen: she stands still then, and the camera looks at her.
+    fn seen_her(&self) -> Option<&TargetedPed> {
+        matches!(self.focus, Some(Row::Act(a)) if a.is_hers()).then(|| self.her()).flatten()
+    }
+
+    fn write_look(&self) -> Option<String> {
+        let Some(her) = self.seen_her() else { return write_look(self.ped) };
+        let mut out = write_look(her.ped)?;
+        out.push_str("other\t0\t0\t0\n");
+        Some(out)
+    }
+
+    fn switched_on(&self, act: Act) -> bool {
+        match act {
+            Act::HideUnderwear => underwear::is_hidden(workout_lead(self.slot)),
+            Act::HerBare => self.her().is_some_and(|h| obody_naked::toggle_label(h.ped, h.handle) == "ON"),
+            _ => obody_naked::toggle_label(self.ped, self.handle) == "ON",
+        }
+    }
+
+    /// Her presets, stock first, and which one she has.
+    fn her_presets(her: &TargetedPed) -> (usize, Vec<(String, String)>) {
+        let mut list = state::preset_list_for_gender(false);
+        list.insert(0, (String::new(), "Vanilla Stock".to_owned()));
+        let now = state::active_slug_for_ped(her.ped, her.handle, her.model_key, her.is_male, her.is_player, her.story_slot);
+        (list.iter().position(|(s, _)| *s == now).unwrap_or(0), list)
+    }
+
+    /// Gives her a preset, by its place in her list.
+    fn dress_her(&self, to: usize) -> Option<String> {
+        let Some(her) = self.her() else { return Some(NOBODY.to_owned()) };
+        let (_, list) = Self::her_presets(her);
+        let (slug, name) = list.get(to)?;
+        Some(match obody_ui::commit_target_preset(her, Some(slug.clone()).filter(|s| !s.is_empty())) {
+            Ok(()) => format!("Saved {name} for {}.", her.display_name),
+            Err(e) => format!("Not saved: {e}"),
+        })
+    }
+
+    /// Takes the clothes of a ped off or puts them on again. The answer is a line for the player.
+    fn undress(ped: usize, handle: u32, who: Option<CharacterSlot>, name: &str, now: u64) -> Result<Option<String>, String> {
+        use obody_naked::ToggleResult as T;
+        match obody_naked::toggle_naked_for_ped(ped, handle, who, now) {
+            Ok(T::Applied | T::Cancelled) => Ok(None),
+            Ok(T::Preparing) => Ok(Some("One moment, it is still loading.".to_owned())),
+            Ok(T::Restoring) => Ok(Some(format!("{name} gets dressed."))),
+            Err(e) => {
+                tracing::warn!("vi_body [race menu]: clothes of {name} stay on: {e}");
+                Err(format!("{name}'s clothes can not come off now."))
+            }
+        }
     }
 
     /// Runs one command. The answer is a line for the player.
     fn run(&mut self, verb: &str, a: &str, b: &str, c: &str, list: &mut Option<String>, now: u64) -> Option<String> {
         let row = Row::from_id(a, self.slot);
+        match verb {
+            "try" => return self.try_on(row?, b.parse().ok()?, now),
+            "tried" | "step" | "set" | "pick" | "reset" | "undo" | "redo" | "act" => self.end_trying(now),
+            _ => {}
+        }
+        if let Some(Row::Act(act)) = row {
+            match (verb, act) {
+                ("step" | "pick", Act::HerBody) => {
+                    let Some(her) = self.her() else { return Some(NOBODY.to_owned()) };
+                    let (at, list) = Self::her_presets(her);
+                    let to = if verb == "pick" {
+                        b.parse().ok()?
+                    } else {
+                        (at + list.len()).saturating_add_signed(if b.starts_with('-') { -1 } else { 1 }) % list.len()
+                    };
+                    return self.dress_her(to);
+                }
+                ("list", Act::HerBody) if self.her().is_none() => return Some(NOBODY.to_owned()),
+                ("reset", Act::HerBody) => return self.dress_her(0),
+                ("reset", a) if a.is_switch() && self.switched_on(a) => return self.act(a, "", now),
+                ("step", a) if a.is_switch() => return self.act(a, "", now),
+                _ => {}
+            }
+        }
         match verb {
             "tab" => {
                 self.tab = a.parse::<usize>().unwrap_or(0).min(TABS.len() - 1);
@@ -1097,6 +1299,48 @@ impl Menu {
         };
         let mut said = None;
         match act {
+            Act::Bare => {
+                let was = obody_naked::toggle_label(self.ped, self.handle);
+                return match Self::undress(self.ped, self.handle, Some(slot), slot.display_name(), now) {
+                    Ok(text) => {
+                        self.bared = was == "OFF";
+                        text
+                    }
+                    Err(text) => Some(text),
+                };
+            }
+            Act::HideUnderwear => {
+                underwear::toggle(workout_lead(slot));
+                return None;
+            }
+            Act::BottomLayer => {
+                let (lead, who) = (workout_lead(slot), slot.display_name());
+                let had = underwear::layer_len(lead);
+                if had == 0 && obody_naked::is_stripped(self.ped) {
+                    return Some(format!("Put {who}'s clothes on first."));
+                }
+                return Some(match (had, underwear::toggle_layer(lead, &wardrobe_naked::worn_pieces(self.ped))) {
+                    (0, 0) => format!("{who} wears no bra, undies or bikini to use."),
+                    (0, _) => format!("{who} keeps this below every outfit."),
+                    _ => format!("{who} goes back to the game's own with the next outfit."),
+                });
+            }
+            Act::RandomBody => {
+                let mut list = state::preset_list_for_slot(slot);
+                list.retain(|(s, _)| !s.is_empty() && *s != body);
+                if list.is_empty() {
+                    return Some("There is no other body preset.".to_owned());
+                }
+                let any = (now.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as usize % list.len();
+                let (slug, name) = list.swap_remove(any);
+                self.edit(Row::Act(act), now, |slot| open_preset(slot, &slug));
+                return Some(format!("Open: {name}."));
+            }
+            Act::HerBody => return None,
+            Act::HerBare => {
+                let Some(her) = self.her() else { return Some(NOBODY.to_owned()) };
+                return Self::undress(her.ped, her.handle, her.story_slot, &her.display_name, now).unwrap_or_else(Some);
+            }
             Act::ClearMakeup => {
                 self.edit(Row::Act(act), now, |_| press(WardrobeRowKind::ClearAllMakeup));
                 return None;
@@ -1207,14 +1451,45 @@ impl Menu {
 
     fn write_list(&self, row: Option<Row>) -> String {
         let draft = draft_of(self.slot);
+        if let (Some(row @ Row::Act(Act::HerBody)), Some(her)) = (row, self.her()) {
+            let (at, list) = Self::her_presets(her);
+            let mut out = format!("{}\t{at}\n", row.id());
+            for (n, (_, name)) in list.iter().enumerate() {
+                let _ = writeln!(out, "{n}\t{}", clean(name));
+            }
+            return out;
+        }
         let (Some(row @ Row::Studio(_, kind)), Some(draft)) = (row, draft) else { return String::new() };
         let Some((at, list)) = choices(kind, self.slot, &draft) else { return String::new() };
-        let mut out = format!("{}\t{at}\n", row.id());
+        let mut out = format!("{}\t{at}", row.id());
+        if has_pictures(kind) {
+            // Where the pictures of this list are kept.
+            let kind: String = format!("{kind:?}").chars().filter(char::is_ascii_alphanumeric).collect();
+            let _ = write!(out, "\t{}.{kind}", self.slot.display_name());
+        }
+        out.push('\n');
         for (n, name) in list {
             let _ = writeln!(out, "{n}\t{}", clean(&name));
         }
         out
     }
+}
+
+/// What the rows of the woman in front say when there is none.
+const NOBODY: &str = "Look at a woman near you, then open the menu.";
+
+/// Name and value of her rows.
+fn her_label(act: Act, her: Option<&TargetedPed>) -> (String, String) {
+    let name = her.map_or("Her", |h| &h.display_name);
+    let whose = if her.is_some() { format!("{name}: ") } else { "Her ".to_owned() };
+    let value = her.map_or_else(|| "Nobody".to_owned(), |h| match act {
+        Act::HerBody => {
+            let (at, list) = Menu::her_presets(h);
+            list.into_iter().nth(at).map_or_else(String::new, |(_, n)| n)
+        }
+        _ => obody_naked::toggle_label(h.ped, h.handle).to_owned(),
+    });
+    (format!("{whose}{}", if act == Act::HerBody { "Body Preset" } else { "Clothes Off" }), value)
 }
 
 /// Names of the body and the face preset that are on.
@@ -1259,6 +1534,20 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
                 Act::ResetAll => ("Reset Everything", String::new()),
                 Act::ClearMakeup => ("Clear All Makeup", String::new()),
                 Act::RemoveHair => ("Remove All Body Hair", String::new()),
+                Act::Bare => ("Clothes Off", String::new()),
+                Act::HideUnderwear => {
+                    ("Hide Underwear", if underwear::is_hidden(workout_lead(slot)) { "ON" } else { "OFF" }.to_owned())
+                }
+                Act::BottomLayer => (
+                    "Bottom Layer",
+                    match underwear::layer_len(workout_lead(slot)) {
+                        0 => "Use what is worn now".to_owned(),
+                        1 => "1 piece".to_owned(),
+                        n => format!("{n} pieces"),
+                    },
+                ),
+                Act::RandomBody => ("Open a Random Preset", String::new()),
+                Act::HerBody | Act::HerBare => return her_label(a, None),
                 // The name says that changes are saved with it, the value what is in the place now.
                 _ => {
                     let open = Place::ALL.into_iter().find(|p| p.open() == a);
@@ -1374,10 +1663,15 @@ fn write_state(menu: Option<&Menu>, notice: &(u32, String)) -> String {
             face_mesh::Status::NoRefresh => "off",
         },
     );
+    put("bare", obody_naked::toggle_label(m.ped, m.handle));
     put("body_off", if m.slot.is_male() && !state::jason_body_enabled() { "1" } else { "0" });
     put("tabs", &TABS.iter().map(|t| t.0).collect::<Vec<_>>().join("|"));
     put("tab", &m.tab.to_string());
     put("find", &m.search);
+    if let Some((_, to)) = m.trying {
+        let busy = char_mix::is_putting_on() || hair_makeup::is_putting_on();
+        put("trying", &format!("{to} {}", u8::from(busy)));
+    }
 
     let (mut draft, mut saved) = (is.draft.clone(), m.saved.draft.clone());
     let skin_off = matches!(face_mesh::status(), face_mesh::Status::OtherHead | face_mesh::Status::NoRefresh);
@@ -1385,7 +1679,11 @@ fn write_state(menu: Option<&Menu>, notice: &(u32, String)) -> String {
         if m.search.is_empty() && tab_of(heading) != m.tab {
             continue;
         }
-        let (name, value) = label(row, m.slot, &draft);
+        let (name, value) = match row {
+            Row::Act(a) if a.is_hers() => her_label(a, m.her()),
+            Row::Act(Act::Bare) => (label(row, m.slot, &draft).0, obody_naked::toggle_label(m.ped, m.handle).to_owned()),
+            _ => label(row, m.slot, &draft),
+        };
         if !m.search.is_empty() {
             let place = format!("{} {heading} {name}", TABS[tab_of(heading)].0).to_lowercase();
             if !m.search.split_whitespace().all(|w| place.contains(w)) {
@@ -1394,6 +1692,8 @@ fn write_state(menu: Option<&Menu>, notice: &(u32, String)) -> String {
         }
         let n = number(row, &mut draft);
         let kind = match row {
+            Row::Act(Act::HerBody) => 'o',
+            Row::Act(a) if a.is_switch() => 't',
             Row::Act(_) => 'a',
             _ if n.is_some() => 'n',
             Row::Studio(_, WardrobeRowKind::Uncapped | WardrobeRowKind::ArmHair | WardrobeRowKind::WorkoutBody) => 't',
@@ -1588,6 +1888,10 @@ mod tests {
             let mut m = Menu {
                 slot,
                 ped: 0,
+                handle: 0,
+                other_since: None,
+                bared: false,
+                her: None,
                 tab: 0,
                 search: String::new(),
                 focus: None,
@@ -1596,6 +1900,7 @@ mod tests {
                 undo: Vec::new(),
                 redo: Vec::new(),
                 last_edit: None,
+                trying: None,
                 silent: 0,
             };
             let mut list = None;
@@ -1632,6 +1937,61 @@ mod tests {
             m.run("list", &id("Eye Color"), "", "", &mut list, 9_200);
             let eyes = list.take().unwrap();
             assert_eq!(eyes.lines().count(), EyeColor::ALL.len() + 1);
+
+            assert!(eyes.starts_with(&format!("{}\t0\t{}.EyeColor\n", id("Eye Color"), slot.display_name())), "{eyes}");
+            m.run("list", &id("Tanlines Style"), "", "", &mut list, 9_200);
+            assert_eq!(list.take().unwrap().lines().next().unwrap().split('\t').count(), 2, "no pictures of these");
+
+            // Trying choices on for their pictures leaves no trace.
+            let (before, undo) = (Shot::take(slot), m.undo.len());
+            let trying = |m: &Menu| {
+                let text = write_state(Some(m), &(0, String::new()));
+                text.lines().find_map(|l| l.strip_prefix("trying\t")).map(str::to_owned)
+            };
+            assert_eq!(trying(&m), None);
+            for n in [3, 5] {
+                assert_eq!(m.run("try", &id("Eye Color"), &n.to_string(), "", &mut list, 9_200), None);
+                assert!(trying(&m).unwrap().starts_with(&format!("{n} ")));
+            }
+            m.run("ping", "", "", "", &mut list, 9_200);
+            assert!(trying(&m).is_some() && Shot::take(slot) != before);
+            m.run("try", &id("Tanlines"), "1", "", &mut list, 9_200);
+            assert!(trying(&m).unwrap().starts_with("5 "), "only rows with pictures");
+            m.run("tried", "", "", "", &mut list, 9_200);
+            assert_eq!((Shot::take(slot), m.undo.len(), trying(&m)), (before.clone(), undo, None));
+            m.run("try", &id("Eye Color"), "2", "", &mut list, 9_200);
+            m.run("undo", "", "", "", &mut list, 9_200);
+            m.run("redo", "", "", "", &mut list, 9_200);
+            assert_eq!(Shot::take(slot), before, "another command ends it too");
+
+            // A ped that seems to be somebody else for a moment is no reason to stop.
+            assert_eq!([1_000, 4_999, 5_000].map(|t| m.is_other_self(t)), [false, false, true]);
+
+            // What the body window has too.
+            let said = m.run("step", &id("Clothes Off"), "1", "1", &mut list, 9_201).unwrap();
+            assert_eq!(said, format!("{}'s clothes can not come off now.", slot.display_name()));
+            assert!(!m.bared);
+            m.run("tab", "2", "", "", &mut list, 9_202);
+            assert!(line(&m, "Hide Underwear").ends_with("\tOFF\tt\t"));
+            m.run("step", &id("Hide Underwear"), "1", "1", &mut list, 9_203);
+            assert!(line(&m, "Hide Underwear").ends_with("\tON\tt\t"));
+            m.run("reset", &id("Hide Underwear"), "", "", &mut list, 9_204);
+            assert!(line(&m, "Hide Underwear").ends_with("\tOFF\tt\t"));
+            m.run("reset", &id("Hide Underwear"), "", "", &mut list, 9_204);
+            assert!(!underwear::is_hidden(workout_lead(slot)));
+            assert!(m.run("act", &id("Bottom Layer"), "", "", &mut list, 9_205).unwrap().ends_with("wears no bra, undies or bikini to use."));
+            let open_now = || Marks::take().preset.1;
+            let was_open = open_now();
+            let said = m.run("act", &id("Open a Random Preset"), "", "", &mut list, 9_206).unwrap();
+            assert!(said.starts_with("Open: ") && open_now() != was_open);
+            assert_eq!(m.run("undo", "", "", "", &mut list, 9_207).as_deref(), Some("Undone: Open a Random Preset"));
+            assert_eq!(open_now(), was_open);
+            m.run("tab", "0", "", "", &mut list, 9_208);
+            for (verb, name) in [("step", "Her Body Preset"), ("list", "Her Body Preset"), ("pick", "Her Body Preset"), ("step", "Her Clothes Off")] {
+                assert!(line(&m, name).contains("\tNobody\t"));
+                assert_eq!(m.run(verb, &id(name), "1", "1", &mut list, 9_209).as_deref(), Some(NOBODY));
+            }
+            assert!(list.is_none());
 
             // Saving: both halves under a new name, each with what belongs to it.
             assert!(m.undo.len() > 1);
