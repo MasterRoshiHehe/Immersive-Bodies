@@ -277,6 +277,11 @@ pub(crate) fn init(root: &Path) {
         }
     }
     apply_reset(&mut l);
+    if !tan_select::even(l.saved.shown_up, l.saved.shown_lo, UPPER_LAYERS, LOWER_LAYERS) {
+        // Saved before the layers were matched all round the waist: pick again from the tan she has.
+        (l.saved.shown_up, l.saved.shown_lo) = (None, None);
+        reselect(&mut l, 0, true);
+    }
     publish(&mut l, 0);
     tracing::info!("vi_body [tan]: start, {} ", describe(&l.saved, l.cfg.enabled));
     *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);

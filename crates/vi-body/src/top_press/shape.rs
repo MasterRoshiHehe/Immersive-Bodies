@@ -38,6 +38,8 @@ pub struct Mesh {
     pub hang: Vec<f32>,
     /// What each point hangs on. Nothing when that could not be read.
     pub holds: Vec<super::sits::Hold>,
+    /// The same before the garment got another size, if it did: the game goes on moving the points of its mesh by these.
+    pub own_holds: Vec<super::sits::Hold>,
     /// Where ogc-cloth has the points now. Nothing where it leaves them.
     pub lifted: Vec<V>,
 }
@@ -60,7 +62,7 @@ impl Mesh {
                 *hold = super::sits::mixed(&there, &share);
             }
         }
-        Mesh { points, faces: self.faces.clone(), hang: Vec::new(), holds, lifted: self.lifted.clone() }
+        Mesh { points, faces: self.faces.clone(), hang: Vec::new(), holds, own_holds: self.holds.clone(), lifted: self.lifted.clone() }
     }
 
     /// The same garment with its points where they come to lie on her, taken back to her skin as made. How tight it is
@@ -76,7 +78,7 @@ impl Mesh {
             let near = all.iter().map(|q| (sq(*p, q.0), q)).fold(None, |a: Option<(f32, &(V, V))>, b| a.filter(|a| a.0 <= b.0).or(Some(b)));
             near.map_or(0.0, |(_, q)| dot(sub(*p, q.0), q.1))
         }).collect();
-        Mesh { points, faces: self.faces.clone(), hang, holds: Vec::new(), lifted: Vec::new() }
+        Mesh { points, faces: self.faces.clone(), hang, holds: Vec::new(), own_holds: Vec::new(), lifted: Vec::new() }
     }
 }
 
@@ -88,6 +90,9 @@ const UNDER: f32 = 0.022;
 /// same way, at least this much: the other side of the breast has cloth too, and a thick cup has an inside. Faces are only
 /// drawn from the side they run round as hers do.
 const DEEP: f32 = 0.080;
+/// ogc-cloth has lifted its cloth out of her, so what still lies deeper than this is cloth of another place: that of the
+/// front, seen from the underside of the breast.
+const LIFTED_DEEP: f32 = 0.020;
 const FACING: f32 = 0.6;
 /// Below a big breast a loose top lies in deep creases that face less than that. A gap in the cloth all around which there is
 /// cloth, and most of which has cloth that faces this much the same way, is such a crease and no hole.
@@ -246,6 +251,8 @@ struct Grid {
     hang: Vec<[f32; 3]>,
     /// Places in creases of the cloth, see [`CREASED`].
     creases: Near,
+    /// Cloth this far under her skin still covers it.
+    deep: f32,
 }
 
 /// Cloth over a place: how high it is there now, and how high it was made.
@@ -260,7 +267,7 @@ const CELL: f32 = 0.02;
 impl Grid {
     fn new(faces: Vec<[V; 3]>, hang: Vec<[f32; 3]>, lo: V, hi: V) -> Grid {
         let n: [usize; 3] = std::array::from_fn(|k| ((hi[k] - lo[k]) / CELL) as usize + 1);
-        let mut g = Grid { lo, n, cells: vec![Vec::new(); n[0] * n[1] * n[2]], faces: Vec::new(), hang, creases: Near::default() };
+        let mut g = Grid { lo, n, cells: vec![Vec::new(); n[0] * n[1] * n[2]], faces: Vec::new(), hang, creases: Near::default(), deep: DEEP };
         for (i, f) in faces.iter().enumerate() {
             let at = |k: usize, v: f32| (((v - lo[k]) / CELL).max(0.0) as usize).min(n[k] - 1);
             let range = |k: usize| at(k, f[0][k].min(f[1][k]).min(f[2][k]))..=at(k, f[0][k].max(f[1][k]).max(f[2][k]));
@@ -327,7 +334,7 @@ impl Grid {
         let mut best: Option<(Hit, u32)> = None;
         self.along(o, n, |f, &[a, b, c]| {
             let along = || { let face = cross(sub(b, a), sub(c, a)); dot(face, n) > facing * len(face) };
-            let hit = meets(o, n, [a, b, c]).filter(|h| (-SHALLOW..=OVER).contains(&h.0) || (-DEEP..-SHALLOW).contains(&h.0) && along()).map(|(height, u, v)| {
+            let hit = meets(o, n, [a, b, c]).filter(|h| (-SHALLOW..=OVER).contains(&h.0) || (-self.deep..-SHALLOW).contains(&h.0) && along()).map(|(height, u, v)| {
                 let hang = self.hang.get(f as usize).map_or(height, |h| h[0] * (1.0 - u - v) + h[1] * u + h[2] * v);
                 (Hit { height, hang }, f)
             });
@@ -567,7 +574,7 @@ pub fn look(mesh: &Mesh) -> (Over, Option<Cloth>) {
         let (near, hang): (Vec<_>, Vec<_>) = near.unzip();
         Grid::new(near, if mesh.hang.is_empty() { Vec::new() } else { hang }, lo, hi)
     };
-    let lifted = (!mesh.lifted.is_empty()).then(|| near(&mesh.lifted));
+    let lifted = (!mesh.lifted.is_empty()).then(|| Grid { deep: LIFTED_DEEP, ..near(&mesh.lifted) });
     let mut cloth = Cloth { grid: near(&mesh.points), lifted, rims: Vec::new(), cells: [[FREE; N]; 2] };
     let heights: Vec<f32> = skin().filter_map(|(_, _, p)| cloth.grid.lowest(p.0, p.1)).map(|h| h.hang).collect();
     if heights.len() < LEAST {
@@ -621,6 +628,21 @@ pub fn alike(a: &[Cloth], b: &[Cloth]) -> bool {
         }).count();
         off <= N / 8
     })
+}
+
+/// How far the edges moved from one reading of the same clothes to the next, at all but a tenth of the places beside them.
+pub fn edges_moved(a: &[Cloth], b: &[Cloth]) -> f32 {
+    const BESIDE: f32 = 0.025;
+    if a.len() != b.len() {
+        return f32::MAX;
+    }
+    let mut off: Vec<f32> = a.iter().zip(b).flat_map(|(a, b)| skin().filter_map(move |(side, i, _)| {
+        // Inside the edge it counts below nothing, so that a place the edge went over counts in full.
+        let [x, y] = [a, b].map(|c| c.cells[side][i]).map(|c| if c.height.is_some() { -c.edge } else { c.edge });
+        (x.abs().min(y.abs()) < BESIDE).then(|| (x.clamp(-BESIDE, BESIDE) - y.clamp(-BESIDE, BESIDE)).abs())
+    })).collect();
+    off.sort_unstable_by(f32::total_cmp);
+    off.get(off.len() * 9 / 10).copied().unwrap_or(0.0)
 }
 
 /// Has ogc-cloth moved any of these?

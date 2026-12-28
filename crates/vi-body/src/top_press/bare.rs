@@ -4,6 +4,9 @@
 //! covers less, and there would be holes. What is left out is kept for each person, put together from all she wears, and
 //! looked at again in every frame it is drawn. So it can be changed while she wears the clothes, for her alone, and the
 //! game's own list comes back with the size.
+//!
+//! What shows depends on more than the size: how large her breasts are, how the top presses them, where one looks from. So
+//! under tops that ogc-cloth keeps off her skin her whole chest is drawn, in every size.
 
 use std::sync::Mutex;
 
@@ -33,6 +36,24 @@ pub fn bare(made: &[Lies], shown: &[Lies]) -> Regions {
         }
     }
     out
+}
+
+/// All of her chest, from side to side and from below the breasts to the collarbones.
+pub fn chest() -> Regions {
+    static CHEST: std::sync::OnceLock<Regions> = std::sync::OnceLock::new();
+    *CHEST.get_or_init(|| {
+        let mut out = Regions::default();
+        let mut arms = Regions::default();
+        for (region, p, _) in &PLACES {
+            let (word, bit) = (usize::from(region / 64), 1u64 << (region % 64));
+            if p[0].abs() > 0.235 {
+                arms[word] |= bit;
+            } else if p[0].abs() < 0.19 && p[1] < 0.03 {
+                out[word] |= bit;
+            }
+        }
+        std::array::from_fn(|i| out[i] & !arms[i])
+    })
 }
 
 /// The place, and four around it on the skin.
@@ -174,6 +195,16 @@ mod tests {
         let edge = regions_at(0.255, 0.45);
         (0..4).for_each(|i| below[i] &= !edge[i]);
         assert!(below != Regions::default() && (0..4).all(|i| below[i] & out[i] == 0), "what lies well below it stays left out");
+    }
+
+    #[test]
+    fn the_whole_chest_is_front_and_sides() {
+        let (chest, front) = (chest(), regions_at(0.19, 0.40));
+        assert!((0..4).all(|i| front[i] & !chest[i] == 0), "all of the front");
+        let n: u32 = chest.iter().map(|w| w.count_ones()).sum();
+        assert!((70..100).contains(&n), "{n} regions");
+        let back = PLACES.iter().filter(|(_, p, _)| p[1] > 0.09).any(|(k, ..)| chest[usize::from(k / 64)] >> (k % 64) & 1 == 1);
+        assert!(!back, "not her back");
     }
 
     #[test]

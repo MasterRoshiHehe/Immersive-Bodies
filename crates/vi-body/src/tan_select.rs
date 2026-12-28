@@ -60,8 +60,9 @@ pub(crate) fn pick(
     Some((bi, bs))
 }
 
-/// How much a tan difference across the waist seam costs, against the area-weighted fit error of a zone.
-pub(crate) const SEAM_WEIGHT: f32 = 0.5;
+/// How much tan drawn at the waist that she does not have there (or the other way round) costs, against the area-weighted
+/// fit error of a zone.
+pub(crate) const WAIST_WEIGHT: f32 = 1.0;
 
 /// Sums for one zone's fit: s = strength, error(s) = a s^2 - 2 b s + c.
 fn sums(levels: &[f32; 8], profile: &[f32; 8], w: &[f32; 8]) -> (f32, f32, f32) {
@@ -74,53 +75,39 @@ fn sums(levels: &[f32; 8], profile: &[f32; 8], w: &[f32; 8]) -> (f32, f32, f32) 
     (a, b, c)
 }
 
-/// Strengths for one upper and one lower layer (`None` = no layer) that fit both zones and keep the waist seam even,
-/// and the total cost. Per side of the seam (front, back) with t the tan tracked next to it (belly with hips, lower
-/// back with butt), the seam adds SEAM_WEIGHT * ((su eu - sl el)^2 + (su eu - t)^2 + (sl el - t)^2) to the zones'
-/// fit errors: both halves meet evenly, at the tan she really has there.
+/// Whether the tan of these two layers meets without a line: neither has any at the waist, or both have it all the way
+/// round. In the second case they need the same strength.
+pub(crate) fn meets(up: Option<&TanLayer>, lo: Option<&TanLayer>) -> bool {
+    up.is_some_and(|l| l.waist) == lo.is_some_and(|l| l.waist)
+}
+
+/// Strengths for one upper and one lower layer (`None` = no layer) and the total cost; `None` when they would show a line
+/// at the waist.
 fn fit_pair(
     up: (&[f32; 8], Option<&TanLayer>, &[f32; 8]),
     lo: (&[f32; 8], Option<&TanLayer>, &[f32; 8]),
-) -> (f32, f32, f32) {
+) -> Option<(f32, f32, f32)> {
     const ZERO: [f32; 8] = [0.0; 8];
-    let (pu, eu) = up.1.map_or((&ZERO, [0.0; 2]), |l| (&l.profile, l.edge));
-    let (pl, el) = lo.1.map_or((&ZERO, [0.0; 2]), |l| (&l.profile, l.edge));
-    let (au, bu, cu) = sums(up.0, pu, up.2);
-    let (al, bl, cl) = sums(lo.0, pl, lo.2);
-    // Front: belly (upper 1) with groin and hips (lower 0, 1); back: lower back (upper 4) with butt (lower 2).
+    if !meets(up.1, lo.1) {
+        return None;
+    }
+    let (au, bu, cu) = sums(up.0, up.1.map_or(&ZERO, |l| &l.profile), up.2);
+    let (al, bl, cl) = sums(lo.0, lo.1.map_or(&ZERO, |l| &l.profile), lo.2);
+    // The tan tracked next to the waist. Front: belly (upper 1) with groin and hips (lower 0, 1); back: lower back
+    // (upper 4) with butt (lower 2).
     let t = [(up.0[1] + 0.5 * (lo.0[0] + lo.0[1])) * 0.5, (up.0[4] + lo.0[2]) * 0.5];
-    let w = SEAM_WEIGHT;
-    let mut q11 = au;
-    let mut q22 = al;
-    let mut q12 = 0.0;
-    let mut g1 = bu;
-    let mut g2 = bl;
-    let mut k = cu + cl;
-    for s in 0..2 {
-        q11 += 2.0 * w * eu[s] * eu[s];
-        q22 += 2.0 * w * el[s] * el[s];
-        q12 -= w * eu[s] * el[s];
-        g1 += w * eu[s] * t[s];
-        g2 += w * el[s] * t[s];
-        k += 2.0 * w * t[s] * t[s];
-    }
-    let cost = |su: f32, sl: f32| q11 * su * su + q22 * sl * sl + 2.0 * q12 * su * sl - 2.0 * g1 * su - 2.0 * g2 * sl + k;
-    let best_u = |sl: f32| if q11 > 0.0 { ((g1 - q12 * sl) / q11).clamp(0.0, 1.0) } else { 0.0 };
-    let best_l = |su: f32| if q22 > 0.0 { ((g2 - q12 * su) / q22).clamp(0.0, 1.0) } else { 0.0 };
-    let det = q11 * q22 - q12 * q12;
-    let (mut su, mut sl) = if det.abs() > 1e-9 {
-        ((g1 * q22 - q12 * g2) / det, (q11 * g2 - q12 * g1) / det)
+    let (tt, w) = (t[0] * t[0] + t[1] * t[1], WAIST_WEIGHT);
+    let best = |a: f32, b: f32| if a > 0.0 { (b / a).clamp(0.0, 1.0) } else { 0.0 };
+    let error = |a: f32, b: f32, s: f32| a * s * s - 2.0 * b * s;
+    let (su, sl, e) = if up.1.is_some_and(|l| l.waist) {
+        let (a, b) = (au + al + 2.0 * w, bu + bl + w * (t[0] + t[1]));
+        let s = best(a, b);
+        (s, s, error(a, b, s))
     } else {
-        (best_u(0.0), 0.0)
+        let (su, sl) = (best(au, bu), best(al, bl));
+        (su, sl, error(au, bu, su) + error(al, bl, sl))
     };
-    su = su.clamp(0.0, 1.0);
-    sl = sl.clamp(0.0, 1.0);
-    // Clamping may move the joint minimum: a few alternating exact steps settle it inside 0..1.
-    for _ in 0..8 {
-        su = best_u(sl);
-        sl = best_l(su);
-    }
-    (su, sl, cost(su, sl).max(0.0))
+    Some((su, sl, (e + cu + cl + w * tt).max(0.0)))
 }
 
 /// (layer, strength) for the upper and the lower zone together, so their tan meets evenly at the waist.
@@ -152,7 +139,7 @@ pub(crate) fn pick_pair(
     let mut best: Option<(Option<usize>, Option<usize>, f32, f32, f32)> = None;
     for u in cand(up.0, up.1.len()) {
         for l in cand(lo.0, lo.1.len()) {
-            let (su, sl, e) = eval(u, l);
+            let Some((su, sl, e)) = eval(u, l) else { continue };
             if best.is_none_or(|b| e < b.4) {
                 best = Some((u, l, su, sl, e));
             }
@@ -161,12 +148,19 @@ pub(crate) fn pick_pair(
     let Some((mut bu, mut bl, mut su, mut sl, be)) = best else { return (None, None) };
     let cur_ok = |c: Option<usize>, n: usize, levels: &[f32; 8]| c.is_none_or(|i| i < n && max(levels) >= MIN_LEVEL);
     if (current.0, current.1) != (bu, bl) && cur_ok(current.0, up.1.len(), up.0) && cur_ok(current.1, lo.1.len(), lo.0) {
-        let (cu, cl, ce) = eval(current.0, current.1);
-        if be >= ce * SWITCH_GAIN - 1e-6 {
+        if let Some((cu, cl, ce)) = eval(current.0, current.1)
+            && be >= ce * SWITCH_GAIN - 1e-6
+        {
             (bu, bl, su, sl) = (current.0, current.1, cu, cl);
         }
     }
     (bu.map(|i| (i, su)), bl.map(|i| (i, sl)))
+}
+
+/// Whether what is shown on both halves meets without a line at the waist.
+pub(crate) fn even(up: Shown, lo: Shown, uppers: &[TanLayer], lowers: &[TanLayer]) -> bool {
+    let (u, l) = (up.map(|(i, _)| &uppers[i]), lo.map(|(i, _)| &lowers[i]));
+    meets(u, l) && (!u.is_some_and(|l| l.waist) || up.map(|z| z.1) == lo.map(|z| z.1))
 }
 
 /// Strength in percent as the game takes it, in steps of 5 (0 = no layer).
@@ -239,8 +233,8 @@ mod tests {
         assert!(pick_up([0.01; 8]).is_none());
         // Two made-up shapes; levels halfway between them: whichever is shown stays shown.
         let two = [
-            TanLayer { layer: 1, item: "a", profile: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], edge: [0.0; 2], neck: 0.0 },
-            TanLayer { layer: 2, item: "b", profile: [1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 0.2, 0.2], edge: [0.0; 2], neck: 0.0 },
+            TanLayer { layer: 1, item: "a", profile: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], waist: false, neck: 0.0 },
+            TanLayer { layer: 2, item: "b", profile: [1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 0.2, 0.2], waist: false, neck: 0.0 },
         ];
         let w = [1.0; 8];
         let mid = [0.5, 0.5, 0.5, 0.5, 0.05, 0.05, 0.05, 0.05];
@@ -257,9 +251,8 @@ mod tests {
 
     /// Tan left on each side of the waist seam (front and back) as drawn.
     fn seam_gap(p: (Option<(usize, f32)>, Option<(usize, f32)>)) -> f32 {
-        let e = |z: Option<(usize, f32)>, layers: &[TanLayer]| z.map_or([0.0; 2], |(i, s)| layers[i].edge.map(|x| x * s));
-        let (a, b) = (e(p.0, UPPER_LAYERS), e(p.1, LOWER_LAYERS));
-        (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
+        let e = |z: Option<(usize, f32)>, layers: &[TanLayer]| z.map_or(0.0, |(i, s)| if layers[i].waist { s } else { 0.0 });
+        (e(p.0, UPPER_LAYERS) - e(p.1, LOWER_LAYERS)).abs()
     }
 
     #[test]
@@ -269,22 +262,37 @@ mod tests {
         let u = [0.052, 0.026, 0.131, 0.091, 0.052, 0.250, 0.427, 0.428];
         let l = [0.0, 0.052, 0.026, 0.219, 0.428, 0.428, 0.343, 0.0004];
         let p = pair(u, l, (None, None));
-        assert!(seam_gap(p) < 0.05, "{p:?} gap {}", seam_gap(p));
+        assert!(seam_gap(p) < 1e-6, "{p:?} gap {}", seam_gap(p));
         let lo = &LOWER_LAYERS[p.1.unwrap().0];
         assert!(lo.profile[0] == 0.0 && lo.profile[6] > 0.9, "shorts line below: {} {p:?} up {}", lo.item, UPPER_LAYERS[p.0.unwrap().0].item);
         // Even when the old pair is the one shown, it is left for an even one.
         let old_u = UPPER_LAYERS.iter().position(|x| x.layer == 0x6A80_19C0).unwrap();
         let old_l = LOWER_LAYERS.iter().position(|x| x.layer == 0xE7DE_2406).unwrap();
         let q = pair(u, l, (Some(old_u), Some(old_l)));
-        assert!(seam_gap(q) < 0.05, "{q:?}");
+        assert!(seam_gap(q) < 1e-6, "{q:?}");
         // Sunbathing nude: full tan both halves, about the same strength, seam even.
         let r = pair([0.7; 8], [0.5; 8], (None, None));
-        assert!(seam_gap(r) < 0.1, "{r:?} gap {}", seam_gap(r));
+        assert!(seam_gap(r) < 1e-6, "{r:?} gap {}", seam_gap(r));
         // Every single-zone test case still gives a seam no worse than 0.1 when paired.
         for lv in [0.2f32, 0.5, 0.9] {
             for (ul, ll) in [(&UPPER_LAYERS[0], &LOWER_LAYERS[1]), (&UPPER_LAYERS[8], &LOWER_LAYERS[3])] {
                 let p = pair(ul.profile.map(|x| x * lv), ll.profile.map(|x| x * lv), (None, None));
-                assert!(seam_gap(p) < 0.1, "{} {} {lv}: {p:?}", ul.item, ll.item);
+                assert!(seam_gap(p) < 1e-6, "{} {} {lv}: {p:?}", ul.item, ll.item);
+            }
+        }
+    }
+
+    #[test]
+    fn no_line_at_the_waist_whatever_she_wore_in_the_sun() {
+        // Each half as tanned as any layer makes it, at any strength, also with the other half bare or an uneven pair shown.
+        for ul in UPPER_LAYERS {
+            for ll in LOWER_LAYERS {
+                for (a, b) in [(0.9, 0.9), (0.5, 0.75), (0.8, 0.1), (0.0, 0.6), (0.6, 0.0)] {
+                    for cur in [(None, None), (Some(8), Some(0)), (Some(0), Some(2))] {
+                        let p = pair(ul.profile.map(|x| x * a), ll.profile.map(|x| x * b), cur);
+                        assert!(seam_gap(p) < 1e-6, "{} {a} {} {b}: {p:?}", ul.item, ll.item);
+                    }
+                }
             }
         }
     }

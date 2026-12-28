@@ -10,6 +10,9 @@
 //!    sliders & toggles for all 4 characters (`Mandy`, `Vicky`, `Lucia`, `Jason`) from anywhere.
 
 mod accessory_guard;
+mod arm_bend;
+mod arm_room;
+mod arm_side;
 mod live_preview;
 mod body_details;
 mod bones;

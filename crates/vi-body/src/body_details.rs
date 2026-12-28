@@ -1706,14 +1706,38 @@ fn tune_mode5_delta_for_skin(delta: [f32; 3], base_chromo: [f32; 3]) -> Option<[
     Some([new_mel, 0.0, new_hem])
 }
 
+/// The game's own skin layers on Lucia (she always wears them, clothed or not) that treat the upper and the lower body
+/// differently, so that the whole upper body has another colour than the legs.
+/// Shine: one record a zone, all at 50 %, but the upper body's material has twice the strength (1.0) of the legs' and the
+/// head's (0.5).
+const OV_GAME_SHINE_UPPER: u32 = 0x4DC3_2DB8;
+/// Sunburn of the legs, 40 %: it starts at the waist, where the upper body's (3239_37A8, 3D0D_BA36) has none.
+const OV_GAME_SUNBURN_LOWER: u32 = 0x5970_2E07;
+/// Full tan of the head, upper and lower body, 20 % each. Even as it is, but not under the dynamic tan, which replaced it on
+/// one half and came on top of it on the other.
+const OV_GAME_TAN: [u32; 3] = [0xFB86_8AB3, 0xEB27_9B01, 0x3167_B718];
+
+/// The opacity one of the game's own skin layers gets so that Lucia's halves are treated alike; `None` leaves it out.
+/// `dynamic_tan`: the tan of `tan.rs` is on.
+fn even_halves(layer: u32, pct: i32, dynamic_tan: bool) -> Option<i32> {
+    match layer {
+        OV_GAME_SHINE_UPPER => Some(pct / 2),
+        OV_GAME_SUNBURN_LOWER => None,
+        l if dynamic_tan && OV_GAME_TAN.contains(&l) => None,
+        _ => Some(pct),
+    }
+}
+
 /// Shared helper to merge our active `(preset_hash, opacity_pct)` entries into the Xbox title's `AtArrU32`/`AtArrI32`,
 /// also remapping incompatible light-peach vulva overlays on dark skin shades.
-/// Preserves every original entry's opacity (defaulting to `100` if `preset_ops` was null/mismatched).
+/// `even`: for Lucia, whether the dynamic tan is on (`even_halves`).
+/// Preserves every other original entry's opacity (defaulting to `100` if `preset_ops` was null/mismatched).
 unsafe fn merge_overlay_arrays(
     presets: *const AtArrU32,
     preset_ops: *const AtArrI32,
     extra: &[(u32, i32)],
     shade: Option<BodySkinShade>,
+    even: Option<bool>,
     p_buf: &mut [u32; 144],
     o_buf: &mut [i32; 144],
 ) -> (usize, bool) {
@@ -1746,8 +1770,12 @@ unsafe fn merge_overlay_arrays(
                 if mapped != orig_h {
                     remapped = true;
                 }
+                let pct = o_src.map_or(100, |s| s[i]);
+                let new_pct = even.map_or(Some(pct), |tan| even_halves(mapped, pct, tan));
+                remapped |= new_pct != Some(pct);
+                let Some(new_pct) = new_pct else { continue };
                 p_buf[len] = mapped;
-                o_buf[len] = o_src.map_or(100, |s| s[i]);
+                o_buf[len] = new_pct;
                 len += 1;
             }
         }
@@ -1799,7 +1827,8 @@ unsafe extern "system" fn hook_build_skin_overlays(
             extra[extra_n] = (OV_AREOLA_FR1_NATIVE, 100);
             extra_n += 1;
         }
-        if extra_n > 0 || matches!(shade, Some(BodySkinShade::RichBrown | BodySkinShade::DeepEbony)) {
+        let even = (slot == CharacterSlot::Lucia).then(|| crate::tan::dyn_for(slot).is_some());
+        if extra_n > 0 || even.is_some() || matches!(shade, Some(BodySkinShade::RichBrown | BodySkinShade::DeepEbony)) {
             let mut p_buf = [0u32; 144];
             let mut o_buf = [100i32; 144];
             let (len, remapped) = unsafe {
@@ -1808,6 +1837,7 @@ unsafe extern "system" fn hook_build_skin_overlays(
                     preset_ops,
                     &extra[..extra_n],
                     shade,
+                    even,
                     &mut p_buf,
                     &mut o_buf,
                 )
@@ -1874,7 +1904,8 @@ unsafe extern "system" fn hook_build_skin_overlays_alt(
             extra[extra_n] = (OV_AREOLA_FR1_NATIVE, 100);
             extra_n += 1;
         }
-        if extra_n > 0 || matches!(shade, Some(BodySkinShade::RichBrown | BodySkinShade::DeepEbony)) {
+        let even = (slot == CharacterSlot::Lucia).then(|| crate::tan::dyn_for(slot).is_some());
+        if extra_n > 0 || even.is_some() || matches!(shade, Some(BodySkinShade::RichBrown | BodySkinShade::DeepEbony)) {
             let mut p_buf = [0u32; 144];
             let mut o_buf = [100i32; 144];
             let (len, remapped) = unsafe {
@@ -1883,6 +1914,7 @@ unsafe extern "system" fn hook_build_skin_overlays_alt(
                     preset_ops,
                     &extra[..extra_n],
                     shade,
+                    even,
                     &mut p_buf,
                     &mut o_buf,
                 )
@@ -5296,6 +5328,40 @@ mod tests {
             apply_face_mix_appearance_override(manual, true, true, BodySkinShade::Light);
         assert_eq!(after_manual.head_ethnicity, HeadEthnicity::Default);
         assert_eq!(after_manual.effective_body_skin_shade(), Some(BodySkinShade::DeepEbony));
+    }
+
+    #[test]
+    fn lucias_halves_get_the_same_shine_sunburn_and_tan() {
+        // The 13 layers the game puts on her, with their opacities (character_kits_streamed, and the count in the log of
+        // 2026-12-27 04:34 UTC: 13 + 3 of ours - 1 replaced = 15).
+        let game: [(u32, i32); 13] = [
+            (0xEB27_9B01, 20), (0x3167_B718, 20), (0xFB86_8AB3, 20), (0x4F07_CC8A, 20), (0x3239_37A8, 20),
+            (0x7021_B9A5, 40), (0x3D0D_BA36, 40), (0x5970_2E07, 40), (0x4DC3_2DB8, 50), (0xE563_72E8, 50),
+            (0xB36C_4263, 50), (OV_GENITAL_LUCIA_STOCK, 100), (OV_AREOLA_FR1_NATIVE, 100),
+        ];
+        let (h, o) = (game.map(|g| g.0), game.map(|g| g.1));
+        let p = AtArrU32 { cap: 13, count: 13, data: h.as_ptr() };
+        let q = AtArrI32 { cap: 13, count: 13, data: o.as_ptr() };
+        let run = |extra: &[(u32, i32)], even: Option<bool>| {
+            let (mut pb, mut ob) = ([0u32; 144], [100i32; 144]);
+            let (n, changed) = unsafe { merge_overlay_arrays(&p, &q, extra, None, even, &mut pb, &mut ob) };
+            (pb[..n].iter().copied().zip(ob[..n].iter().copied()).collect::<Vec<_>>(), changed)
+        };
+        let of = |v: &[(u32, i32)], l: u32| v.iter().find(|e| e.0 == l).map(|e| e.1);
+        // Anyone else: as the game made it.
+        assert_eq!(run(&[], None), (game.to_vec(), false));
+        // Tan off: shine 0.25 on all three (opacity x the material's strength), no sunburn at the waist, her own tan stays.
+        let (v, changed) = run(&[], Some(false));
+        assert!(changed);
+        assert_eq!(v.len(), 12);
+        let shine = [(0x4DC3_2DB8, 1.0), (0xE563_72E8, 0.5), (0xB36C_4263, 0.5)].map(|(l, k)| of(&v, l).unwrap() as f32 * k);
+        assert_eq!(shine, [25.0; 3]);
+        assert_eq!(of(&v, 0x5970_2E07), None);
+        assert_eq!((of(&v, 0xEB27_9B01), of(&v, 0x3167_B718)), (Some(20), Some(20)));
+        // Tan on: only the dynamic layers are left of the tan, at their own strength.
+        let (v, _) = run(&[(0xEB27_9B01, 60), (0x3AAA_0001, 60)], Some(true));
+        assert_eq!((of(&v, 0xEB27_9B01), of(&v, 0x3AAA_0001)), (Some(60), Some(60)));
+        assert_eq!((of(&v, 0x3167_B718), of(&v, 0xFB86_8AB3)), (None, None));
     }
 
     #[test]

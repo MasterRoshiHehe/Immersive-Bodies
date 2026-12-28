@@ -10,11 +10,13 @@ pub(crate) const LOWER_REGIONS: [&str; 8] = ["groin", "hips", "butt", "thighs_up
 pub(crate) const UPPER_AREA: [f32; 8] = [0.0844, 0.1113, 0.0267, 0.0907, 0.0675, 0.1140, 0.0708, 0.1524];
 pub(crate) const LOWER_AREA: [f32; 8] = [0.0280, 0.0211, 0.0760, 0.2044, 0.1593, 0.0379, 0.2107, 0.1205];
 
-/// `edge`: mask brightness on the waist seam where the upper and lower body meshes meet (front, back), divided by
-/// the full-tan layer's. Upper and lower tan must be equal there or a line shows at the waist.
+/// `waist`: the layer tans all the way round the waist, where the upper and the lower body meet; false: none of it there.
+/// Within 0.05 of the full tan at each of the 30 shared points of the middle meshes, so two layers that both have it meet
+/// evenly at equal strength. Layers with only part of the waist tanned have no partner on the other half and are left out
+/// (upper 0C036957, 9FF79141, 75550CA1, 8861B04B; lower A5C47AFD, 93FD41AD).
 /// `neck` (upper layers): mask brightness where the body meets the head (the 31 shared neck vertices of body.glb),
 /// divided by FACE_LAYER's on the head side. The face layer is drawn at the upper strength times this, so no line shows.
-pub(crate) struct TanLayer { pub(crate) layer: u32, pub(crate) item: &'static str, pub(crate) profile: [f32; 8], pub(crate) edge: [f32; 2], pub(crate) neck: f32 }
+pub(crate) struct TanLayer { pub(crate) layer: u32, pub(crate) item: &'static str, pub(crate) profile: [f32; 8], pub(crate) waist: bool, pub(crate) neck: f32 }
 
 /// The game's face tan layer with the fullest face (item BE8B1A6F, mask b522f4dc): mean 124 of 255 on the head,
 /// 130 at the neck (TEXCOORD_0), where the full body tan EB279B01 is 147.
@@ -23,42 +25,36 @@ pub(crate) const FACE_LAYER: u32 = 0x2D69_6E78;
 pub(crate) const FACE_NECK_RAW: f32 = 130.0;
 
 pub(crate) const UPPER_LAYERS: &[TanLayer] = &[
-    TanLayer { layer: 0x7D36BF2D, item: "02D65BCD", profile: [0.147, 0.030, 0.388, 0.016, 0.000, 0.178, 0.983, 0.648], edge: [0.000, 0.000], neck: 0.445 },
-    TanLayer { layer: 0xFE4BCDE8, item: "0D23D0FA", profile: [0.974, 0.719, 1.000, 1.000, 0.967, 1.000, 1.000, 1.000], edge: [1.000, 1.000], neck: 1.133 },
-    TanLayer { layer: 0xC5F850AF, item: "0F207461", profile: [0.128, 0.030, 0.252, 0.016, 0.000, 0.168, 0.975, 0.644], edge: [0.000, 0.000], neck: 0.323 },
-    TanLayer { layer: 0xDB4A87E6, item: "13495D49", profile: [0.969, 0.785, 1.000, 0.994, 0.944, 0.999, 1.000, 1.000], edge: [1.000, 1.000], neck: 1.133 },
-    TanLayer { layer: 0xE78DA06C, item: "218EF9D4", profile: [0.962, 0.785, 1.000, 0.969, 0.923, 0.997, 1.000, 1.000], edge: [1.000, 1.000], neck: 1.133 },
-    TanLayer { layer: 0x0C036957, item: "2329FD06", profile: [0.954, 0.826, 0.758, 0.169, 0.419, 0.219, 1.000, 0.656], edge: [1.000, 0.380], neck: 0.721 },
-    TanLayer { layer: 0x9FF79141, item: "5A72EB9B", profile: [0.903, 0.362, 0.758, 0.186, 0.178, 0.226, 1.000, 0.656], edge: [1.000, 0.380], neck: 0.721 },
-    TanLayer { layer: 0x232E8B0E, item: "649B9F5A", profile: [0.344, 0.057, 0.999, 0.565, 0.000, 0.980, 1.000, 1.000], edge: [0.000, 0.000], neck: 1.130 },
-    TanLayer { layer: 0xEB279B01, item: "707AB718", profile: [1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000], edge: [1.000, 1.000], neck: 1.133 },
-    TanLayer { layer: 0xFBDC3C6A, item: "7EB5538D", profile: [0.870, 0.184, 0.758, 0.084, 0.000, 0.224, 1.000, 0.656], edge: [0.000, 0.000], neck: 0.721 },
-    TanLayer { layer: 0x75550CA1, item: "9309542C", profile: [1.000, 0.894, 1.000, 1.000, 0.793, 1.000, 1.000, 1.000], edge: [0.434, 0.001], neck: 1.133 },
-    TanLayer { layer: 0x328129B3, item: "97E205F2", profile: [1.000, 0.826, 1.000, 1.000, 0.751, 1.000, 1.000, 1.000], edge: [0.000, 0.000], neck: 1.150 },
-    TanLayer { layer: 0x8FBA6434, item: "9D6210E6", profile: [0.126, 0.031, 0.084, 0.266, 0.000, 0.156, 1.000, 0.656], edge: [0.000, 0.000], neck: 0.319 },
-    TanLayer { layer: 0x8861B04B, item: "9EC020CD", profile: [1.000, 0.930, 1.000, 1.000, 0.609, 1.000, 1.000, 1.000], edge: [0.744, 0.000], neck: 1.133 },
-    TanLayer { layer: 0x844C4D58, item: "A838A69F", profile: [0.429, 0.203, 0.406, 0.648, 0.174, 0.348, 0.790, 0.617], edge: [0.000, 0.000], neck: 0.608 },
-    TanLayer { layer: 0x6A8019C0, item: "AB732D08", profile: [0.093, 0.028, 0.634, 0.537, 0.000, 0.420, 1.000, 0.766], edge: [0.000, 0.000], neck: 0.937 },
-    TanLayer { layer: 0x5E5B87D3, item: "ADCDB0A9", profile: [0.126, 0.030, 0.001, 0.016, 0.000, 0.142, 0.855, 0.586], edge: [0.000, 0.000], neck: 0.001 },
-    TanLayer { layer: 0x48FED6AE, item: "B5ED4208", profile: [0.175, 0.028, 0.011, 0.082, 0.000, 0.174, 1.000, 0.656], edge: [0.000, 0.000], neck: 0.003 },
-    TanLayer { layer: 0x32DF30D7, item: "B955C7B9", profile: [0.126, 0.030, 0.123, 0.016, 0.000, 0.159, 0.965, 0.639], edge: [0.000, 0.000], neck: 0.166 },
-    TanLayer { layer: 0xB0C432DA, item: "FEE33479", profile: [0.235, 0.279, 0.964, 0.666, 0.368, 0.972, 0.997, 0.997], edge: [0.992, 0.993], neck: 1.127 },
-    TanLayer { layer: 0x6BD122BE, item: "VIBODY_TANK", profile: [0.181, 0.261, 1.000, 0.660, 0.152, 1.000, 1.000, 1.000], edge: [0.000, 0.000], neck: 1.150 },
+    TanLayer { layer: 0x7D36BF2D, item: "02D65BCD", profile: [0.147, 0.030, 0.388, 0.016, 0.000, 0.178, 0.983, 0.648], waist: false, neck: 0.445 },
+    TanLayer { layer: 0xFE4BCDE8, item: "0D23D0FA", profile: [0.974, 0.719, 1.000, 1.000, 0.967, 1.000, 1.000, 1.000], waist: true, neck: 1.133 },
+    TanLayer { layer: 0xC5F850AF, item: "0F207461", profile: [0.128, 0.030, 0.252, 0.016, 0.000, 0.168, 0.975, 0.644], waist: false, neck: 0.323 },
+    TanLayer { layer: 0xDB4A87E6, item: "13495D49", profile: [0.969, 0.785, 1.000, 0.994, 0.944, 0.999, 1.000, 1.000], waist: true, neck: 1.133 },
+    TanLayer { layer: 0xE78DA06C, item: "218EF9D4", profile: [0.962, 0.785, 1.000, 0.969, 0.923, 0.997, 1.000, 1.000], waist: true, neck: 1.133 },
+    TanLayer { layer: 0x232E8B0E, item: "649B9F5A", profile: [0.344, 0.057, 0.999, 0.565, 0.000, 0.980, 1.000, 1.000], waist: false, neck: 1.130 },
+    TanLayer { layer: 0xEB279B01, item: "707AB718", profile: [1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000], waist: true, neck: 1.133 },
+    TanLayer { layer: 0xFBDC3C6A, item: "7EB5538D", profile: [0.870, 0.184, 0.758, 0.084, 0.000, 0.224, 1.000, 0.656], waist: false, neck: 0.721 },
+    TanLayer { layer: 0x328129B3, item: "97E205F2", profile: [1.000, 0.826, 1.000, 1.000, 0.751, 1.000, 1.000, 1.000], waist: false, neck: 1.150 },
+    TanLayer { layer: 0x8FBA6434, item: "9D6210E6", profile: [0.126, 0.031, 0.084, 0.266, 0.000, 0.156, 1.000, 0.656], waist: false, neck: 0.319 },
+    TanLayer { layer: 0x844C4D58, item: "A838A69F", profile: [0.429, 0.203, 0.406, 0.648, 0.174, 0.348, 0.790, 0.617], waist: false, neck: 0.608 },
+    TanLayer { layer: 0x6A8019C0, item: "AB732D08", profile: [0.093, 0.028, 0.634, 0.537, 0.000, 0.420, 1.000, 0.766], waist: false, neck: 0.937 },
+    TanLayer { layer: 0x5E5B87D3, item: "ADCDB0A9", profile: [0.126, 0.030, 0.001, 0.016, 0.000, 0.142, 0.855, 0.586], waist: false, neck: 0.001 },
+    TanLayer { layer: 0x48FED6AE, item: "B5ED4208", profile: [0.175, 0.028, 0.011, 0.082, 0.000, 0.174, 1.000, 0.656], waist: false, neck: 0.003 },
+    TanLayer { layer: 0x32DF30D7, item: "B955C7B9", profile: [0.126, 0.030, 0.123, 0.016, 0.000, 0.159, 0.965, 0.639], waist: false, neck: 0.166 },
+    TanLayer { layer: 0xB0C432DA, item: "FEE33479", profile: [0.235, 0.279, 0.964, 0.666, 0.368, 0.972, 0.997, 0.997], waist: true, neck: 1.127 },
+    TanLayer { layer: 0x6BD122BE, item: "VIBODY_TANK", profile: [0.181, 0.261, 1.000, 0.660, 0.152, 1.000, 1.000, 1.000], waist: false, neck: 1.150 },
 ];
 pub(crate) const LOWER_LAYERS: &[TanLayer] = &[
-    TanLayer { layer: 0x7F23D293, item: "04C5F92E", profile: [0.627, 0.897, 0.641, 0.992, 1.000, 1.000, 1.000, 1.000], edge: [1.000, 1.000], neck: 0.000 },
-    TanLayer { layer: 0x1AC830BC, item: "0CA0B621", profile: [0.000, 0.000, 0.000, 0.000, 0.722, 0.999, 0.997, 0.606], edge: [0.000, 0.000], neck: 0.000 },
-    TanLayer { layer: 0xA5C47AFD, item: "0E2D16D4", profile: [0.615, 1.000, 0.876, 0.998, 1.000, 1.000, 1.000, 1.000], edge: [0.588, 0.652], neck: 0.000 },
-    TanLayer { layer: 0x3167B718, item: "1DFF2B5C", profile: [1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000], edge: [1.000, 1.000], neck: 0.000 },
-    TanLayer { layer: 0xB45062AE, item: "2672E839", profile: [0.000, 0.000, 0.000, 0.000, 0.349, 1.000, 1.000, 1.000], edge: [0.000, 0.000], neck: 0.000 },
-    TanLayer { layer: 0x1AD889FA, item: "2976424A", profile: [0.671, 0.952, 0.801, 0.999, 1.000, 1.000, 1.000, 1.000], edge: [1.000, 1.000], neck: 0.000 },
-    TanLayer { layer: 0x4C826D4D, item: "3BB4E6C7", profile: [0.736, 0.997, 0.815, 0.999, 1.000, 1.000, 1.000, 1.000], edge: [1.000, 1.000], neck: 0.000 },
-    TanLayer { layer: 0x361E4085, item: "54E51927", profile: [0.659, 0.792, 0.680, 0.987, 0.997, 0.995, 0.997, 1.000], edge: [1.000, 1.000], neck: 0.000 },
-    TanLayer { layer: 0xE7DE2406, item: "6726BDAA", profile: [0.443, 0.804, 0.445, 0.979, 1.000, 1.000, 1.000, 1.000], edge: [1.000, 1.000], neck: 0.000 },
-    TanLayer { layer: 0xEFBF598B, item: "7476043A", profile: [0.000, 0.000, 0.000, 0.064, 0.959, 1.000, 1.000, 1.000], edge: [0.000, 0.000], neck: 0.000 },
-    TanLayer { layer: 0xFD2A7461, item: "864BA7E5", profile: [0.000, 0.000, 0.000, 0.144, 1.000, 1.000, 1.000, 1.000], edge: [0.000, 0.000], neck: 0.000 },
-    TanLayer { layer: 0x93FD41AD, item: "87D8AB9D", profile: [0.722, 1.000, 0.768, 0.999, 1.000, 1.000, 1.000, 1.000], edge: [0.778, 0.557], neck: 0.000 },
-    TanLayer { layer: 0x033ADABF, item: "8CD7090E", profile: [0.731, 0.967, 0.954, 1.000, 1.000, 1.000, 1.000, 1.000], edge: [1.000, 1.000], neck: 0.000 },
-    TanLayer { layer: 0xA1803D0E, item: "A2C8E0DF", profile: [0.000, 0.000, 0.000, 0.000, 0.722, 1.000, 1.000, 1.000], edge: [0.000, 0.000], neck: 0.000 },
-    TanLayer { layer: 0x7B74F0F8, item: "E0035B53", profile: [0.000, 0.000, 0.000, 0.000, 0.349, 1.000, 0.899, 0.000], edge: [0.000, 0.000], neck: 0.000 },
+    TanLayer { layer: 0x7F23D293, item: "04C5F92E", profile: [0.627, 0.897, 0.641, 0.992, 1.000, 1.000, 1.000, 1.000], waist: true, neck: 0.000 },
+    TanLayer { layer: 0x1AC830BC, item: "0CA0B621", profile: [0.000, 0.000, 0.000, 0.000, 0.722, 0.999, 0.997, 0.606], waist: false, neck: 0.000 },
+    TanLayer { layer: 0x3167B718, item: "1DFF2B5C", profile: [1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000], waist: true, neck: 0.000 },
+    TanLayer { layer: 0xB45062AE, item: "2672E839", profile: [0.000, 0.000, 0.000, 0.000, 0.349, 1.000, 1.000, 1.000], waist: false, neck: 0.000 },
+    TanLayer { layer: 0x1AD889FA, item: "2976424A", profile: [0.671, 0.952, 0.801, 0.999, 1.000, 1.000, 1.000, 1.000], waist: true, neck: 0.000 },
+    TanLayer { layer: 0x4C826D4D, item: "3BB4E6C7", profile: [0.736, 0.997, 0.815, 0.999, 1.000, 1.000, 1.000, 1.000], waist: true, neck: 0.000 },
+    TanLayer { layer: 0x361E4085, item: "54E51927", profile: [0.659, 0.792, 0.680, 0.987, 0.997, 0.995, 0.997, 1.000], waist: true, neck: 0.000 },
+    TanLayer { layer: 0xE7DE2406, item: "6726BDAA", profile: [0.443, 0.804, 0.445, 0.979, 1.000, 1.000, 1.000, 1.000], waist: true, neck: 0.000 },
+    TanLayer { layer: 0xEFBF598B, item: "7476043A", profile: [0.000, 0.000, 0.000, 0.064, 0.959, 1.000, 1.000, 1.000], waist: false, neck: 0.000 },
+    TanLayer { layer: 0xFD2A7461, item: "864BA7E5", profile: [0.000, 0.000, 0.000, 0.144, 1.000, 1.000, 1.000, 1.000], waist: false, neck: 0.000 },
+    TanLayer { layer: 0x033ADABF, item: "8CD7090E", profile: [0.731, 0.967, 0.954, 1.000, 1.000, 1.000, 1.000, 1.000], waist: true, neck: 0.000 },
+    TanLayer { layer: 0xA1803D0E, item: "A2C8E0DF", profile: [0.000, 0.000, 0.000, 0.000, 0.722, 1.000, 1.000, 1.000], waist: false, neck: 0.000 },
+    TanLayer { layer: 0x7B74F0F8, item: "E0035B53", profile: [0.000, 0.000, 0.000, 0.000, 0.349, 1.000, 0.899, 0.000], waist: false, neck: 0.000 },
 ];

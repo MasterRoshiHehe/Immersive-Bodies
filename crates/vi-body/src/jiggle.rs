@@ -185,7 +185,7 @@ const FOLLOWERS: [(u32, usize, f32); 39] = [
 
 /// Breast, butt, breast softness and settling, butt height in mm, butt softness and settling, hand contact (1/0),
 /// forearm contact (1/0), hand push in mm, hand grip, hang, how much tops shape the breasts (`f32` bits). Read on the posing thread without a lock.
-static CONFIG: [AtomicU32; 21] = [const { AtomicU32::new(0) }; 21];
+static CONFIG: [AtomicU32; 22] = [const { AtomicU32::new(0) }; 22];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
 /// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), 1 for two layers over the chest, and
@@ -253,6 +253,7 @@ pub fn config() -> BodyPhysicsConfig {
         swing_down: v(18),
         swing_forward: v(19),
         swing_back: v(20),
+        arm_room: v(21) != 0.0,
         ..BodyPhysicsConfig::default()
     }
 }
@@ -282,6 +283,7 @@ pub fn set_config(cfg: BodyPhysicsConfig) {
         c.swing_down,
         c.swing_forward,
         c.swing_back,
+        flag(c.arm_room),
     ];
     for (cell, v) in CONFIG.iter().zip(all) {
         cell.store(v.to_bits(), Ordering::Relaxed);
@@ -374,14 +376,14 @@ struct Spring {
 /// The turn of one bone: what the game last wrote, and what we last put there. If the game did not write it since,
 /// it still holds our value and its base stays (no drift). Compared bit for bit, as read and written.
 #[derive(Clone, Copy, Default)]
-struct Turn {
+pub(crate) struct Turn {
     seen: bool,
-    base: [f32; 4],
+    pub(crate) base: [f32; 4],
     last: [f32; 4],
 }
 
 impl Turn {
-    fn take(&mut self, now: [f32; 4]) -> bool {
+    pub(crate) fn take(&mut self, now: [f32; 4]) -> bool {
         if !now.iter().all(|v| v.is_finite()) {
             return false;
         }
@@ -392,9 +394,18 @@ impl Turn {
     }
 
     fn put(&mut self, q: Quat) -> [f32; 4] {
-        self.last = q.to_arr();
+        self.put_raw(q.to_arr())
+    }
+
+    pub(crate) fn put_raw(&mut self, q: [f32; 4]) -> [f32; 4] {
+        self.last = q;
         self.seen = true;
-        self.last
+        q
+    }
+
+    /// The bone still holds something else than the game made of it.
+    pub(crate) fn is_ours(&self) -> bool {
+        self.seen && self.base != self.last
     }
 }
 
@@ -901,11 +912,11 @@ impl Pose {
     }
 
     /// Turn of a slot against its parent, exactly as stored.
-    unsafe fn local_q_raw(&self, slot: usize) -> Option<[f32; 4]> {
+    pub(crate) unsafe fn local_q_raw(&self, slot: usize) -> Option<[f32; 4]> {
         unsafe { rd::<[f32; 4]>(self.buf + slot * 0x30) }
     }
 
-    unsafe fn set_local_q(&self, slot: usize, q: [f32; 4]) {
+    pub(crate) unsafe fn set_local_q(&self, slot: usize, q: [f32; 4]) {
         unsafe { (self.buf as *mut u8).add(slot * 0x30).cast::<[f32; 4]>().write_unaligned(q) };
     }
 
@@ -1658,6 +1669,7 @@ pub fn on_pose(skel: usize) {
         return;
     }
     let Some(i) = SKELS.iter().position(|s| s.load(Ordering::Acquire) == skel) else { return };
+    crate::arm_room::on_pose(skel, now_s(), config().arm_room);
     let [breasts, butt] = [0, 1].map(|n| f32::from_bits(ROOMS[i][n].load(Ordering::Relaxed)));
     let layered = ROOMS[i][2].load(Ordering::Relaxed) != 0;
     let own = |n: usize| Some(f32::from_bits(ROOMS[i][n].load(Ordering::Relaxed))).filter(|v| v.is_finite());
@@ -1687,6 +1699,7 @@ pub fn on_pose(skel: usize) {
 
 /// Script thread, every scan: the skeletons to put on springs (the played character and her wardrobe stand-in).
 pub fn refresh(skels: &[(usize, Room)]) {
+    crate::arm_room::refresh(&skels.iter().map(|s| s.0).collect::<Vec<_>>(), bone_index_from_tag);
     refresh_with(skels, bone_index_from_tag);
 }
 

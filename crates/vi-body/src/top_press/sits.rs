@@ -50,6 +50,32 @@ fn cross(a: V, b: V) -> V {
 fn dot(a: V, b: V) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
+fn unit(v: V) -> V {
+    v.map(|c| c / dot(v, v).sqrt().max(1e-12))
+}
+
+/// The spot of a face closest to `p`, as shares of its corners.
+fn nearest_on([a, b, c]: [V; 3], p: V) -> V {
+    let n = cross(sum(b, a, -1.0), sum(c, a, -1.0));
+    let to = sum(p, a, -1.0);
+    let all = dot(n, n).max(1e-20);
+    let (v, w) = (dot(cross(to, sum(c, a, -1.0)), n) / all, dot(cross(sum(b, a, -1.0), to), n) / all);
+    let by = [1.0 - v - w, v, w];
+    if by.iter().all(|s| *s >= 0.0) {
+        return by;
+    }
+    // Beside the face: on one of its sides.
+    let corners = [a, b, c];
+    (0..3).map(|k| {
+        let l = (k + 1) % 3;
+        let side = sum(corners[l], corners[k], -1.0);
+        let on = (dot(sum(p, corners[k], -1.0), side) / dot(side, side).max(1e-20)).clamp(0.0, 1.0);
+        let mut by = [0.0; 3];
+        (by[k], by[l]) = (1.0 - on, on);
+        (far(sum(corners[k], side, on), p), by)
+    }).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(by, |s| s.1)
+}
+
 fn far(a: V, b: V) -> f32 {
     let d = sum(a, b, -1.0);
     dot(d, d)
@@ -100,6 +126,11 @@ impl Place {
         let turned = Place([[rows[0][0], rows[1][0], rows[2][0]], [rows[0][1], rows[1][1], rows[2][1]], [rows[0][2], rows[1][2], rows[2][2]], [0.0; 3]]);
         let t = turned.way(t);
         Some(Place([turned.0[0], turned.0[1], turned.0[2], t.map(|v| -v)]))
+    }
+
+    /// How many times as large it makes things.
+    fn large(&self) -> f32 {
+        dot(self.0[0], cross(self.0[1], self.0[2])).abs().cbrt()
     }
 
     fn differs(&self, o: &Place) -> f32 {
@@ -309,16 +340,28 @@ const MORE: f32 = 0.012;
 /// So many places of the skin say together where a point is over it.
 const PLACES: usize = 8;
 const SOFT: f32 = 0.002;
+/// The spot a point of the cloth lies on is looked for in the faces at so many places of the skin, and not on the other
+/// breast: points further than this from the middle have a side.
+const CORNERS: usize = 6;
+const MIDDLE: f32 = 0.010;
 /// No point is taken further than this. One that would be is not understood.
 const MOST: f32 = 0.08;
+const MOST_LIFTED: f32 = 0.10;
 /// A place whose bones differ this much from those around it is left to them.
 const MOST_BEND: f32 = 0.7;
 
-/// Her skin as made and as it is now, without what a top does to it.
+/// Her skin as made and as it is now, without what a top does to it and with that.
 pub struct Skin {
     made: Vec<V>,
     now: Vec<V>,
     ways: Vec<Place>,
+    /// The way a top takes each place in the mesh, and where it is then. Empty: none does.
+    pressed: Vec<V>,
+    there: Vec<V>,
+    /// Its faces, which of them meet at each place, and the way it faces: as made, and as it is with what a top does to it.
+    faces: Vec<[u32; 3]>,
+    of: Vec<Vec<u32>>,
+    out: [Vec<V>; 2],
 }
 
 impl Skin {
@@ -327,7 +370,69 @@ impl Skin {
         let made: Vec<V> = hang.iter().map(|h| h.0).collect();
         let ways = hang.iter().map(|h| ways.of(&h.1)).collect::<Option<Vec<_>>>()?;
         let now = made.iter().zip(&ways).map(|(p, w)| w.point(*p)).collect();
-        Some(Skin { made, now, ways })
+        let mut of = vec![Vec::new(); made.len()];
+        level.around.iter().enumerate().for_each(|(i, f)| f.iter().for_each(|&c| of[c as usize].push(i as u32)));
+        let mut skin = Skin { made, now, ways, pressed: Vec::new(), there: Vec::new(), faces: level.around.clone(), of, out: Default::default() };
+        skin.out = [&skin.made, &skin.now].map(|at| skin.facing(at));
+        Some(skin)
+    }
+}
+
+impl Skin {
+    /// `way`: how far each place of the mesh was moved when the clothes were read. ogc-cloth lays them on that skin.
+    pub fn pressed(mut self, level: &Level, way: &[V]) -> Skin {
+        if way.len() == level.places.len() && way.iter().any(|w| *w != [0.0; 3]) {
+            let bits = |p: V| p.map(f32::to_bits);
+            let of: HashMap<[u32; 3], V> = level.places.iter().zip(way).map(|((p, _), w)| (bits(*p), *w)).collect();
+            self.pressed = self.made.iter().map(|p| of.get(&bits(*p)).copied().unwrap_or_default()).collect();
+            self.there = self.made.iter().zip(&self.pressed).zip(&self.ways).map(|((p, w), own)| own.point(sum(*p, *w, 1.0))).collect();
+            self.out[1] = self.facing(&self.there);
+        }
+        self
+    }
+
+    fn facing(&self, at: &[V]) -> Vec<V> {
+        let mut out = vec![[0.0f32; 3]; at.len()];
+        for f in &self.faces {
+            let [a, b, c] = f.map(|i| at[i as usize]);
+            let n = cross(sum(b, a, -1.0), sum(c, a, -1.0));
+            f.iter().for_each(|&i| out[i as usize] = sum(out[i as usize], n, 1.0));
+        }
+        out.iter().map(|n| unit(*n)).collect()
+    }
+
+    /// A point of the cloth as it is seen, taken back: over the same spot of the same face of her skin as made, as far off
+    /// it. Averages of the places around it are up to a centimetre off where breasts of another size bend the skin.
+    /// `p`: the point in the mesh, which says on which breast it lies.
+    fn under(&self, p: V, now: V) -> Option<V> {
+        let there = if self.there.is_empty() { &self.now } else { &self.there };
+        let far_off: Vec<f32> = self.made.iter().map(|q| far(*q, p)).collect();
+        let least = far_off.iter().copied().fold(f32::MAX, f32::min).sqrt();
+        if least > AROUND {
+            return None;
+        }
+        let reach = NEAR.max(least + MORE).powi(2);
+        let across = |q: V| p[0].abs() > MIDDLE && q[0] * p[0].signum() < -MIDDLE * 0.5;
+        let mut near: Vec<(f32, u32)> = far_off.iter().enumerate().filter(|(i, d)| **d < reach && !across(self.made[*i]))
+            .map(|(i, _)| (far(there[i], now), i as u32)).collect();
+        let n = CORNERS.min(near.len());
+        if n == 0 {
+            return None;
+        }
+        near.select_nth_unstable_by(n - 1, |a, b| a.0.total_cmp(&b.0));
+        let mut faces: Vec<u32> = near[..n].iter().flat_map(|c| &self.of[c.1 as usize]).copied().collect();
+        faces.sort_unstable();
+        faces.dedup();
+        let mixed = |of: &[V], f: [u32; 3], by: V| (0..3).fold([0.0; 3], |a, k| sum(a, of[f[k] as usize], by[k]));
+        let (_, f, by) = faces.iter().map(|&f| {
+            let f = self.faces[f as usize];
+            let by = nearest_on(f.map(|i| there[i as usize]), now);
+            (far(mixed(there, f, by), now), f, by)
+        }).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let high = dot(sum(now, mixed(there, f, by), -1.0), unit(mixed(&self.out[1], f, by)));
+        // A breast twice as large carries it twice as high.
+        let large: f32 = (0..3).map(|k| by[k] * self.ways[f[k] as usize].large()).sum();
+        Some(sum(mixed(&self.made, f, by), unit(mixed(&self.out[0], f, by)), high / large.max(0.2)))
     }
 }
 
@@ -427,7 +532,7 @@ pub fn sits(mesh: &Mesh, ways: &Ways, skin: &Skin) -> Option<Mesh> {
         return None;
     }
     let mut near: Vec<(f32, u32)> = Vec::new();
-    let mut back = |points: &[V]| points.iter().zip(&mesh.holds).map(|(&p, hold)| {
+    let back = mesh.points.iter().zip(&mesh.holds).map(|(&p, hold)| {
         let made: Vec<f32> = skin.made.iter().map(|q| far(*q, p)).collect();
         let least = made.iter().copied().fold(f32::MAX, f32::min).sqrt();
         if least > AROUND {
@@ -447,7 +552,12 @@ pub fn sits(mesh: &Mesh, ways: &Ways, skin: &Skin) -> Option<Mesh> {
         }
         let back = Place(way.0.map(|c| c.map(|v| v / all))).inverse()?.point(now);
         Some(if far(back, p) < MOST * MOST { back } else { p })
-    }).collect::<Option<Vec<V>>>();
-    let lifted = back(&mesh.lifted)?;
-    Some(Mesh { lifted, ..mesh.sits(back(&mesh.points)?) })
+    }).collect::<Option<Vec<V>>>()?;
+    // The cloth one sees lies on her skin as a top has pressed it.
+    let own = if mesh.own_holds.len() == mesh.lifted.len() { &mesh.own_holds } else { &mesh.holds };
+    let lifted = mesh.lifted.iter().zip(own).map(|(&p, hold)| {
+        let now = ways.of(hold)?.point(p);
+        Some(skin.under(p, now).filter(|back| far(*back, p) < MOST_LIFTED * MOST_LIFTED).unwrap_or(p))
+    }).collect::<Option<Vec<V>>>()?;
+    Some(Mesh { lifted, ..mesh.sits(back) })
 }

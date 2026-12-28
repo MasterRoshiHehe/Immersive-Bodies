@@ -446,6 +446,8 @@ pub struct Level {
     pub places: Vec<(V, V)>,
     /// The places of her skin near the breasts and further around, with the bones they hang on. Only in the middle one.
     pub hang: Option<Vec<(V, super::sits::Hold)>>,
+    /// The faces between those.
+    pub around: Vec<[u32; 3]>,
     /// The bones that each of `places` hangs on.
     pub holds: Option<Vec<super::sits::Hold>>,
     held: Vec<Held>,
@@ -490,6 +492,7 @@ impl Level {
         }
         let mut faces: Vec<[u32; 3]> = mesh.faces.iter().map(|f| f.map(|i| of[i as usize])).collect();
         faces.retain(|[a, b, c]| a != b && b != c && a != c);
+        let whole = if kind == MIDDLE { faces.clone() } else { Vec::new() };
         let mut facing = vec![[0.0f32; 3]; at.len()];
         for f in &faces {
             let n = face_normal(f.map(|i| at[i as usize]));
@@ -558,15 +561,22 @@ impl Level {
         mine.iter().for_each(|&i| spots[number[of[i] as usize] as usize].push((i - first) as u32));
         let all = super::sits::names(model).and_then(|names| super::sits::holds(geometry, &names, count));
         let holds = all.as_ref().map(|h| spots.iter().map(|s| h[first + s[0] as usize]).collect());
-        let hang = all.filter(|_| kind == MIDDLE).map(|h| {
+        let mut numbered = vec![u32::MAX; at.len()];
+        let hang: Option<Vec<_>> = all.filter(|_| kind == MIDDLE).map(|h| {
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
             places.iter().for_each(|p| (0..3).for_each(|k| (lo[k], hi[k]) = (lo[k].min(p.0[k] - super::sits::WIDER), hi[k].max(p.0[k] + super::sits::WIDER))));
-            let mut seen = vec![false; at.len()];
+            let mut n = 0;
             (0..count).filter(|&i| {
                 let (o, p) = (of[i] as usize, at[of[i] as usize]);
-                (0..3).all(|k| (lo[k]..hi[k]).contains(&p[k])) && !std::mem::replace(&mut seen[o], true)
+                let new = numbered[o] == u32::MAX && (0..3).all(|k| (lo[k]..hi[k]).contains(&p[k]));
+                if new {
+                    numbered[o] = n;
+                    n += 1;
+                }
+                new
             }).map(|i| (at[of[i] as usize], h[i])).collect()
         });
+        let around = whole.into_iter().map(|f| f.map(|i| numbered[i as usize])).filter(|f| f.iter().all(|i| *i != u32::MAX)).collect();
         let run = |from: usize| Some(Run { at: from + 4 * first, own: read_u32(points + from + 4 * first, last + 1 - first)? });
         let mut level = Level {
             word,
@@ -587,6 +597,7 @@ impl Level {
             }),
             places,
             hang,
+            around,
             holds,
             held,
             spots,
@@ -637,6 +648,28 @@ impl Level {
                 of[i] = limit(i, (old[i] + sum / near.len() as f32) * 0.5);
             }
             old.copy_from_slice(of);
+        }
+    }
+
+    /// Skin is soft: it never folds sharper than [`BEND`], and no two faces side by side by more than [`FOLD`], or their edge
+    /// would be seen. Where it would, the places move towards the middle of their neighbours, only as far as that takes.
+    fn unfold(&self, ways: &mut Vec<V>) {
+        let far = |a: usize, b: usize| { let l = sub(self.places[a].0, self.places[b].0); dot(l, l).sqrt() };
+        let most: Vec<f32> = self.neighbours.iter().enumerate().map(|(i, near)| {
+            let long = near.iter().map(|&k| far(i, k as usize)).sum::<f32>() / near.len().max(1) as f32;
+            (long * long / BEND).min(long * FOLD) / 4.0
+        }).collect();
+        for _ in 0..UNFOLD_ROUNDS {
+            let old = ways.clone();
+            for ((way, near), most) in ways.iter_mut().zip(&self.neighbours).zip(&most).filter(|((_, n), _)| !n.is_empty()) {
+                let share = 1.0 / near.len() as f32;
+                let to: V = std::array::from_fn(|c| near.iter().map(|&k| old[k as usize][c]).sum::<f32>() * share - way[c]);
+                let off = dot(to, to).sqrt();
+                if off > *most {
+                    let by = (1.0 - most / off) * 0.9;
+                    (0..3).for_each(|c| way[c] += to[c] * by);
+                }
+            }
         }
     }
 
@@ -702,7 +735,7 @@ impl Level {
         }
         let front = front.map(unit);
         // And it fades out where the skin has nothing to give.
-        (0..n).map(|i| {
+        let mut ways: Vec<V> = (0..n).map(|i| {
             // What goes in goes straight in, what comes out the way it has room, from the edge on more and more.
             let free = if way[i] > 0.0 { ease(cells[i].edge / FLOWS) } else { 0.0 };
             let flow = shape::flow(self.places[i].0, self.out[i], faces(i));
@@ -713,7 +746,10 @@ impl Level {
             let made: V = bends.of.get(i).map_or(shown, |b| std::array::from_fn(|c| b[0][c] * shown[0] + b[1][c] * shown[1] + b[2][c] * shown[2]));
             let back = wide.get(i).copied().unwrap_or(0.0);
             let meets = bends.meets.get(i).map_or([0.0; 3], |m| m.map(|v| v * field.meets(self.held[i])));
-            let way: V = std::array::from_fn(|c| (made[c] + meets[c] - bends.outs.get(i).map_or(0.0, |o| o[c] * back)) * hold[i]);
+            std::array::from_fn(|c| (made[c] + meets[c] - bends.outs.get(i).map_or(0.0, |o| o[c] * back)) * hold[i])
+        }).collect();
+        self.unfold(&mut ways);
+        ways.into_iter().enumerate().map(|(i, way)| {
             // Her mesh is coarse up there: next to skin that stays a place goes no further than a share of the way to it, or
             // there would be a step.
             let way = way.map(|v| v * (1.0 + (dot(way, way).sqrt() / (self.stays[i] * STEEP + STEP)).powi(4)).powf(-0.25));
@@ -882,6 +918,10 @@ const FINE: f32 = 0.003;
 const FURTHER: f32 = 0.008;
 const FURTHER_MOST: usize = 16;
 const FURTHER_ROUNDS: usize = 4;
+/// See [`Level::unfold`]: the sharpest bend of pressed skin (radius, as made) and the most between two faces (radians).
+const BEND: f32 = 0.020;
+const FOLD: f32 = 0.26;
+const UNFOLD_ROUNDS: usize = 60;
 
 fn further(places: &[(V, V)], neighbours: &[Vec<u32>]) -> Vec<(f32, Vec<u32>)> {
     let far = |a: usize, b: usize| { let l = sub(places[a].0, places[b].0); dot(l, l).sqrt() };
@@ -1160,6 +1200,12 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 pub fn known() -> Vec<Arc<Level>> {
     let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     guard.iter().flat_map(|s| &s.shown).map(|s| s.level.clone()).collect()
+}
+
+/// How far each place of her middle mesh is moved now.
+pub fn way_now() -> Vec<V> {
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().flat_map(|s| &s.shown).find(|s| s.level.middle).map(|s| s.now.clone()).unwrap_or_default()
 }
 
 /// Pieces that lie on her skin and are already looked after.
@@ -1514,7 +1560,15 @@ mod tests {
                 let Ok(b) = std::fs::read(format!("{dir}/{name}")) else { continue };
                 let points = b.chunks_exact(12).map(|p| std::array::from_fn(|k| f32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))).collect::<Vec<V>>();
                 assert_eq!(points.len(), made.points.len(), "{name}");
-                let sat = sits::sits(&Mesh { points, ..made.clone() }, &Ways::new(&now, &rest, &sits::brought(at)), &skin).expect(name).points;
+                // TOP_PRESS_PRESSED: folder of what a top does to her skin (TOP_PRESS_OUT of the test below), in the finest mesh.
+                let fine: Vec<(V, V)> = std::fs::read_to_string(format!("{}/{name}.txt", var("TOP_PRESS_PRESSED").unwrap())).unwrap().lines().filter(|l| !l.starts_with('f')).map(|l| {
+                    let v: Vec<f32> = l.split(' ').map(|v| v.parse().unwrap()).collect();
+                    ([v[0], v[1], v[2]], [v[6], v[7], v[8]])
+                }).collect();
+                let off = |a: V, b: V| { let d = sub(a, b); dot(d, d) };
+                let way: Vec<V> = level.places.iter().map(|(p, _)| fine.iter().min_by(|a, b| off(a.0, *p).total_cmp(&off(b.0, *p))).unwrap().1).collect();
+                let pressed = Skin::new(level, &Ways::new(&now, &rest, &[])).unwrap().pressed(level, &way);
+                let sat = sits::sits(&Mesh { lifted: points, ..made.clone() }, &Ways::new(&now, &rest, &sits::brought(at)), &pressed).expect(name).lifted;
                 std::fs::write(format!("{}/{name}", var("TOP_PRESS_OUT").unwrap()), sat.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
                 continue;
             }

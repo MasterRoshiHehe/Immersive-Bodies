@@ -3903,6 +3903,8 @@ pub struct BodyPhysicsConfig {
     pub hand_contact: bool,
     /// Her forearms push too (crossed arms). Only with `hand_contact`.
     pub forearm_contact: bool,
+    /// Her elbows move out a little when an upper arm hangs in her own side; her hands stay. `false`: as the game has them.
+    pub arm_room: bool,
     /// Farthest a hand can push a breast, in millimetres (`0.0..=80.0`). Pressed further, the hand goes in.
     pub hand_push_mm: f32,
     /// How much a hand sliding over a breast takes it along (`0.0` = slides off, `1.0` = holds it).
@@ -3947,6 +3949,7 @@ impl Default for BodyPhysicsConfig {
             butt_height_mm: 0.0,
             hand_contact: true,
             forearm_contact: true,
+            arm_room: true,
             hand_push_mm: 45.0,
             hand_grip: 0.35,
             sag: 0.1,
@@ -3999,6 +4002,7 @@ impl BodyPhysicsConfig {
             butt_height_mm: fix(self.butt_height_mm, -25.0, 25.0, d.butt_height_mm),
             hand_contact: self.hand_contact,
             forearm_contact: self.forearm_contact,
+            arm_room: self.arm_room,
             hand_push_mm: fix(self.hand_push_mm, 0.0, 80.0, d.hand_push_mm),
             hand_grip: fix(self.hand_grip, 0.0, 1.0, d.hand_grip),
             sag: if self.schema_version < Self::VERSION && sag > 0.0 { sag * Self::SHOWN_BEFORE_2 } else { sag },
@@ -4959,7 +4963,7 @@ mod tests {
         }
         // A file from before hand contact: hands push, with the default reach and grip.
         let pre = store.load_physics();
-        assert!(pre.hand_contact && pre.forearm_contact);
+        assert!(pre.hand_contact && pre.forearm_contact && pre.arm_room);
         assert_eq!((pre.hand_push_mm, pre.hand_grip), (45.0, 0.35));
         fs::write(store.physics_path(), r#"{"hand_contact": false, "hand_push_mm": 500, "hand_grip": -3}"#).unwrap();
         let hands = store.load_physics();

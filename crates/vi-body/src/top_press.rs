@@ -42,8 +42,10 @@ const LEVEL: usize = 0x50;
 const REACH: usize = 0x400;
 /// An outfit is read once it has been the same for this long, and again later: its meshes may still be loading.
 /// In a menu it is read at once. A later reading also finds where ogc-cloth has lifted the edges to.
-const PLAY_MS: [u64; 4] = [400, 1_000, 2_500, 8_000];
-const MENU_MS: [u64; 6] = [0, 120, 400, 1_200, 3_000, 8_000];
+const PLAY_MS: [u64; 5] = [400, 1_000, 2_500, 4_500, 8_000];
+const MENU_MS: [u64; 7] = [0, 120, 400, 1_200, 2_200, 4_000, 8_000];
+/// Edges that moved less than this since the last reading have come to rest. They are only read to a millimetre.
+const EDGE_STAYS: f32 = 0.0015;
 
 /// The smallest size of a top.
 const SMALLEST: f32 = 0.5;
@@ -210,25 +212,28 @@ struct Found {
     meshes: Vec<(usize, usize)>,
     /// How often this outfit was read, with breasts of this size.
     times: usize,
-    /// Regions of her skin that these clothes covered as made and do not in the size they are shown in.
+    /// Regions of her skin to draw although these clothes leave them out: what they covered as made and do not in the size
+    /// they are shown in, and all of her chest under tops that ogc-cloth holds.
     bare: bare::Regions,
+    /// How far the edges had moved since the last reading.
+    moved: f32,
     took_ms: f32,
 }
 
 /// `body`: her bones now and as made. `before`: what was found the last time. `hers`: she and her stand-in.
 fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, hers: &[usize], people: &[usize]) -> Found {
-    find_with(pieces, body, before, (hers, people), (skin::known(), skin::known_along()))
+    find_with(pieces, body, before, (hers, people), (skin::known(), skin::known_along(), skin::way_now()))
 }
 
-/// `own`, `along`: the skin of hers that is looked after, and what lies on it.
-fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, (hers, people): (&[usize], &[usize]), (mut own, along): (Vec<Arc<skin::Level>>, Vec<Arc<skin::Along>>)) -> Found {
+/// `own`, `along`: the skin of hers that is looked after, and what lies on it. `pressed`: how far it is moved now.
+fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, (hers, people): (&[usize], &[usize]), (mut own, along, pressed): (Vec<Arc<skin::Level>>, Vec<Arc<skin::Along>>, Vec<shape::V>)) -> Found {
     let start = std::time::Instant::now();
     let (mut out, mut tops, mut lies) = (Found { times: 1, ..Found::default() }, Vec::new(), Vec::new());
-    let (mut as_made, mut in_size) = (Vec::new(), Vec::new());
+    let (mut as_made, mut in_size, mut held) = (Vec::new(), Vec::new(), 0);
     let points: Vec<usize> = own.iter().map(|l| l.points).collect();
     own.extend(skin::levels(pieces, &points));
     let ways = body.as_ref().map(|(now, rest)| Ways::new(now, rest, &[]));
-    let skin = ways.as_ref().and_then(|w| sits::Skin::new(own.iter().find(|l| l.middle)?, w));
+    let skin = ways.as_ref().and_then(|w| { let middle = own.iter().find(|l| l.middle)?; Some(sits::Skin::new(middle, w)?.pressed(middle, &pressed)) });
     for piece in pieces {
         if is_own_skin(piece) {
             out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0));
@@ -262,6 +267,7 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
             (_, Some(cloth)) => {
                 let sits = sits().and_then(|m| shape::look(&m).1);
                 out.sitting += usize::from(sits.is_some());
+                held += usize::from(!lifted.is_empty());
                 out.shown.push((at, size));
                 out.meshes.push((made.points.len(), made.faces.len()));
                 as_made.push((points, made.faces.clone()));
@@ -274,19 +280,27 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
     if out.shown.iter().any(|(_, size)| size.is_some_and(|s| s < 1.0)) {
         out.bare = bare::bare(&as_made, &in_size);
     }
+    // All that could show through a gap, unless one of the tops is left as the game has it: skin would come through that.
+    if out.unread == 0 && !tops.is_empty() && held == tops.len() {
+        let chest = bare::chest();
+        out.bare = std::array::from_fn(|i| out.bare[i] | chest[i]);
+    }
     out.tops = tops.len();
     out.cells = shape::together(&tops.iter().map(|c| c.cells).collect::<Vec<_>>());
     out.cloth = Arc::new(tops);
     let mut stays: Option<Vec<skin::OnHer>> = None;
     if let Some(b) = before.filter(|b| b.tops == out.tops && b.unread == 0 && b.shown == out.shown && b.meshes == out.meshes) {
         // The same outfit again: what was found stays, also in another pose. Else her skin would be made anew, and
-        // ogc-cloth would start over, for every way she stands. Only at first can it be wrong, while the meshes load, and
-        // the edges are taken once from where ogc-cloth has lifted them to.
+        // ogc-cloth would start over, for every way she stands. Only at first can it be wrong, while the meshes load. But
+        // her pressed skin moves the cloth again, and her skin follows its edges until they stay. That ends by itself: an
+        // outfit is only read so many times.
         let same_size = match (&b.now, &body) { (Some(a), Some((b, _))) => a.same_size(b), (None, None) => true, _ => false };
         if b.cells.is_some() && out.cells.is_some() && same_size {
             out.times = b.times + 1;
             let lifted = shape::is_lifted(&b.cloth);
-            if b.is_sure() || (shape::alike(&b.cloth, &out.cloth) && (lifted || !shape::is_lifted(&out.cloth))) {
+            let moved = if lifted && shape::is_lifted(&out.cloth) { shape::edges_moved(&b.cloth, &out.cloth) } else { 0.0 };
+            out.moved = moved;
+            if moved < EDGE_STAYS && (b.is_sure() || (shape::alike(&b.cloth, &out.cloth) && (lifted || !shape::is_lifted(&out.cloth)))) {
                 (out.cells, out.cloth) = (b.cells, b.cloth.clone());
                 stays = own.iter().map(|l| b.own.iter().find(|o| o.0.points == l.points).cloned()).collect();
             }
@@ -463,13 +477,14 @@ impl Watch {
                     let same = self.found.as_ref().is_some_and(|f| f.cells == found.cells && f.skin == found.skin && f.own.len() == found.own.len());
                     if !same || self.reads == 1 {
                         tracing::info!(
-                            "vi_body [top press]: {} of {} pieces lie over the breasts ({} unread, {} taken as they sit on her), {} of 130 points covered, read in {:.0} ms; \
+                            "vi_body [top press]: {} of {} pieces lie over the breasts ({} unread, {} taken as they sit on her), {} of 130 points covered, its edges moved {:.1} mm since the last look, read in {:.0} ms; \
                              {} meshes of her own body, her skin mesh is worn by {} of {} others around",
                             found.tops,
                             self.worn.len(),
                             found.unread,
                             found.sitting,
                             found.cells.map_or(0, |c| c.iter().flatten().filter(|c| c.height.is_some()).count()),
+                            found.moved * 1e3,
                             found.took_ms,
                             found.own.len(),
                             found.others,
@@ -847,7 +862,7 @@ mod tests {
         let her = m.person();
         m.wear(her, &[skin, piece]);
         let worn = pieces(her);
-        let tops = |along| find_with(&worn, None, None, (&[her], &[her]), (Vec::new(), along)).tops;
+        let tops = |along| find_with(&worn, None, None, (&[her], &[her]), (Vec::new(), along, Vec::new())).tops;
         assert_eq!(tops(Vec::new()), 1, "what is not known reads as cloth");
         assert_eq!(tops(vec![skin::along_test(&worn[1])]), 0);
     }
@@ -923,11 +938,15 @@ mod tests {
         let lifted = read(Some(&made));
         assert!(edge(&lifted).height.is_none() && edge(&lifted).edge < edge(&made).edge - 0.003, "{:?} {:?}", edge(&made), edge(&lifted));
         assert!((edge(&lifted).rim - edge(&made).rim).abs() < 0.002, "the skin goes no higher for it");
-        // From then on it stays wherever ogc-cloth has the cloth: it has it elsewhere in every pose.
-        for by in [0.014, 0.030, 0.0] {
-            lift(by);
-            assert!(Arc::ptr_eq(&read(Some(&lifted)).cloth, &lifted.cloth), "{by}");
-        }
+        // A little more or less is how she breathes.
+        lift(0.0123);
+        let same = read(Some(&lifted));
+        assert!(Arc::ptr_eq(&same.cloth, &lifted.cloth), "{}", same.moved);
+        // Her pressed skin moves the cloth again: her skin follows it to where it comes to rest.
+        lift(0.020);
+        let rests = read(Some(&lifted));
+        assert!(edge(&rests).edge < edge(&lifted).edge - 0.003 && rests.moved > 0.004, "{:?} {:?} {}", edge(&lifted), edge(&rests), rests.moved);
+        assert!(Arc::ptr_eq(&read(Some(&rests)).cloth, &rests.cloth));
     }
 
     #[test]

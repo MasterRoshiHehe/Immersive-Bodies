@@ -182,6 +182,13 @@ impl Frame {
     }
 }
 
+impl Frame {
+    /// Where a place in the bone's own space is.
+    pub(crate) fn point(&self, at: [f32; 3]) -> Vec3 {
+        self.t.add(mat(&self.m, at))
+    }
+}
+
 fn mat(m: &[Vec3; 3], v: [f32; 3]) -> Vec3 {
     m[0].scale(v[0]).add(m[1].scale(v[1])).add(m[2].scale(v[2]))
 }
