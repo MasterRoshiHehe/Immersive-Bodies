@@ -11,6 +11,7 @@
 //! thread of its own: that takes some milliseconds for each.
 
 mod along;
+pub(crate) mod soft;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
@@ -1032,6 +1033,8 @@ struct Shown {
     /// What it should show: the shape for this, or as made.
     aim: Option<Field>,
     now: Vec<V>,
+    /// The same with what her soft tissue does, while it does something.
+    soft: Option<Vec<V>>,
     /// The points as left in memory.
     left: Vec<u64>,
     /// What it should show is not worked out yet.
@@ -1201,6 +1204,7 @@ struct State {
     next_check: u64,
     told: bool,
     cost_us: f32,
+    soft: Option<soft::Soft>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1278,7 +1282,7 @@ impl State {
             let still = vec![[0.0; 3]; level.places.len()];
             let left = level.own.clone();
             self.shown.push(Shown {
-                level, cells: Arc::new(cells), bends, aim: None, now: still, left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
+                level, cells: Arc::new(cells), bends, aim: None, now: still, soft: None, left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
             });
         }
         along.iter().for_each(|a| along::Rider::add(&mut self.along, a));
@@ -1303,6 +1307,7 @@ impl State {
             self.next_check = now + CHECK_MS;
             self.check();
         }
+        self.soft(now, base);
         let Some(renderer) = self.renderer.filter(|_| now >= self.next_write) else { return };
         let start = std::time::Instant::now();
         let (mut wrote, mut done) = (false, true);
@@ -1338,7 +1343,7 @@ impl State {
                     } else {
                         m.level.write(&step.words);
                     }
-                    (m.now, m.bent, m.left, m.turn) = (step.way, step.bent, step.words.points, m.turn + 1);
+                    (m.now, m.soft, m.bent, m.left, m.turn) = (step.way, None, step.bent, step.words.points, m.turn.wrapping_add(1));
                     m.told.again(now);
                     wrote = true;
                 }
@@ -1407,7 +1412,7 @@ impl State {
                 if m.level.middle {
                     withdraw(m.level.points);
                 }
-                (m.now, m.left, m.job) = (vec![[0.0; 3]; m.level.places.len()], words, None);
+                (m.now, m.soft, m.left, m.job) = (vec![[0.0; 3]; m.level.places.len()], None, words, None);
                 m.due = m.aim.is_some();
                 return true;
             }
@@ -1606,6 +1611,73 @@ mod tests {
             let ease = shape::ease_of(&garment(&std::fs::read(f.path()).unwrap()));
             println!("EASE {} {:.1}", f.file_name().to_string_lossy(), ease.map_or(-1.0, |e| e * 1e3));
         }
+    }
+
+    /// With TOP_PRESS_BODY and TOP_PRESS_POSE: a finger presses her bare breast, stays, and goes; then her breasts swing.
+    #[test]
+    fn soft_tissue_gives_way_comes_out_beside_the_finger_and_comes_to_rest() {
+        let (Ok(dir), Ok(file)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_POSE")) else { return };
+        let (rest, now) = pose(&file);
+        let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
+        let all: Vec<_> = levels(&[own], &[]).into_iter().filter(|l| l.places.len() > 500).collect();
+        let near = all.iter().max_by_key(|l| l.places.len()).unwrap().clone();
+        let mut t = soft::Trial::new(&all, Vec::new());
+        let bones = t.bones(&rest, &now);
+        for _ in 0..3 { t.frame(&bones, Vec::new()); }
+        assert!(!t.is_moving(), "at rest nothing moves");
+        let softest: Vec<f32> = (0..near.places.len()).map(|i| t.at(i).2).collect();
+        println!("SOFT places {} over half {} over 0.9 {}", softest.len(), softest.iter().filter(|s| **s > 0.5).count(), softest.iter().filter(|s| **s > 0.9).count());
+        // On the upper side of the left breast.
+        let i = (0..near.places.len()).filter(|&i| near.places[i].0[0] < -0.05 && t.at(i).2 > 0.85).max_by(|a, b| near.places[*a].0[2].total_cmp(&near.places[*b].0[2])).unwrap();
+        let (p, n, ..) = t.at(i);
+        let side = unit(cross(n, [0.0, 0.0, 1.0]));
+        let finger = |off: f32| { let c: V = std::array::from_fn(|k| p[k] + n[k] * (off + 0.009)); vec![Some(([std::array::from_fn(|k| c[k] - side[k] * 0.002), std::array::from_fn(|k| c[k] + side[k] * 0.030)], 0.009f32))] };
+        let mut slowest = 0.0f32;
+        for f in 0..120 {
+            let off = match f { 0..15 => 0.030 - 0.042 * f as f32 / 15.0, 15..45 => -0.012, _ => 0.2 };
+            let start = std::time::Instant::now();
+            let (deep, out, way) = t.frame(&bones, finger(off));
+            slowest = slowest.max(start.elapsed().as_secs_f32() * 1e3);
+            let far = (0..near.places.len()).filter(|k| dot(t.at(*k).3, t.at(*k).1) > out * 0.9 && out > 1e-4).map(|k| { let d = sub(t.at(k).0, p); dot(d, d).sqrt() * 1e3 }).fold(f32::MAX, f32::min);
+            if [10, 15, 16, 18, 22, 30, 44, 119].contains(&f) || (45..60).contains(&f) {
+                println!("SOFT frame {f} finger {:.1} mm: in {:.2} out {:.2} mm at {far:.0} mm, in the mesh {:.2}, missing {:?} cm3, moves {}", off * 1e3, deep * 1e3, out * 1e3, way.iter().map(|w| dot(*w, *w).sqrt()).fold(0.0f32, f32::max) * 1e3, t.gone().map(|v| (v * 1e7).round() / 10.0), t.is_moving());
+            }
+            if f == 44 {
+                assert!(deep > 0.009, "it gives way");
+                assert!(out > 0.0001, "and comes out beside it");
+                assert!(t.gone().iter().all(|g| g.abs() < 3e-6), "it keeps its size");
+                let bent = near.bent(&way);
+                let start = std::time::Instant::now();
+                let words = near.shaped(&way, &near.bent(&way));
+                println!("SOFT words {:.2} ms, {} points, most turn {:.2}", start.elapsed().as_secs_f32() * 1e3, words.points.len(), bent.iter().map(|b| dot([b[0], b[1], b[2]], [b[0], b[1], b[2]]).sqrt()).fold(0.0f32, f32::max));
+                for r in [0.0f32, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 60.0] {
+                    let ring: Vec<f32> = (0..near.places.len()).filter(|k| { let d = sub(t.at(*k).0, p); (dot(d, d).sqrt() * 1e3 - r).abs() < 2.5 }).map(|k| dot(t.at(k).3, t.at(k).1) * 1e3).collect();
+                    println!("SOFT ring {r} mm: {:.2} .. {:.2}", ring.iter().copied().fold(f32::MAX, f32::min), ring.iter().copied().fold(f32::MIN, f32::max));
+                }
+            }
+        }
+        assert!(!t.is_moving(), "it came to rest");
+        println!("SOFT slowest frame {slowest:.2} ms");
+        // A forearm, 3 cm thick, 35 mm in and out again.
+        for f in 0..90 {
+            let off = 0.035 - 0.070 * (f as f32 / 45.0 * std::f32::consts::PI).sin().max(0.0);
+            let c: V = std::array::from_fn(|k| p[k] + n[k] * (off + 0.03));
+            let arm = (std::array::from_fn(|q| std::array::from_fn(|k| c[k] + side[k] * if q == 0 { -0.12 } else { 0.12 })), 0.03);
+            let (deep, out, way) = t.frame(&bones, vec![None, Some(arm)]);
+            if f % 6 == 0 { println!("SOFT arm {:.0} mm: in {:.1} out {:.1} mm, in the mesh {:.1}, missing {:?} cm3", off * 1e3, deep * 1e3, out * 1e3, way.iter().map(|w| dot(*w, *w).sqrt()).fold(0.0f32, f32::max) * 1e3, t.gone().map(|v| (v * 1e7).round() / 10.0)); }
+        }
+        let swings = t.swinging();
+        let (mut most, mut time) = (0.0f32, 0.0f32);
+        for f in 0..90 {
+            let mut b = bones.clone();
+            let up = if f < 45 { 0.02 * (f as f32 / 30.0 * 2.0 * std::f32::consts::TAU).sin() } else { 0.0 };
+            swings.iter().for_each(|&k| b[k].0[3][2] += up);
+            let start = std::time::Instant::now();
+            t.frame(&b, Vec::new());
+            time = time.max(start.elapsed().as_secs_f32() * 1e3);
+            most = most.max((0..near.places.len()).step_by(7).map(|k| { let u = t.at(k).3; dot(u, u).sqrt() }).fold(0.0, f32::max));
+        }
+        println!("SOFT swing of 20 mm twice a second on {} bones: tissue {:.1} mm behind at most, slowest {time:.2} ms, at rest again {}", swings.len(), most * 1e3, !t.is_moving());
     }
 
     /// A garment as the game has it: `file;size word`.

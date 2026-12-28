@@ -239,7 +239,7 @@ impl Rider {
             }
             return false;
         }
-        let words = self.mesh.shaped(&m.now, &m.bent);
+        let words = self.mesh.shaped(m.soft.as_ref().unwrap_or(&m.now), &m.bent);
         self.mesh.write(&words);
         (self.left, self.turn, self.strange) = (words.points, Some(m.turn), false);
         self.told.again(now);

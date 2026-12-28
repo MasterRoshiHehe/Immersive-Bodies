@@ -3934,6 +3934,8 @@ pub struct BodyPhysicsConfig {
     /// How heavy the breasts feel when they bounce ([`Self::WEIGHT_RANGE`], 1 = as before). Heavier swings as fast, drops
     /// hard and rises less; lighter is quicker and smaller. The swing ranges stay the limit.
     pub breast_weight: f32,
+    /// How soft the tissue of her bare breasts is: it gives under her hands, bulges beside them and wobbles. 0 switches it off.
+    pub soft_tissue: f32,
 }
 
 impl Default for BodyPhysicsConfig {
@@ -3962,6 +3964,7 @@ impl Default for BodyPhysicsConfig {
             swing_forward: 1.0,
             swing_back: 1.0,
             breast_weight: 1.0,
+            soft_tissue: 0.0,
         }
     }
 }
@@ -4015,6 +4018,7 @@ impl BodyPhysicsConfig {
             swing_forward: swing(self.swing_forward, back_forth),
             swing_back: swing(self.swing_back, back_forth),
             breast_weight: fix(self.breast_weight, Self::WEIGHT_RANGE.0, Self::WEIGHT_RANGE.1, 1.0),
+            soft_tissue: fix(self.soft_tissue, 0.0, 1.0, 0.0),
         }
     }
 }

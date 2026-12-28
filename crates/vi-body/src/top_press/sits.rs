@@ -98,25 +98,25 @@ impl Place {
         Some(Place([turn[0].map(|v| v * s[0]), turn[1].map(|v| v * s[1]), turn[2].map(|v| v * s[2]), t]))
     }
 
-    fn way(&self, p: V) -> V {
+    pub(super) fn way(&self, p: V) -> V {
         sum(sum(self.0[0].map(|v| v * p[0]), self.0[1], p[1]), self.0[2], p[2])
     }
 
-    fn point(&self, p: V) -> V {
+    pub(super) fn point(&self, p: V) -> V {
         sum(self.way(p), self.0[3], 1.0)
     }
 
     /// First `o`, then this.
-    fn after(&self, o: &Place) -> Place {
+    pub(super) fn after(&self, o: &Place) -> Place {
         Place([self.way(o.0[0]), self.way(o.0[1]), self.way(o.0[2]), self.point(o.0[3])])
     }
 
-    fn add(&mut self, o: &Place, by: f32) {
+    pub(super) fn add(&mut self, o: &Place, by: f32) {
         (0..4).for_each(|k| self.0[k] = sum(self.0[k], o.0[k], by));
     }
 
     /// `None` when it flattens what it moves.
-    fn inverse(&self) -> Option<Place> {
+    pub(super) fn inverse(&self) -> Option<Place> {
         let [a, b, c, t] = self.0;
         let d = dot(a, cross(b, c));
         if !(d.abs() > 1e-6) {

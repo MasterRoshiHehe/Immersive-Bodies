@@ -185,7 +185,7 @@ const FOLLOWERS: [(u32, usize, f32); 39] = [
 
 /// Breast, butt, breast softness and settling, butt height in mm, butt softness and settling, hand contact (1/0),
 /// forearm contact (1/0), hand push in mm, hand grip, hang, how much tops shape the breasts (`f32` bits). Read on the posing thread without a lock.
-static CONFIG: [AtomicU32; 22] = [const { AtomicU32::new(0) }; 22];
+static CONFIG: [AtomicU32; 23] = [const { AtomicU32::new(0) }; 23];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
 /// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), 1 for two layers over the chest, and
@@ -254,6 +254,7 @@ pub fn config() -> BodyPhysicsConfig {
         swing_forward: v(19),
         swing_back: v(20),
         arm_room: v(21) != 0.0,
+        soft_tissue: v(22),
         ..BodyPhysicsConfig::default()
     }
 }
@@ -284,6 +285,7 @@ pub fn set_config(cfg: BodyPhysicsConfig) {
         c.swing_forward,
         c.swing_back,
         flag(c.arm_room),
+        c.soft_tissue,
     ];
     for (cell, v) in CONFIG.iter().zip(all) {
         cell.store(v.to_bits(), Ordering::Relaxed);
@@ -1464,6 +1466,9 @@ impl Set {
                     ),
                     _ => None,
                 };
+                if let Some(sf) = self.surfaces[i].as_mut().filter(|_| i < 2) {
+                    sf.gives = crate::top_press::skin::soft::gives();
+                }
             }
             let surface = self.surfaces[i].as_ref();
             if let Some(sf) = surface {

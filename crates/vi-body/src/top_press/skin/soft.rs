@@ -1,0 +1,609 @@
+//! Soft tissue: her breasts give way where a hand presses them, what goes in comes out around it, and they wobble after
+//! her swing (`physics.json`, `soft_tissue`; 0: nothing of this runs).
+//!
+//! The bones still swing and push each breast as a whole. This is what the tissue does on top of that: every place of
+//! her near mesh is a small weight on a spring to where the bones hold it, tied to the places around it. Like fat it
+//! gives easily at first and gets firm the deeper it goes, and it cannot be squeezed together: what a hand presses in on
+//! one breast comes out on the same breast, most of it beside the hand.
+//!
+//! In each frame the script thread takes where her bones and hands are; a thread of its own works out the tissue; the next
+//! frame writes that into her meshes. The graphics card takes them along with the bones, so only the dent is a frame late.
+//! Covered skin stays as it is, for the cloth over it would not follow.
+
+use std::sync::atomic::AtomicBool;
+
+use super::super::sits::{Now, Place, Rest};
+use super::*;
+use crate::hand_contact::{HAND_TAGS, PER_SIDE, PIECES};
+use crate::rva::Vec3;
+
+const RIBS: u32 = crate::bones::joaat32("SKEL_Spine3");
+/// How far a hand can press the tissue in, for breasts as made and at most (metres).
+const DEEP: f32 = 0.016;
+const DEEPEST: f32 = 0.030;
+/// The tissue swings so often in a second where it is thickest and where it is thin, and how soon it is still.
+const THICK_HZ: f32 = 3.2;
+const THIN_HZ: f32 = 9.0;
+const STILL: f32 = 0.28;
+/// How much firmer it is at its deepest than at first.
+const FIRM: f32 = 3.0;
+/// A dent draws the skin around it in over this way.
+const TIED: f32 = 0.009;
+/// A dent fills up again over this time (seconds), and what comes out beside it flows there over this one.
+const FILLS: f32 = 0.09;
+const FLOWS_S: f32 = 0.05;
+/// Share of the swing of her bones that the tissue feels.
+const FEELS: f32 = 0.8;
+const MOST_FELT: f32 = 40.0;
+/// One step of the springs, and the longest time taken at once.
+const STEP_S: f32 = 1.0 / 240.0;
+const LONGEST_S: f32 = 0.05;
+/// A hand presses in no faster than this (metres a second), and takes the skin along by this share.
+const PRESSES: f32 = 1.2;
+const GRIP: f32 = 0.5;
+/// A hand further behind the skin than this is on the other side of her.
+const BEHIND: f32 = 0.05;
+/// A bone that goes further than this in a frame was put there.
+const JUMP: f32 = 0.10;
+/// Less than this is not seen (metres).
+const UNSEEN: f32 = 0.00005;
+/// The skin moves freely from so far beside the cloth on.
+const BESIDE: (f32, f32) = (0.004, 0.024);
+const LOG_MS: u64 = 10_000;
+
+/// How deep a hand sinks into a breast before it moves it (`f32` bits, metres; 0: not at all). Read by `hand_contact`.
+static GIVES: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn gives() -> f32 {
+    f32::from_bits(GIVES.load(Ordering::Relaxed))
+}
+
+fn add(a: V, b: V, by: f32) -> V {
+    [a[0] + b[0] * by, a[1] + b[1] * by, a[2] + b[2] * by]
+}
+
+fn long(v: V) -> f32 {
+    dot(v, v).sqrt()
+}
+
+/// What never changes about her meshes: the near one, whose tissue is worked out, and those that follow it.
+struct Body {
+    level: Arc<Level>,
+    others: Vec<(Arc<Level>, Vec<u32>)>,
+    bones: Vec<u32>,
+    holds: Vec<[(u16, f32); 8]>,
+    /// 0 on the ribs, 1 where the breast is thickest.
+    soft: Vec<f32>,
+    left: Vec<bool>,
+}
+
+impl Body {
+    fn new(levels: &[Arc<Level>]) -> Option<Body> {
+        let level = levels.iter().max_by_key(|l| l.places.len())?.clone();
+        let mut bones = vec![RIBS];
+        let holds = level.holds.as_ref()?.iter().map(|h| h.map(|(name, share)| {
+            if share <= 0.0 {
+                return (0, 0.0);
+            }
+            let at = bones.iter().position(|b| *b == name).unwrap_or_else(|| { bones.push(name); bones.len() - 1 });
+            (at as u16, share)
+        })).collect();
+        let mut soft: Vec<f32> = level.held.iter().zip(&level.stays).map(|(h, stays)| ease(h.gives.max(h.swells)) * ease(stays / 0.02)).collect();
+        level.even(&mut soft, 3, |_, v| v);
+        let others = levels.iter().filter(|l| l.points != level.points).map(|l| {
+            let near = |p: &(V, V)| (0..level.places.len()).min_by(|a, b| {
+                let far = |i: usize| { let d = sub(level.places[i].0, p.0); dot(d, d) };
+                far(*a).total_cmp(&far(*b))
+            }).unwrap_or(0) as u32;
+            (l.clone(), l.places.iter().map(near).collect())
+        }).collect();
+        let left = level.places.iter().map(|p| p.0[0] < 0.0).collect();
+        Some(Body { level, others, bones, holds, soft, left })
+    }
+}
+
+/// What the script thread saw.
+struct Look {
+    seconds: f32,
+    /// How each of `Body::bones` takes what hangs on it, seen from the ribs.
+    bones: Vec<Place>,
+    hands: Vec<Option<([V; 2], f32)>>,
+    amount: f32,
+    /// What each mesh shows without this, the near one first, and what lies over the near one.
+    still: Vec<Vec<V>>,
+    cells: Arc<Vec<Cell>>,
+    afresh: bool,
+}
+
+struct Made {
+    points: usize,
+    way: Vec<V>,
+    bent: Vec<Bent>,
+    words: Words,
+}
+
+#[derive(Default)]
+struct Result {
+    /// Empty: nothing moves.
+    made: Vec<Made>,
+    deep: f32,
+    out: f32,
+    ms: f32,
+    /// Share of the breasts that no cloth covers.
+    bare: f32,
+}
+
+#[derive(Default)]
+struct Tissue {
+    x: Vec<V>,
+    speed: Vec<V>,
+    u: Vec<V>,
+    v: Vec<V>,
+    /// How far each place comes out for what is pressed in elsewhere.
+    out: Vec<f32>,
+    face: Vec<V>,
+    hands: Vec<Option<([V; 2], f32)>>,
+    /// Where a hand is close, 1 under it.
+    beside: Vec<f32>,
+    free: Vec<f32>,
+    of: Option<Arc<Vec<Cell>>>,
+    moves: bool,
+}
+
+impl Tissue {
+    /// One frame. `true`: something is to be seen.
+    fn step(&mut self, body: &Body, look: &Look) -> (f32, f32) {
+        let l = &body.level;
+        let n = l.places.len();
+        let still = &look.still[0];
+        let mut x = vec![[0.0f32; 3]; n];
+        for (i, x) in x.iter_mut().enumerate() {
+            let p = add(l.places[i].0, still[i], 1.0);
+            for (bone, share) in body.holds[i].iter().filter(|h| h.1 > 0.0) {
+                *x = add(*x, look.bones[*bone as usize].point(p), *share);
+            }
+        }
+        let jumped = self.x.len() != n || look.afresh || x.iter().zip(&self.x).step_by(37).any(|(a, b)| long(sub(*a, *b)) > JUMP);
+        if jumped {
+            *self = Tissue { of: self.of.take(), free: std::mem::take(&mut self.free), x: x.clone(), speed: vec![[0.0; 3]; n], u: vec![[0.0; 3]; n], v: vec![[0.0; 3]; n], out: vec![0.0; n], beside: vec![0.0; n], ..Tissue::default() };
+        }
+        if self.of.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &look.cells)) {
+            self.free = if look.cells.len() == n {
+                look.cells.iter().map(|c| if c.height.is_some() { 0.0 } else { ease((c.edge - BESIDE.0) / (BESIDE.1 - BESIDE.0)) }).collect()
+            } else {
+                vec![1.0; n]
+            };
+            self.of = Some(look.cells.clone());
+        }
+        // The way her skin faces and how much of it goes with each place, as she is now.
+        let mut face = vec![[0.0f32; 3]; n];
+        for f in l.faces.iter().filter(|f| f.iter().all(|i| (*i as usize) < n)) {
+            let c = face_normal(f.map(|i| x[i as usize]));
+            f.iter().for_each(|&i| face[i as usize] = add(face[i as usize], c, 1.0));
+        }
+        let area: Vec<f32> = face.iter().map(|f| long(*f) / 6.0).collect();
+        face.iter_mut().for_each(|f| *f = unit(*f));
+
+        let seconds = look.seconds.clamp(0.001, LONGEST_S);
+        let steps = (seconds / STEP_S).ceil().max(1.0) as usize;
+        let h = seconds / steps as f32;
+        let large = |i: usize| (area[i] / l.areas[i].max(1e-9)).sqrt().clamp(0.5, 3.0);
+        let deep: Vec<f32> = (0..n).map(|i| (DEEP * large(i)).min(DEEPEST) * body.soft[i] * look.amount).collect();
+        struct Spring { k: f32, c: f32, tied: f32, felt: V }
+        let speed: Vec<V> = x.iter().zip(&self.x).map(|(a, b)| sub(*a, *b).map(|v| v / seconds)).collect();
+        let springs: Vec<Spring> = (0..n).map(|i| {
+            let hz = THIN_HZ + (THICK_HZ - THIN_HZ) * body.soft[i];
+            let k = (hz * std::f32::consts::TAU).powi(2);
+            let apart = l.neighbours[i].iter().map(|&j| long(sub(x[i], x[j as usize]))).sum::<f32>() / l.neighbours[i].len().max(1) as f32;
+            let felt = sub(speed[i], self.speed[i]).map(|v| v / seconds);
+            let most = (MOST_FELT / long(felt).max(1e-6)).min(1.0) * FEELS * look.amount;
+            Spring { k, c: 2.0 * STILL * k.sqrt(), tied: 4.0 * k * (TIED / apart.max(0.002)).powi(2), felt: if jumped { [0.0; 3] } else { felt.map(|v| v * most) } }
+        }).collect();
+        let moving: Vec<usize> = (0..n).filter(|&i| deep[i] > 1e-4 && self.free[i] > 0.0).collect();
+
+        // The places each part of a hand can come to in this frame.
+        let mut hands: Vec<([V; 2], [V; 2], f32, Vec<usize>)> = Vec::new();
+        for (k, now) in look.hands.iter().enumerate() {
+            let Some((now, r)) = now else { continue };
+            let was = self.hands.get(k).copied().flatten().map(|w| w.0).filter(|w| long(sub(w[0], now[0])) < JUMP && long(sub(w[1], now[1])) < JUMP).unwrap_or(*now);
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for p in now.iter().chain(&was) {
+                (0..3).for_each(|c| (lo[c], hi[c]) = (lo[c].min(p[c] - r - BEHIND), hi[c].max(p[c] + r + BEHIND)));
+            }
+            let near: Vec<usize> = moving.iter().copied().filter(|&i| (0..3).all(|c| (lo[c]..hi[c]).contains(&x[i][c]))).collect();
+            if !near.is_empty() {
+                hands.push((was, *now, *r, near));
+            }
+        }
+
+        let quiet = hands.is_empty() && !self.moves && moving.iter().all(|&i| long(springs[i].felt) < 0.05);
+        if quiet || moving.is_empty() {
+            (self.x, self.speed, self.hands) = (x, speed, look.hands.clone());
+            self.u.iter_mut().chain(&mut self.v).for_each(|v| *v = [0.0; 3]);
+            self.out.iter_mut().for_each(|o| *o = 0.0);
+            self.moves = false;
+            return (0.0, 0.0);
+        }
+        let mut hit = vec![false; n];
+        let mut pressed = vec![0.0f32; n];
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let (before, went) = (self.u.clone(), self.v.clone());
+            for &i in &moving {
+                let near = &l.neighbours[i];
+                let of = |all: &[V]| near.iter().fold([0.0; 3], |a, &j| add(a, all[j as usize], 1.0)).map(|v| v / near.len().max(1) as f32);
+                let (mean, along) = (of(&before), of(&went));
+                let (p, u) = (&springs[i], before[i]);
+                let k = p.k * (1.0 + FIRM * dot(u, u) / (deep[i] * deep[i]).max(1e-8));
+                let slow = p.tied * FILLS;
+                let by = 1.0 / (1.0 + h * (p.c + slow) + h * h * (k + p.tied));
+                self.v[i] = std::array::from_fn(|c| (self.v[i][c] + h * (p.tied * (mean[c] - u[c]) + slow * along[c] - k * u[c] - p.felt[c])) * by);
+                self.u[i] = add(u, self.v[i], h);
+            }
+            hit.iter_mut().for_each(|h| *h = false);
+            for (was, now, r, near) in &hands {
+                let end = |k: usize, t: f32| add(was[k].map(|v| v * (1.0 - t)), now[k], t);
+                let (a, b) = (end(0, t), end(1, t));
+                let line = sub(b, a);
+                let square = dot(line, line).max(1e-12);
+                for &i in near {
+                    let at = add(add(self.x[i].map(|v| v * (1.0 - t)), x[i], t), add(self.u[i], face[i], self.out[i]), 1.0);
+                    let along = (dot(sub(at, a), line) / square).clamp(0.0, 1.0);
+                    let to = sub(add(a, line, along), at);
+                    let up = dot(to, face[i]);
+                    let aside = dot(to, to) - up * up;
+                    if aside >= r * r || up < -BEHIND {
+                        continue;
+                    }
+                    let need = (r * r - aside).sqrt() - up;
+                    if need <= 0.0 {
+                        continue;
+                    }
+                    let goes = need.min(deep[i] + dot(self.u[i], face[i])).min(PRESSES * h).max(0.0);
+                    self.u[i] = add(self.u[i], face[i], -goes);
+                    let out = dot(self.v[i], face[i]);
+                    if out > 0.0 {
+                        self.v[i] = add(self.v[i], face[i], -out);
+                    }
+                    // Skin sticks to a hand that slides over it.
+                    let hand: V = std::array::from_fn(|c| ((now[0][c] - was[0][c]) * (1.0 - along) + (now[1][c] - was[1][c]) * along) / steps as f32);
+                    let skin = sub(x[i], self.x[i]).map(|v| v / steps as f32);
+                    let slides = sub(hand, skin);
+                    let slides = add(slides, face[i], -dot(slides, face[i]));
+                    let moved = add(self.u[i], slides, GRIP);
+                    let beside = add(moved, face[i], -dot(moved, face[i]));
+                    if long(beside) < deep[i] {
+                        self.u[i] = moved;
+                    }
+                    hit[i] = true;
+                    pressed[i] = pressed[i].max((-dot(self.u[i], face[i]) / deep[i]).clamp(0.0, 1.0));
+                }
+            }
+        }
+        for (b, p) in self.beside.iter_mut().zip(&pressed) {
+            *b = (*b * 0.8).max(*p);
+        }
+        for _ in 0..8 {
+            let was = self.beside.clone();
+            for &i in &moving {
+                let near = &l.neighbours[i];
+                self.beside[i] = pressed[i].max(near.iter().map(|&j| was[j as usize]).sum::<f32>() / near.len().max(1) as f32 * 0.98);
+            }
+        }
+        // What went in comes out on the same breast, most of it right beside the dent.
+        let most = moving.iter().map(|&i| -dot(self.u[i], face[i])).fold(1e-4f32, f32::max);
+        let flows = 1.0 - (-seconds / FLOWS_S).exp();
+        for left in [false, true] {
+            let mine = || moving.iter().copied().filter(|&i| body.left[i] == left);
+            let gone: f32 = -mine().map(|i| area[i] * dot(self.u[i], face[i])).sum::<f32>();
+            let share: Vec<f32> = mine().map(|i| body.soft[i] * (0.0005 + self.beside[i].powf(1.5)) * (1.0 - ease(-dot(self.u[i], face[i]) / (0.3 * most).max(1e-3)))).collect();
+            let all: f32 = mine().zip(&share).map(|(i, s)| area[i] * s).sum();
+            for (i, s) in mine().zip(&share) {
+                let goal = (gone * s / all.max(1e-6)).clamp(-0.5 * deep[i], 0.5 * deep[i]);
+                self.out[i] += (goal - self.out[i]) * flows;
+            }
+        }
+        (self.x, self.speed, self.hands) = (x, speed, look.hands.clone());
+        let (mut deepest, mut out, mut fastest) = (0.0f32, 0.0f32, 0.0f32);
+        for &i in &moving {
+            if !self.u[i].iter().chain(&self.v[i]).all(|v| v.is_finite()) {
+                self.x.clear();
+                return (0.0, 0.0);
+            }
+            let up = dot(self.u[i], face[i]) + self.out[i];
+            (deepest, out, fastest) = (deepest.max(-up), out.max(up), fastest.max(long(self.v[i])));
+        }
+        self.face = face;
+        self.moves = deepest.max(out) > UNSEEN || fastest > 0.002 || !hands.is_empty();
+        (deepest, out)
+    }
+
+    /// The way of each place in the mesh as made.
+    fn ways(&self, body: &Body, bones: &[Place]) -> Vec<V> {
+        let n = self.u.len();
+        let near = &body.level.neighbours;
+        (0..n).map(|i| {
+            if body.soft[i] <= 0.0 || self.free[i] <= 0.0 {
+                return [0.0; 3];
+            }
+            let mean = near[i].iter().fold([0.0; 3], |a, &j| add(a, self.u[j as usize], 1.0)).map(|v| v / near[i].len().max(1) as f32);
+            let u = add(add(self.u[i].map(|v| v * 0.7), mean, 0.3), self.face[i], self.out[i]);
+            let mut place = Place([[0.0; 3]; 4]);
+            body.holds[i].iter().filter(|h| h.1 > 0.0).for_each(|(b, share)| place.add(&bones[*b as usize], *share));
+            let way = place.inverse().map_or([0.0; 3], |p| p.way(u)).map(|v| v * self.free[i]);
+            if long(way) < DEEPEST * 2.0 { way } else { way.map(|v| v * DEEPEST * 2.0 / long(way)) }
+        }).collect()
+    }
+}
+
+fn work(body: &Body, looks: &mpsc::Receiver<Look>, send: &mpsc::Sender<Result>) {
+    let mut tissue = Tissue::default();
+    while let Ok(look) = looks.recv() {
+        let start = std::time::Instant::now();
+        let (deep, out) = tissue.step(body, &look);
+        let mut result = Result { deep, out, ..Result::default() };
+        let (all, bare) = body.soft.iter().zip(&tissue.free).fold((0.0, 0.0), |a, (s, f)| (a.0 + s, a.1 + s * f));
+        result.bare = bare / f32::max(all, 1e-6);
+        if tissue.moves {
+            let ways = tissue.ways(body, &look.bones);
+            let one = |level: &Level, still: &[V], way: Vec<V>| {
+                let way: Vec<V> = still.iter().zip(way).map(|(a, b)| add(*a, b, 1.0)).collect();
+                let bent = level.bent(&way);
+                let words = level.shaped(&way, &bent);
+                Made { points: level.points, way, bent, words }
+            };
+            for ((level, from), still) in body.others.iter().zip(&look.still[1..]) {
+                result.made.push(one(level, still, from.iter().map(|&i| ways[i as usize]).collect()));
+            }
+            result.made.push(one(&body.level, &look.still[0], ways));
+        }
+        result.ms = start.elapsed().as_secs_f32() * 1e3;
+        if send.send(result).is_err() {
+            return;
+        }
+    }
+}
+
+/// The script thread's side.
+pub(super) struct Soft {
+    body: Arc<Body>,
+    looks: mpsc::Sender<Look>,
+    results: mpsc::Receiver<Result>,
+    skel: usize,
+    /// Number of each bone in her skeleton, and what undoes its place as made.
+    bones: Vec<Option<(i32, Place)>>,
+    hands: [[Option<i32>; PER_SIDE]; 2],
+    busy: bool,
+    afresh: bool,
+    last: Option<std::time::Instant>,
+    told: u64,
+    sums: [f32; 6],
+}
+
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+impl Soft {
+    fn new(levels: &[Arc<Level>]) -> Option<Soft> {
+        let body = Arc::new(Body::new(levels)?);
+        let (looks, from) = mpsc::channel();
+        let (send, results) = mpsc::channel();
+        let its = body.clone();
+        std::thread::Builder::new().name("vi_body soft tissue".into()).spawn(move || work(&its, &from, &send)).ok()?;
+        tracing::info!("vi_body [soft tissue]: on, {} places on {} bones, {} meshes", body.level.places.len(), body.bones.len(), levels.len());
+        Some(Soft { body, looks, results, skel: 0, bones: Vec::new(), hands: [[None; PER_SIDE]; 2], busy: false, afresh: true, last: None, told: 0, sums: [0.0; 6] })
+    }
+
+    fn of(&self, levels: &[Arc<Level>]) -> bool {
+        levels.len() == self.body.others.len() + 1 && levels.iter().all(|l| l.points == self.body.level.points || self.body.others.iter().any(|o| o.0.points == l.points))
+    }
+
+    /// Where her bones and hands are, as posed last.
+    fn look(&mut self, ped: usize) -> Option<(Vec<Place>, Vec<Option<([V; 2], f32)>>)> {
+        let skel = rva::entity_skeleton(ped)?;
+        let number = |tag: u32| rva::bone_index_from_tag(skel, tag).filter(|b| *b >= 0);
+        if skel != self.skel || self.bones.is_empty() {
+            let rest = Rest::read(skel)?;
+            self.bones = self.body.bones.iter().map(|b| Some((number(*b)?, rest.0.get(b)?.inverse()?))).collect();
+            self.bones[0]?;
+            self.hands = HAND_TAGS.map(|h| h.map(number));
+            (self.skel, self.afresh) = (skel, true);
+        }
+        let names = || self.body.bones.iter().zip(&self.bones).filter_map(|(name, b)| Some((*name, b.as_ref()?.0)));
+        let hands = || HAND_TAGS.iter().flatten().zip(self.hands.iter().flatten()).filter_map(|(name, b)| Some((*name, (*b)?)));
+        let now = Now::read(skel, names().chain(hands()))?;
+        let ribs = now.0.get(&RIBS)?.after(&self.bones[0].as_ref()?.1);
+        let bones = self.body.bones.iter().zip(&self.bones).map(|(name, b)| b.as_ref().and_then(|b| Some(now.0.get(name)?.after(&b.1))).unwrap_or(ribs)).collect();
+        let cfg = crate::jiggle::config();
+        let mut parts = Vec::new();
+        for tags in HAND_TAGS.iter().filter(|_| cfg.hand_contact) {
+            let at: [Option<Vec3>; PER_SIDE] = tags.map(|t| now.0.get(&t).map(|p| Vec3::new(p.0[3][0], p.0[3][1], p.0[3][2])));
+            parts.extend(PIECES.iter().map(|p| {
+                let (a, b) = (p.a.at(&at)?, p.b.at(&at)?);
+                (cfg.forearm_contact || !p.forearm).then_some(([[a.x, a.y, a.z], [b.x, b.y, b.z]], p.r))
+            }));
+        }
+        Some((bones, parts))
+    }
+}
+
+impl State {
+    /// Script thread, every tick, after the meshes were looked over.
+    pub(super) fn soft(&mut self, now: u64, base: usize) {
+        let amount = crate::jiggle::config().soft_tissue;
+        if self.soft.is_none() && (!(amount > 0.0) || FAILED.load(Ordering::Relaxed)) {
+            return;
+        }
+        let Some(renderer) = self.renderer else { return };
+        // While a top shapes her, that goes first.
+        let levels: Vec<Arc<Level>> = self.shown.iter().filter(|m| m.level.places.len() > 500 && m.level.is_worn(&self.worn)).map(|m| m.level.clone()).collect();
+        let busy = self.shown.iter().any(|m| (m.due || m.job.is_some()) && m.level.is_worn(&self.worn));
+        let on = amount > 0.0 && !levels.is_empty();
+        if !on || busy || !self.soft.as_ref().is_none_or(|s| s.of(&levels)) {
+            GIVES.store(0, Ordering::Relaxed);
+            if !busy {
+                self.put_back(now, base, renderer);
+            }
+            match &mut self.soft {
+                Some(s) if on && s.of(&levels) => s.afresh = true,
+                _ => self.soft = None,
+            }
+            return;
+        }
+        if self.soft.is_none() {
+            self.soft = Soft::new(&levels);
+            if self.soft.is_none() {
+                FAILED.store(true, Ordering::Relaxed);
+                tracing::warn!("vi_body [soft tissue]: her body mesh cannot be used for it, it stays off");
+                return;
+            }
+        }
+        let Some(mut soft) = self.soft.take() else { return };
+        let start = std::time::Instant::now();
+        match soft.results.try_recv() {
+            Ok(result) => {
+                soft.busy = false;
+                GIVES.store((DEEPEST * 0.8 * amount * result.bare).to_bits(), Ordering::Relaxed);
+                // What was worked out before something else shaped her is of no use.
+                if !soft.afresh {
+                    self.put(&result, now, base, renderer);
+                }
+                let cost = start.elapsed().as_secs_f32() * 1e3;
+                let s = &mut soft.sums;
+                *s = [s[0] + result.ms, s[1].max(result.ms), if result.made.is_empty() { s[2] } else { s[2] + 1.0 }, s[3].max(cost), s[4].max(result.deep), s[5].max(result.out)];
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                FAILED.store(true, Ordering::Relaxed);
+                GIVES.store(0, Ordering::Relaxed);
+                self.put_back(now, base, renderer);
+                tracing::warn!("vi_body [soft tissue]: its thread stopped, it stays off");
+                return;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if !soft.busy && let Some((bones, hands)) = soft.look(self.ped) {
+            let still = |points: usize| self.shown.iter().find(|m| m.level.points == points).map(|m| m.now.clone());
+            let all: Option<Vec<Vec<V>>> = std::iter::once(&soft.body.level).chain(soft.body.others.iter().map(|o| &o.0)).map(|l| still(l.points)).collect();
+            let cells = self.shown.iter().find(|m| m.level.points == soft.body.level.points).map(|m| m.cells.clone());
+            if let (Some(still), Some(cells)) = (all, cells) {
+                let seconds = soft.last.replace(std::time::Instant::now()).map_or(1.0 / 30.0, |t| t.elapsed().as_secs_f32());
+                let afresh = std::mem::take(&mut soft.afresh) || seconds > 0.5;
+                soft.busy = soft.looks.send(Look { seconds, bones, hands, amount, still, cells, afresh }).is_ok();
+            }
+        }
+        if now >= soft.told {
+            let [_, slowest, shown, cost, deep, out] = std::mem::take(&mut soft.sums);
+            if soft.told != 0 && shown > 0.0 {
+                tracing::info!(
+                    "vi_body [soft tissue]: {shown:.0} shapes in 10 s, {:.1} mm in and {:.1} mm out at most, worked out in {slowest:.1} ms at most on its own thread, written in {cost:.2} ms at most",
+                    deep * 1e3, out * 1e3,
+                );
+            }
+            soft.told = now + LOG_MS;
+        }
+        self.soft = Some(soft);
+    }
+
+    fn put(&mut self, result: &Result, now: u64, base: usize, renderer: Renderer) {
+        if result.made.is_empty() {
+            return self.put_back(now, base, renderer);
+        }
+        for made in &result.made {
+            let Some(m) = self.shown.iter_mut().find(|m| m.level.points == made.points) else { continue };
+            if !m.level.there() || !m.level.write(&made.words) {
+                continue;
+            }
+            m.left.clone_from(&made.words.points);
+            (m.soft, m.bent, m.turn) = (Some(made.way.clone()), made.bent.clone(), m.turn.wrapping_add(1));
+            if !face_mesh::show(renderer, base, m.level.points, m.level.len) {
+                m.told.again(now);
+            }
+        }
+        self.along_too(now, base, renderer);
+    }
+
+    /// Her skin as it is without this.
+    fn put_back(&mut self, now: u64, base: usize, renderer: Renderer) {
+        let mut any = false;
+        for m in self.shown.iter_mut().filter(|m| m.soft.is_some()) {
+            m.soft = None;
+            if !m.level.there() {
+                continue;
+            }
+            let bent = m.level.bent(&m.now);
+            let words = m.level.shaped(&m.now, &bent);
+            if m.level.write(&words) {
+                (m.left, m.bent, m.turn) = (words.points, bent, m.turn.wrapping_add(1));
+                m.told.again(now);
+                any = true;
+            }
+        }
+        if any {
+            self.along_too(now, base, renderer);
+        }
+    }
+
+    fn along_too(&mut self, now: u64, base: usize, renderer: Renderer) {
+        for r in &mut self.along {
+            if r.follow(&self.shown, &self.worn, now) {
+                r.told.unseen = !face_mesh::show(renderer, base, r.mesh.points, r.mesh.len);
+            }
+        }
+    }
+}
+
+/// The tissue without a game: bones and hands are given.
+#[cfg(test)]
+pub(super) struct Trial {
+    body: Body,
+    tissue: Tissue,
+    cells: Arc<Vec<Cell>>,
+    pub(super) amount: f32,
+}
+
+#[cfg(test)]
+impl Trial {
+    pub(super) fn new(levels: &[Arc<Level>], cells: Vec<Cell>) -> Trial {
+        Trial { body: Body::new(levels).unwrap(), tissue: Tissue::default(), cells: Arc::new(cells), amount: 1.0 }
+    }
+
+    pub(super) fn bones(&self, rest: &Rest, now: &Now) -> Vec<Place> {
+        let one = |name: &u32| Some(now.0.get(name)?.after(&rest.0.get(name)?.inverse()?));
+        let ribs = one(&RIBS).unwrap();
+        self.body.bones.iter().map(|b| one(b).unwrap_or(ribs)).collect()
+    }
+
+    /// The numbers of the bones that swing.
+    pub(super) fn swinging(&self) -> Vec<usize> {
+        let tags = ["SEC_L_Full_Breast", "SEC_L_Mid_Breast", "SEC_R_Full_Breast", "SEC_R_Mid_Breast"].map(crate::bones::joaat32);
+        (0..self.body.bones.len()).filter(|i| tags.contains(&self.body.bones[*i])).collect()
+    }
+
+    /// Where a place is, the way it faces there, how soft it is, and what the tissue does there.
+    pub(super) fn at(&self, i: usize) -> (V, V, f32, V) {
+        let x = &self.tissue.x;
+        let n = self.body.level.faces.iter().filter(|f| f.contains(&(i as u32)) && f.iter().all(|k| (*k as usize) < x.len())).fold([0.0; 3], |a, f| add(a, face_normal(f.map(|k| x[k as usize])), 1.0));
+        (x[i], unit(n), self.body.soft[i], add(self.tissue.u[i], unit(n), self.tissue.out[i]))
+    }
+
+    /// One frame: how far in, how far out, and the ways in the near mesh.
+    pub(super) fn frame(&mut self, bones: &[Place], hands: Vec<Option<([V; 2], f32)>>) -> (f32, f32, Vec<V>) {
+        let still = std::iter::once(&self.body.level).chain(self.body.others.iter().map(|o| &o.0)).map(|l| vec![[0.0; 3]; l.places.len()]).collect();
+        let look = Look { seconds: 1.0 / 30.0, bones: bones.to_vec(), hands, amount: self.amount, still, cells: self.cells.clone(), afresh: false };
+        let (deep, out) = self.tissue.step(&self.body, &look);
+        let ways = if self.tissue.moves { self.tissue.ways(&self.body, bones) } else { vec![[0.0; 3]; self.body.level.places.len()] };
+        (deep, out, ways)
+    }
+
+    pub(super) fn is_moving(&self) -> bool {
+        self.tissue.moves
+    }
+
+    /// What is missing of each breast (cubic metres).
+    pub(super) fn gone(&self) -> [f32; 2] {
+        let l = &self.body.level;
+        [false, true].map(|left| l.faces.iter().filter(|f| f.iter().all(|i| (*i as usize) < l.places.len()) && self.body.left[f[0] as usize] == left).map(|f| {
+            let n = face_normal(f.map(|i| self.tissue.x[i as usize]));
+            f.iter().map(|&i| dot(add(self.tissue.u[i as usize], unit(n), self.tissue.out[i as usize]), n)).sum::<f32>() / 6.0
+        }).sum())
+    }
+}
