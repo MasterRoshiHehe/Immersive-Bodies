@@ -899,7 +899,8 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             continue;
         }
         match (verb, &mut menu) {
-            ("open", None) if a == "outfit" => match outfit_menu::Menu::open(in_wardrobe, now) {
+            // At the wardrobe RaceMenu's own key asks for this menu too: RaceMenu cannot open there.
+            ("open", None) if a == "outfit" || in_wardrobe => match outfit_menu::Menu::open(in_wardrobe, now) {
                 Ok(m) => outfit = Some(Box::new(m)),
                 Err(why) => say(why.to_owned()),
             },
@@ -1878,8 +1879,9 @@ pub unsafe extern "system" fn racemenu_read(what: u32, seen: *mut u32, out: *mut
     if seen.is_null() || out.is_null() {
         return 0;
     }
-    let guard = wire();
-    let Some((number, text)) = guard.as_ref().and_then(|w| w.out.get(what as usize)) else { return 0 };
+    // Whoever reads wants to hear of the wardrobe too, before any command was sent.
+    let mut guard = wire();
+    let Some((number, text)) = guard.get_or_insert_default().out.get(what as usize) else { return 0 };
     unsafe {
         if *number == *seen {
             return 0;
@@ -2250,6 +2252,10 @@ mod tests {
 
     #[test]
     fn the_exports_carry_text_once() {
+        // Reading alone is enough for the tick to look out for the wardrobe.
+        *wire() = None;
+        assert_eq!(unsafe { racemenu_read(0, &mut 0, [0u8; 4].as_mut_ptr(), 4) }, 0);
+        assert!(wire().is_some());
         unsafe { racemenu_send(b"ping".as_ptr(), 4) };
         wire().as_mut().unwrap().out[1] = (7, "s3\t0\n0\tNone\n".to_owned());
         let (mut seen, mut small, mut room) = (0u32, [0u8; 4], [0u8; 64]);

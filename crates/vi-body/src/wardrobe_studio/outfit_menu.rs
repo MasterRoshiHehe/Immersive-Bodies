@@ -39,6 +39,7 @@ const CLOSE_MS: u64 = 5_000;
 const MOST_FOUND: usize = 80;
 const NAMES_AHEAD: usize = 100;
 const BARE_TRIES: u8 = 3;
+const GONE_MS: u64 = 1_000;
 
 /// The hood that Spider-Gwen's suit brings itself.
 const OWN_HOOD: u32 = 0x65A5_57A0;
@@ -316,20 +317,56 @@ static JOBS: AtomicU32 = AtomicU32::new(0);
 /// The player went on in the game's page. It is not covered again before it has closed.
 static LEFT_TO_GAME: AtomicBool = AtomicBool::new(false);
 
+/// One stay at the wardrobe.
+struct Visit {
+    since: u64,
+    /// Since when it looks closed. It can do so for a moment while the player goes from page to page.
+    gone: Option<u64>,
+}
+
+static VISIT: Mutex<Option<Visit>> = Mutex::new(None);
+
+/// How long the wardrobe has been open, `None` if it is not. The time in `SESSION` is that of the first visit only.
+fn visit(slot: &mut Option<Visit>, now: u64, in_wardrobe: bool) -> Option<u64> {
+    if in_wardrobe {
+        let v = slot.get_or_insert(Visit { since: now, gone: None });
+        v.gone = None;
+        return Some(now.saturating_sub(v.since));
+    }
+    if let Some(v) = slot
+        && now.saturating_sub(*v.gone.get_or_insert(now)) >= GONE_MS
+    {
+        *slot = None;
+    }
+    None
+}
+
 /// The wardrobe's page has been up for a moment and shows clothes, so the menu can go over it.
 pub(super) fn can_open(now: u64, in_wardrobe: bool) -> bool {
-    if !in_wardrobe {
-        LEFT_TO_GAME.store(false, Ordering::Release);
+    let open_for = {
+        let mut slot = VISIT.lock().unwrap_or_else(|e| e.into_inner());
+        let open_for = visit(&mut slot, now, in_wardrobe);
+        if slot.is_none() {
+            LEFT_TO_GAME.store(false, Ordering::Release);
+        }
+        open_for
+    };
+    let Some(ms) = open_for else { return false };
+    if !(400..60_000).contains(&ms) {
         return false;
     }
-    let ready = SESSION.try_lock().is_ok_and(|s| {
-        !s.on_body_tab && s.wardrobe_opened_ms != 0 && (400..60_000).contains(&now.saturating_sub(s.wardrobe_opened_ms))
-    });
-    ready
-        && !LEFT_TO_GAME.load(Ordering::Acquire)
-        && is_wardrobe_catalog(LAST_CATALOG.load(Ordering::Acquire))
-        && trunk::can_send()
-        && resolve_live_shop_root(0).is_some_and(|(_, r, _)| is_valid_ptr(r))
+    let off_our_tab = SESSION.try_lock().is_ok_and(|s| !s.on_body_tab);
+    let stays = LEFT_TO_GAME.load(Ordering::Acquire);
+    let list = LAST_CATALOG.load(Ordering::Acquire);
+    let sends = trunk::can_send();
+    let page = resolve_live_shop_root(0).is_some_and(|(_, r, _)| is_valid_ptr(r));
+    let can = off_our_tab && !stays && is_wardrobe_catalog(list) && sends && page;
+    // Once per game, to see from a log what kept the menu away.
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if !can && !stays && off_our_tab && ms > 3_000 && !TOLD.swap(true, Ordering::AcqRel) {
+        tracing::warn!("vi_body [outfits]: the wardrobe is open but the menu cannot go over it: list {list:08x}, sends {sends}, page {page}");
+    }
+    can
 }
 
 const FIXED_TABS: [&str; 2] = ["Outfits", "Wearing"];
@@ -1543,6 +1580,20 @@ mod tests {
         let mut h = Heap::default();
         let m = Menu::new(CharacterSlot::Lucia, 1, 1, wardrobe(&mut h), None, None, saved(), look(&[200, 101]), 0);
         assert_eq!(m.stock, [vec![101, 104], vec![200, 201], vec![], vec![]]);
+    }
+
+    #[test]
+    fn every_visit_to_the_wardrobe_counts_from_its_own_start() {
+        let v = &mut None;
+        assert_eq!(visit(v, 1_000, false), None);
+        assert_eq!((visit(v, 5_000, true), visit(v, 5_500, true)), (Some(0), Some(500)));
+        assert_eq!((visit(v, 5_600, false), visit(v, 5_700, true)), (None, Some(700)), "a page changed");
+        assert_eq!(visit(v, 9_000, true), Some(4_000), "the game stood still for a while");
+        assert_eq!(visit(v, 9_100, false), None);
+        assert!(v.is_some());
+        assert_eq!(visit(v, 10_100, false), None);
+        assert!(v.is_none());
+        assert_eq!(visit(v, 300_000, true), Some(0), "the next visit");
     }
 
     #[test]
