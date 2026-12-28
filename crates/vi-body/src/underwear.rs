@@ -9,7 +9,9 @@
 //! was taken off comes back when the setting is switched off.
 //!
 //! The wardrobe also puts a cropped tank top on with an open jacket when nothing is worn below it. That one goes too,
-//! unless the player wore it before the jacket or picks it afterwards.
+//! unless the player wore it before the jacket or picks it afterwards. Some outer pieces also take a one-piece off, and
+//! then the game adds that top and a bottom: the top goes here too, and a swimsuit or bodysuit stays on instead of both
+//! ([`one_piece_back`]).
 //!
 //! With swimsuits, shorts, skirts and jackets it also puts the bra worn last back on. So a bra is the player's pick only
 //! for as long as they wear it, and one that came along with a piece is no pick while that piece is worn.
@@ -54,6 +56,11 @@ const GAME_UNDIES: [u32; 4] = [0x4110_2F7B, 0xAD9D_1171, 0xE675_6D72, 0xE78D_82F
 
 /// Those of them that are bikini bottoms (black, white).
 const BIKINI_CUTS: [u32; 2] = [0xAD9D_1171, 0xE78D_82F5];
+
+/// One-pieces that go below an outer piece: swimsuits and bodysuits.
+const BELOW_OUTER: [u32; 2] = [SWIMSUITS, 0xF2A8_5059];
+/// The cropped tank top that the game puts on Lucia below an outer piece when nothing else is there.
+const GAME_TOP: u32 = 0x18CD_978D;
 
 const MAX_KNOWN: usize = 64;
 
@@ -301,8 +308,21 @@ fn added<'a>(before: &'a [WornPiece], after: &'a [WornPiece]) -> impl Iterator<I
     after.iter().filter(|p| p.item != 0 && clothes::FULL_NAKED_STRIP.contains(&p.slot) && !has(before, p.item))
 }
 
-/// The tops in `after` that came by themselves, each with the open jacket or shirt they came with. The game lists such a
-/// top ahead of the jacket, and one that the player adds behind it.
+/// Whether `after` is what the game makes of a one-piece in `before` when an outer piece takes its place: nothing new but
+/// that piece, the game's own top, and underwear and a bottom. An outfit brings shoes or a top of its own.
+fn one_piece_made_way(before: &[WornPiece], after: &[WornPiece]) -> bool {
+    let one_piece = |p: &WornPiece| p.slot == SWIMSUITS || ONE_PIECES.contains(&p.slot);
+    let new: Vec<_> = added(before, after).collect();
+    before.iter().any(|p| p.item != 0 && one_piece(p))
+        && !after.iter().any(|p| p.item != 0 && one_piece(p))
+        && new.iter().filter(|p| OPEN_TOPS.contains(&p.slot)).count() == 1
+        && new.iter().any(|p| p.item == GAME_TOP)
+        && new.iter().all(|p| {
+            p.item == GAME_TOP || [&OPEN_TOPS[..], &SLOTS, &BOTTOMS].iter().any(|slots| slots.contains(&p.slot))
+        })
+}
+
+/// The tops in `after` that came by themselves, each with the open jacket or shirt they came with.
 fn fillers(c: &HiddenUnderwear, before: &[WornPiece], after: &[WornPiece]) -> Vec<[u32; 2]> {
     let open: Vec<_> = after.iter().enumerate().filter(|(_, p)| OPEN_TOPS.contains(&p.slot)).collect();
     if !c.hidden || before.is_empty() || open.is_empty() {
@@ -310,14 +330,20 @@ fn fillers(c: &HiddenUnderwear, before: &[WornPiece], after: &[WornPiece]) -> Ve
     }
     let only_tops =
         added(before, after).all(|p| TOPS.contains(&p.slot) || OPEN_TOPS.contains(&p.slot) || SLOTS.contains(&p.slot));
+    let nothing_below = !before.iter().any(|b| TOPS.contains(&b.slot) || ONE_PIECES.contains(&b.slot));
+    let made_way = one_piece_made_way(before, after);
     let mut list = Vec::new();
     for (at, top) in after.iter().enumerate().filter(|(_, p)| p.item != 0 && TOPS.contains(&p.slot)) {
-        for (_, jacket) in open.iter().filter(|(i, _)| *i > at) {
+        for &(i, jacket) in &open {
             let pair = [top.item, jacket.item];
+            let known = c.fill.contains(&pair);
             let came = if has(before, top.item) {
-                has(before, jacket.item) && c.fill.contains(&pair)
+                i > at && has(before, jacket.item) && known
+            } else if has(before, jacket.item) {
+                // The game lists such a top ahead of a jacket that is worn already, and the player's pick behind it.
+                i > at && nothing_below && (only_tops || known)
             } else {
-                only_tops && !before.iter().any(|b| TOPS.contains(&b.slot) || ONE_PIECES.contains(&b.slot))
+                (only_tops && nothing_below) || (made_way && top.item == GAME_TOP)
             };
             if came {
                 list.push(pair);
@@ -325,6 +351,18 @@ fn fillers(c: &HiddenUnderwear, before: &[WornPiece], after: &[WornPiece]) -> Ve
         }
     }
     list
+}
+
+/// Steps that keep a swimsuit or bodysuit on below an outer piece that the game would take it off for, in place of the
+/// top and bottom that the game adds then. The game's own list of clothes takes both: only its wardrobe parts them.
+fn one_piece_back(c: &HiddenUnderwear, before: &[WornPiece], after: &[WornPiece], exists: impl Fn(u32) -> bool) -> Vec<Step> {
+    let Some(suit) = before.iter().find(|p| p.item != 0 && BELOW_OUTER.contains(&p.slot)) else { return Vec::new() };
+    if !c.hidden || !one_piece_made_way(before, after) || !exists(suit.item) {
+        return Vec::new();
+    }
+    let back = Step { item: suit.item, variant: suit.variant, add: true };
+    let instead = added(before, after).filter(|p| !OPEN_TOPS.contains(&p.slot));
+    instead.map(|p| Step { item: p.item, variant: p.variant, add: false }).chain([back]).collect()
 }
 
 /// The ones known as such in a look outside the wardrobe.
@@ -627,7 +665,11 @@ pub(crate) fn preview_steps(slot: CharacterSlot, worn: &[WornPiece], for_player:
         let came = fillers(c, &s.player[at], worn);
         note_fillers(c, &came);
         let changed = *c != before;
-        let mut steps = removals(c, worn, new);
+        let mut steps = one_piece_back(c, &s.player[at], worn, clothes::item_def_exists);
+        if !steps.is_empty() {
+            tracing::info!("vi_body [underwear]: {slot:?} keeps the one-piece {:08x?}", steps.last().map(|s| s.item));
+        }
+        steps.extend(removals(c, worn, new));
         steps.extend(without(&came, worn));
         steps.extend(layer_steps(c, worn, &steps, &clothes::item_def_exists));
         (steps, changed.then(|| s.cfg.clone()))
@@ -846,6 +888,39 @@ mod tests {
         let outfit = [crop, jacket, w(5, BOTTOMS[1]), shoes];
         assert_eq!(shown(&mut c, &[shoes], &outfit).len(), 4);
         assert_eq!(shown(&mut HiddenUnderwear::default(), &[shoes], &[shoes, crop, jacket]).len(), 3);
+    }
+
+    /// From the log of 2026-12-25, 17:38 and 17:39 UTC.
+    #[test]
+    fn a_one_piece_stays_on_below_a_shrug_or_jacket() {
+        let (net, dress) = (w(0x6ACD_0B77, SWIMSUITS), w(0x6970_846A, ONE_PIECES[0]));
+        let (shrug, sports) = (w(0x7BFE_B245, OPEN_TOPS[2]), w(0x2B98_AAE7, OPEN_TOPS[2]));
+        let (crop, shorts, shoes) = (w(GAME_TOP, TOPS[1]), w(0xB19A_C85A, BOTTOMS[1]), w(0x92D3_D2BD, 0xD7C6_BADD));
+        let mut c = HiddenUnderwear { hidden: true, ..Default::default() };
+        let kept = |c: &HiddenUnderwear, before: &[WornPiece], after: &[WornPiece]| -> Vec<(u32, bool)> {
+            one_piece_back(c, before, after, |_| true).iter().map(|s| (s.item, s.add)).collect()
+        };
+        for look in [[shrug, shorts, crop], [shorts, shrug, crop], [crop, sports, shorts]] {
+            // Without the crop top, whatever the order; the one-piece in place of it and the shorts.
+            assert!(!shown(&mut c, &[net], &look).contains(&crop.item));
+            let mut steps = kept(&c, &[net], &look);
+            assert_eq!(steps.pop(), Some((net.item, true)));
+            steps.sort();
+            assert_eq!(steps, [(crop.item, false), (shorts.item, false)]);
+        }
+        // A dress does not go below a jacket, but the crop top goes all the same.
+        assert!(kept(&c, &[dress], &[shrug, shorts, crop]).is_empty());
+        assert_eq!(shown(&mut c, &[dress], &[shrug, shorts, crop]), [shrug.item, shorts.item]);
+        // Outfits, jackets the game itself puts over it, and all else while the setting is off.
+        let tee = w(5, TOPS[0]);
+        for look in [&[crop, shrug, shorts, shoes][..], &[shrug, shorts], &[tee, shrug, shorts], &[net, sports], &[crop, shorts]] {
+            assert!(kept(&c, &[net], look).is_empty());
+        }
+        assert_eq!(shown(&mut c, &[net], &[crop, shrug, shorts, shoes]).len(), 4);
+        assert!(kept(&HiddenUnderwear::default(), &[net], &[shrug, shorts, crop]).is_empty());
+        // Worn together by now: the next jacket takes its place the same way, and shoes change nothing.
+        assert_eq!(kept(&c, &[net, shrug], &[crop, sports, shorts]).last(), Some(&(net.item, true)));
+        assert_eq!(shown(&mut c, &[net, shrug], &[net, shrug, shoes]).len(), 3);
     }
 
     #[test]

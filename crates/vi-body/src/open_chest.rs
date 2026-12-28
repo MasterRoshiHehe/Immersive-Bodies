@@ -25,8 +25,8 @@ const OPEN_TOPS: [u32; 7] =
 /// Regions of the body with arms and hands. Legs and head have lists of their own.
 const BODY: u32 = 0xB4D9_D470;
 type Regions = [u64; 4];
-/// The front of the chest (82 regions), and those of it in the middle (27).
-const CHEST: Regions = [0xEF07_E0FB_3A1F_F340, 0x2000_0000_0000_000F, 0x1CA0_0000_000B_2BC0, 0x7FE7_EDFC_A000_0000];
+/// The front of the chest (88 regions), and those of it in the middle (27).
+const CHEST: Regions = [0xEF07_E0FB_3A1F_F340, 0x6000_0000_0000_000F, 0x1CA0_0000_001F_2BC0, 0x7FFF_FDFC_A000_0000];
 const MIDDLE: Regions = [0x0000_0008_201D_7000, 0x0000_0000_0000_0000, 0x0000_0000_000B_20C0, 0x49E6_6C00_0000_0000];
 /// Of 36 open tops of the game, sets for the open front name 1 to 11 of the middle, and closed ones 12 or more.
 const MIDDLE_WHEN_OPEN: u32 = 11;
@@ -151,10 +151,10 @@ mod tests {
 
     #[test]
     fn only_open_fronts_keep_the_chest() {
-        assert_eq!((count(&CHEST, &CHEST), count(&MIDDLE, &CHEST)), (82, 27));
+        assert_eq!((count(&CHEST, &CHEST), count(&MIDDLE, &CHEST)), (88, 27));
         let rest = opened(&OPEN).unwrap();
-        assert_eq!((count(&OPEN, &CHEST), count(&rest, &CHEST)), (17, 0));
-        assert_eq!(count(&rest, &OPEN), count(&OPEN, &OPEN) - 17, "back, shoulders and belly stay hidden");
+        assert_eq!((count(&OPEN, &CHEST), count(&rest, &CHEST)), (20, 0));
+        assert_eq!(count(&rest, &OPEN), count(&OPEN, &OPEN) - 20, "back, shoulders and belly stay hidden");
         assert!(opened(&BUTTONED).is_none() && opened(&ALL).is_none() && opened(&rest).is_none() && opened(&[0; 4]).is_none());
     }
 
@@ -194,7 +194,7 @@ mod tests {
 
         let n = count(&OPEN_FAR, &CHEST);
         let def = item.as_ptr() as usize;
-        assert_eq!(open_item(def), [(0xD0E9_DCBF, 17, n)]);
+        assert_eq!(open_item(def), [(0xD0E9_DCBF, 20, n)]);
         let at = |list: &Vec<u8>, off: usize| read_safe::<Regions>(list.as_ptr() as usize + off).unwrap();
         assert_eq!(at(&near[0], HIDES_SIZE + 4), opened(&OPEN).unwrap());
         assert_eq!(at(&near[0], 4), ALL, "other parts of the body stay");

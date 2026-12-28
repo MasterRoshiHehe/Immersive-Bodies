@@ -4,7 +4,8 @@
 //! itself: above the 12-bit bone number, three of a point's four bone words hold a corner of that sheet and its share.
 //! `chest_fit` and `skin_room` only place bones, so they cannot keep a top behind cloth that is not on the bones. Points
 //! without these marks, such as the sleeves of the same jacket, follow their bones. So while a jacket is worn over a top
-//! the marks are taken out of the mesh in the game's memory, and they are put back when it is not.
+//! the marks are taken out of the mesh in the game's memory, and they are put back when it is not. That goes for the
+//! played person and for the stand-in the wardrobe shows; both can wear the same mesh.
 //!
 //! How the game lays out a drawable is from vicerpf's docs/FORMAT.md (MIT) and JUNKYARD's part.py (GPL-3), how a person
 //! leads to the pieces from Modmee (GPL-3). `face_mesh` has the rules for writing to a mesh; they are the same here.
@@ -29,6 +30,8 @@ const BONES_SIZE: u8 = 16;
 const NUMBERS: u64 = 0x0000_0FFF_0000_0FFF;
 
 const CHECK_MS: u64 = 1_000;
+/// While a search is under way.
+const SOON_MS: u64 = 150;
 const RETRY_MS: u64 = 2_000;
 /// Worn pieces can read as fewer for a moment while they change.
 const KEEP_MS: u64 = 3_000;
@@ -182,11 +185,46 @@ struct Front {
     cleared: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Write {
+    Done,
+    /// Nothing is changed.
+    Failed,
+    /// The mesh holds neither the game's words nor ours, and is left alone.
+    Strange,
+}
+
+impl Front {
+    /// Takes the marks out, or puts them back.
+    fn write(&mut self, renderer: Renderer, base: usize, clear: bool) -> Write {
+        // Right before the write: the same mesh, with exactly the game's words or ours in it.
+        let same = Mesh::read(self.mesh.piece, self.mesh.geometry) == Some(self.mesh);
+        let words = if same { self.mesh.words() } else { None };
+        let (from, to) = if clear { (&self.own, &self.ours) } else { (&self.ours, &self.own) };
+        match words {
+            Some(w) if w == *to => {}
+            Some(w) if w == *from => {
+                if !write_words(self.mesh.bones, to) || !face_mesh::show(renderer, base, self.mesh.points, self.mesh.len) {
+                    // Not shown: the old words again, so that the next check tries both.
+                    write_words(self.mesh.bones, from);
+                    return Write::Failed;
+                }
+            }
+            _ => return Write::Strange,
+        }
+        self.cleared = clear;
+        Write::Done
+    }
+}
+
 #[derive(Default)]
 struct State {
     ped: usize,
     last_tick: u64,
-    last_wanted: u64,
+    /// Who wears a jacket over a top, and when that was last seen.
+    wanted: Vec<(usize, u64)>,
+    /// Those of them whose fronts are on the bones.
+    ready: Vec<usize>,
     quiet_until: u64,
     next_check: u64,
     next_renderer: u64,
@@ -203,46 +241,58 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// The played person, and whether they wear a jacket over a top. Set by every scan of the people around.
-static TARGET: Mutex<Option<(usize, bool)>> = Mutex::new(None);
 
-pub fn aim(target: Option<(usize, bool)>) {
-    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = target;
+/// The played person, and everyone to look after with whether they wear a jacket over a top.
+type Target = (Option<usize>, Vec<(usize, bool)>);
+/// Set by every scan of the people around. Whoever is not in it may be gone and is not touched.
+static TARGET: Mutex<Target> = Mutex::new((None, Vec::new()));
+
+pub fn aim(player: Option<usize>, people: Vec<(usize, bool)>) {
+    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = (player, people);
 }
 
 pub fn status() -> Status {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Status::Idle, |s| s.status)
 }
 
-/// Every part of what is worn over the chest hangs on the bones, so that placing bones is enough.
-pub fn on_bones() -> bool {
-    matches!(status(), Status::NoMarks | Status::Cleared)
+/// Every part of what this person wears over the chest hangs on the bones, so that placing bones is enough.
+pub fn on_bones(ped: usize) -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.ready.contains(&ped))
 }
 
 /// Script thread, every tick.
 pub fn tick(now: u64) {
     let base = rva::base();
-    let target = *TARGET.lock().unwrap_or_else(|e| e.into_inner());
+    let target = TARGET.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if base == 0 || (guard.is_none() && !target.is_some_and(|t| t.1)) {
+    if base == 0 || (guard.is_none() && !target.1.iter().any(|p| p.1)) {
         return;
     }
     let s = guard.get_or_insert_default();
-    s.step(now, base, target, face_mesh::switch_busy(base));
+    s.step(now, base, &target, face_mesh::switch_busy(base));
 }
 
 impl State {
-    fn step(&mut self, now: u64, base: usize, target: Option<(usize, bool)>, busy: bool) {
-        let (ped, wanted) = target.unwrap_or((0, false));
-        if self.quiet(now, ped, busy) {
-            self.say(if wanted { Status::Waiting } else { Status::Idle });
+    fn step(&mut self, now: u64, base: usize, (player, people): &Target, busy: bool) {
+        let any = people.iter().any(|p| p.1);
+        if self.quiet(now, player.unwrap_or(0), busy) {
+            self.say(if any { Status::Waiting } else { Status::Idle });
             return;
         }
-        if wanted {
-            self.last_wanted = now;
+        // Whoever is gone is left at once, whoever only took something off a little later.
+        self.wanted.retain(|w| people.iter().any(|p| p.0 == w.0) && now - w.1 < KEEP_MS);
+        for &(ped, _) in people.iter().filter(|p| p.1) {
+            match self.wanted.iter_mut().find(|w| w.0 == ped) {
+                Some(w) => w.1 = now,
+                None => {
+                    self.wanted.push((ped, now));
+                    self.next_check = now;
+                }
+            }
         }
-        let want = self.last_wanted != 0 && now - self.last_wanted < KEEP_MS;
-        if ped == 0 || now < self.next_check || (!want && self.fronts.is_empty() && self.status == Status::Idle) {
+        self.ready.retain(|ped| self.wanted.iter().any(|w| w.0 == *ped));
+        let want = !self.wanted.is_empty();
+        if player.is_none() || now < self.next_check || (!want && self.fronts.is_empty() && self.status == Status::Idle) {
             return;
         }
         self.next_check = now + CHECK_MS;
@@ -250,18 +300,30 @@ impl State {
             self.say(if !want { Status::Idle } else if self.no_renderer { Status::Failed } else { Status::Waiting });
             return;
         }
-        let worn = pieces(ped);
-        self.drop_unworn(&worn);
-        if want && !self.look(&worn) {
+        // Fronts that nobody needs on the bones any more get their marks back while someone still has them on.
+        let mut worn: Vec<usize> = self.wanted.iter().flat_map(|w| pieces(w.0)).collect();
+        worn.sort_unstable();
+        worn.dedup();
+        let shown: Vec<usize> = people.iter().flat_map(|p| pieces(p.0)).collect();
+        self.drop_unworn(&shown);
+        let given_back = self.give_back(base, &worn);
+        if !want {
+            if given_back {
+                self.say(Status::Idle);
+            }
+            return;
+        }
+        if !self.look(&worn) {
+            self.next_check = now + SOON_MS;
             self.say(Status::Waiting);
             return;
         }
-        let done = self.as_left(want) || self.write(base, want);
-        self.say(match (want, done) {
-            (false, _) => Status::Idle,
-            (true, false) => Status::Failed,
-            (true, true) if self.fronts.is_empty() => Status::NoMarks,
-            (true, true) => Status::Cleared,
+        let done = self.as_left() || self.clear(base);
+        self.ready = if done { self.wanted.iter().map(|w| w.0).collect() } else { Vec::new() };
+        self.say(match done {
+            false => Status::Failed,
+            true if self.fronts.is_empty() => Status::NoMarks,
+            true => Status::Cleared,
         });
     }
 
@@ -274,7 +336,8 @@ impl State {
             self.drop_unworn(&[]);
             self.search = None;
             self.looked = None;
-            self.last_wanted = 0;
+            self.wanted.clear();
+            self.ready.clear();
             self.quiet_until = now + face_mesh::QUIET_MS;
         }
         self.ped = ped;
@@ -348,8 +411,8 @@ impl State {
     }
 
     /// All is as it should be, by a look at one mesh, another one each time: a garment is loaded again as a whole.
-    fn as_left(&mut self, clear: bool) -> bool {
-        if !clear || self.fronts.is_empty() || !self.fronts.iter().all(|f| f.cleared) {
+    fn as_left(&mut self) -> bool {
+        if self.fronts.is_empty() || !self.fronts.iter().all(|f| f.cleared) {
             return false;
         }
         self.sample = (self.sample + 1) % self.fronts.len();
@@ -357,38 +420,31 @@ impl State {
         Mesh::read(f.mesh.piece, f.mesh.geometry) == Some(f.mesh) && f.mesh.words().as_ref() == Some(&f.ours)
     }
 
-    /// Takes the marks out, or puts them back. `false` where a mesh is not as it was left.
-    fn write(&mut self, base: usize, clear: bool) -> bool {
+    /// Takes the marks out. `false` where a mesh could not be changed or is not as it was left.
+    fn clear(&mut self, base: usize) -> bool {
         let Some(renderer) = self.renderer else { return false };
-        let (mut good, mut lost) = (true, false);
-        for f in &mut self.fronts {
-            // Right before the write: the same mesh, with exactly the game's words or ours in it.
-            let words = if Mesh::read(f.mesh.piece, f.mesh.geometry) == Some(f.mesh) { f.mesh.words() } else { None };
-            let (from, to) = if clear { (&f.own, &f.ours) } else { (&f.ours, &f.own) };
-            match words {
-                Some(w) if w == *to => {
-                    f.cleared = clear;
-                    continue;
-                }
-                Some(w) if w == *from => {}
-                _ => {
-                    (good, lost) = (false, true);
-                    continue;
-                }
-            }
-            if write_words(f.mesh.bones, to) && face_mesh::show(renderer, base, f.mesh.points, f.mesh.len) {
-                f.cleared = clear;
-            } else {
-                // Not shown: the old words again, so that the next check tries both.
-                write_words(f.mesh.bones, from);
-                good = false;
-            }
-        }
-        if lost {
+        let done: Vec<Write> = self.fronts.iter_mut().map(|f| f.write(renderer, base, true)).collect();
+        if done.contains(&Write::Strange) {
+            // Something else is in its place: look at everything again.
             self.drop_unworn(&[]);
             self.looked = None;
-        } else if !clear && good {
-            self.fronts.clear();
+        }
+        done.iter().all(|d| *d == Write::Done)
+    }
+
+    /// Puts the marks back into fronts that are in none of `needed`. `false` while one has to be tried again.
+    fn give_back(&mut self, base: usize, needed: &[usize]) -> bool {
+        let Some(renderer) = self.renderer else { return false };
+        let mut good = true;
+        self.fronts.retain_mut(|f| {
+            if needed.contains(&f.mesh.piece) {
+                return true;
+            }
+            let failed = f.cleared && f.write(renderer, base, false) == Write::Failed;
+            good &= !failed;
+            failed
+        });
+        if self.fronts.is_empty() && needed.is_empty() {
             self.looked = None;
         }
         good
@@ -496,11 +552,16 @@ mod tests {
         State { renderer: Some(Renderer::Whole(filled)), ..State::default() }
     }
 
-    /// Script ticks of 100 ms from `from` to `to`; waits for the search in between.
-    fn run(s: &mut State, base: usize, target: Option<(usize, bool)>, from: u64, to: u64) {
+    /// Script ticks of 100 ms from `from` to `to`. A search is waited for, however busy the computer is.
+    fn run(s: &mut State, base: usize, people: &[(usize, bool)], from: u64, to: u64) {
+        let target = (people.first().map(|p| p.0), people.to_vec());
         for now in (from..to).step_by(100) {
-            s.step(now, base, target, false);
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            s.step(now, base, &target, false);
+            if let Some((of, rx)) = s.search.take() {
+                let (tx, ready) = mpsc::channel();
+                tx.send(rx.recv().unwrap()).unwrap();
+                s.search = Some((of, ready));
+            }
         }
     }
 
@@ -514,9 +575,9 @@ mod tests {
         let (ped, _) = person(&[top, jacket]);
         let own = read_words(jb, 400).unwrap();
         let (base, mut s) = (game(), state());
-        run(&mut s, base, Some((ped, false)), 100, 3_000);
+        run(&mut s, base, &[(ped, false)], 100, 3_000);
         assert_eq!((s.status, marks(jb, 200)), (Status::Idle, 190));
-        run(&mut s, base, Some((ped, true)), 3_000, 7_000);
+        run(&mut s, base, &[(ped, true)], 3_000, 7_000);
         assert_eq!((s.status, marks(jb, 200), marks(tb, 200)), (Status::Cleared, 0, 20), "the knot of the top stays");
         assert!(read_words(jb, 400).unwrap().iter().zip(&own).all(|(a, b)| *a == b & NUMBERS), "the bones stay");
         let points = jb - 0x80 - 200 * 8;
@@ -524,13 +585,13 @@ mod tests {
 
         // The game loads its own words again: the marks go out again.
         assert!(write_words(jb, &own));
-        run(&mut s, base, Some((ped, true)), 7_000, 9_000);
+        run(&mut s, base, &[(ped, true)], 7_000, 9_000);
         assert_eq!((s.status, marks(jb, 200)), (Status::Cleared, 0));
 
         // The top reads as gone for a moment, then it is.
-        run(&mut s, base, Some((ped, false)), 9_000, 10_000);
+        run(&mut s, base, &[(ped, false)], 9_000, 10_000);
         assert_eq!(marks(jb, 200), 0);
-        run(&mut s, base, Some((ped, false)), 10_000, 14_000);
+        run(&mut s, base, &[(ped, false)], 10_000, 14_000);
         assert_eq!((s.status, read_words(jb, 400).unwrap()), (Status::Idle, own));
     }
 
@@ -540,22 +601,47 @@ mod tests {
         let (ped, count) = person(&[garment(100, 0).0, jacket]);
         let own = read_words(jb, 200).unwrap();
         let (base, mut s) = (game(), state());
-        run(&mut s, base, Some((ped, true)), 100, 4_000);
+        run(&mut s, base, &[(ped, true)], 100, 4_000);
         assert_eq!(s.status, Status::Cleared);
         let show = |n: u32| unsafe { (count as *mut u32).write(n) };
         show(1);
-        run(&mut s, base, Some((ped, true)), 4_000, 8_000);
+        run(&mut s, base, &[(ped, true)], 4_000, 8_000);
         assert_eq!(s.status, Status::NoMarks);
         show(2);
-        run(&mut s, base, Some((ped, true)), 8_000, 12_000);
+        run(&mut s, base, &[(ped, true)], 8_000, 12_000);
         assert_eq!((s.status, marks(jb, 100)), (Status::Cleared, 0));
         // A change of character: nothing is written for a while, then the same mesh is known again.
-        s.step(12_000, base, Some((ped, true)), true);
+        s.step(12_000, base, &(Some(ped), vec![(ped, true)]), true);
         assert_eq!(s.status, Status::Waiting);
-        run(&mut s, base, Some((ped, true)), 12_100, 24_000);
+        run(&mut s, base, &[(ped, true)], 12_100, 24_000);
         assert_eq!(s.status, Status::Cleared);
-        run(&mut s, base, Some((ped, false)), 24_000, 29_000);
+        run(&mut s, base, &[(ped, false)], 24_000, 29_000);
         assert_eq!(read_words(jb, 200).unwrap(), own);
+    }
+
+    #[test]
+    fn the_stand_in_is_looked_after_too() {
+        let ((jacket, jb), (other, ob)) = (garment(100, 100), garment(100, 100));
+        let ((player, _), (stand_in, _), (next, _)) = (person(&[jacket]), person(&[jacket]), person(&[other]));
+        let (own, own_other) = (read_words(jb, 200).unwrap(), read_words(ob, 200).unwrap());
+        let (base, mut s) = (game(), state());
+        // Only the stand-in has a top under it; the player wears the same jacket on its own.
+        run(&mut s, base, &[(player, false), (stand_in, true)], 100, 1_500);
+        assert_eq!((s.status, marks(jb, 100), s.ready.clone()), (Status::Cleared, 0, vec![stand_in]));
+        // The next outfit is shown: the first front is given back, the second one is ready within half a second.
+        run(&mut s, base, &[(player, false), (stand_in, false), (next, true)], 1_500, 2_000);
+        assert_eq!((marks(ob, 100), s.ready.contains(&next)), (0, true));
+        run(&mut s, base, &[(player, false), (stand_in, false), (next, true)], 2_000, 6_500);
+        assert_eq!((s.status, read_words(jb, 200).unwrap(), marks(ob, 100)), (Status::Cleared, own.clone(), 0));
+        // Both with a top, then the stand-in is gone: the player's front stays on the bones.
+        run(&mut s, base, &[(player, true), (stand_in, true)], 6_500, 9_000);
+        assert_eq!((marks(jb, 100), s.ready.len()), (0, 2));
+        run(&mut s, base, &[(player, true)], 9_000, 14_000);
+        assert_eq!((s.status, marks(jb, 100), s.ready.clone()), (Status::Cleared, 0, vec![player]));
+        run(&mut s, base, &[(player, false)], 14_000, 19_000);
+        assert_eq!((s.status, read_words(jb, 200).unwrap()), (Status::Idle, own));
+        // Nobody wore the other one when its turn to be given back came: never written to again.
+        assert_eq!(read_words(ob, 200).unwrap(), own_other.iter().map(|w| w & NUMBERS).collect::<Vec<_>>());
     }
 
     #[test]
@@ -563,12 +649,12 @@ mod tests {
         let (jacket, jb) = garment(100, 100);
         let (ped, _) = person(&[jacket]);
         let (base, mut s) = (game(), state());
-        run(&mut s, base, Some((ped, true)), 100, 4_000);
+        run(&mut s, base, &[(ped, true)], 100, 4_000);
         let mut strange = read_words(jb, 200).unwrap();
         strange[7] ^= 1;
         assert!(write_words(jb, &strange));
-        run(&mut s, base, Some((ped, true)), 4_000, 9_000);
-        run(&mut s, base, Some((ped, false)), 9_000, 14_000);
+        run(&mut s, base, &[(ped, true)], 4_000, 9_000);
+        run(&mut s, base, &[(ped, false)], 9_000, 14_000);
         assert_eq!(read_words(jb, 200).unwrap(), strange);
     }
 
@@ -577,7 +663,7 @@ mod tests {
         let (jacket, jb) = garment(100, 100);
         let (ped, _) = person(&[jacket]);
         let mut s = state();
-        run(&mut s, at(block((0x09E1_DAD0 + 0x10) / 8)), Some((ped, true)), 100, 5_000);
+        run(&mut s, at(block((0x09E1_DAD0 + 0x10) / 8)), &[(ped, true)], 100, 5_000);
         assert_eq!((s.status, marks(jb, 100)), (Status::Failed, 100));
     }
 
@@ -611,13 +697,13 @@ mod tests {
         let (ped, _) = person(&worn);
         let before: Vec<_> = find(&worn);
         let (base, mut s) = (game(), state());
-        run(&mut s, base, Some((ped, true)), 100, 6_000);
+        run(&mut s, base, &[(ped, true)], 100, 6_000);
         println!("status {:?}, {} meshes", s.status, s.fronts.len());
         assert!(find(&worn).is_empty());
         let t = std::time::Instant::now();
-        (0..100).for_each(|_| assert!(s.as_left(true)));
+        (0..100).for_each(|_| assert!(s.as_left()));
         println!("one check: {:?}", t.elapsed() / 100);
-        run(&mut s, base, Some((ped, false)), 6_000, 11_000);
+        run(&mut s, base, &[(ped, false)], 6_000, 11_000);
         assert_eq!(find(&worn), before, "all back");
     }
 }

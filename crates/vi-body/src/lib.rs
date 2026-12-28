@@ -566,6 +566,17 @@ fn answer_clip_report(root: &std::path::Path, nonce: &str) {
     let mut json = garment_fixes::report_json(nonce, slot, &pieces, &state::garment_refit(), workout);
     json["pose"] = player.and_then(rva::entity_skeleton).and_then(pose_dump::dump).unwrap_or(serde_json::Value::Null);
     json["jacket_front"] = format!("{:?}", cloth_marks::status()).into();
+    // In the wardrobe the picture shows the stand-in, so her bones are needed too.
+    let mut stand_in = None;
+    rva::for_each_live_human_ped(|ped, _, _, _, _, story_slot| {
+        if slot.is_some() && story_slot == slot && Some(ped) != player && stand_in.is_none() {
+            stand_in = Some(ped);
+        }
+    });
+    if let Some(ped) = stand_in {
+        json["stand_in_pose"] = rva::entity_skeleton(ped).and_then(pose_dump::dump).unwrap_or(serde_json::Value::Null);
+        json["stand_in_jacket_on_bones"] = cloth_marks::on_bones(ped).into();
+    }
     match garment_fixes::write_report(root, &json) {
         Ok(()) => tracing::info!("vi_body [clip report]: answered {nonce}: {:?}, {} pieces", slot.map(|s| s.display_name()), pieces.len()),
         Err(e) => tracing::warn!("vi_body [clip report]: could not write {}: {e}", garment_fixes::STATE_FILE),
@@ -821,9 +832,11 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         let mut physics_skels: Vec<(usize, skin_room::Room)> = Vec::new();
         if player.is_none() {
             face_mesh::aim(None);
-            cloth_marks::aim(None);
+            cloth_marks::aim(None, Vec::new());
         }
         let mut shaped_faces: Vec<(usize, body_core::face_shape::FaceShape)> = Vec::new();
+        // Who wears a jacket over a top: the player and her stand-in in the wardrobe.
+        let mut in_jackets: Vec<(usize, bool)> = Vec::new();
         let mut live_keys: Vec<(usize, u32)> = Vec::with_capacity(live_peds.len());
         let applied_map = APPLIED_PEDS.get_or_init(|| Mutex::new(HashMap::new()));
 
@@ -925,11 +938,9 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     open_chest::open_up(&worn);
                 }
                 let mut room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
-                if is_player {
-                    cloth_marks::aim(Some((row.ped, room.layered)));
-                }
+                in_jackets.push((row.ped, room.layered));
                 // The shape for two layers is only right where both hang on the bones.
-                if room.layered && !cloth_marks::on_bones() {
+                if room.layered && !cloth_marks::on_bones(row.ped) {
                     refit.jacket_room = false;
                     room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
                 }
@@ -1665,6 +1676,9 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             m.retain(|k, _| live_keys.contains(k));
         }
         state::retain_live_npc_overrides(&live_keys);
+        if player.is_some() {
+            cloth_marks::aim(player, in_jackets);
+        }
         let layered: Vec<usize> = physics_skels.iter().filter(|(_, room)| room.layered).map(|(skel, _)| *skel).collect();
         bones::refresh_tracked_skeletons(&bone_entries, &layered, &refit_cfg);
         jiggle::refresh(&physics_skels);
