@@ -334,6 +334,7 @@ enum WardrobeRowKind {
     ButtBounce,
     BreastSoftness,
     BreastSettling,
+    BreastWeight,
     BreastSag,
     BreastUpDown,
     BreastBackForth,
@@ -476,6 +477,7 @@ const FEMALE_ROWS: &[WardrobeRowKind] = &[
     WardrobeRowKind::BreastBounce,
     WardrobeRowKind::BreastSoftness,
     WardrobeRowKind::BreastSettling,
+    WardrobeRowKind::BreastWeight,
     WardrobeRowKind::BreastSag,
     WardrobeRowKind::BreastUpDown,
     WardrobeRowKind::BreastBackForth,
@@ -724,6 +726,7 @@ const fn row_category(row: WardrobeRowKind) -> StudioCategory {
         | WardrobeRowKind::ButtBounce
         | WardrobeRowKind::BreastSoftness
         | WardrobeRowKind::BreastSettling
+        | WardrobeRowKind::BreastWeight
         | WardrobeRowKind::BreastSag
         | WardrobeRowKind::BreastUpDown
         | WardrobeRowKind::BreastBackForth
@@ -3411,6 +3414,11 @@ fn format_row_label(row: WardrobeRowKind, view: &LabelView, draft: &BodyPreset) 
             let v = jiggle::config().settling;
             format!("Breast Bounce Settling: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
         }
+        WardrobeRowKind::BreastWeight => {
+            let v = jiggle::config().breast_weight;
+            let (lo, hi) = jiggle::WEIGHT_RANGE;
+            format!("Breast Weight: {} {:.0}%", slider_bar(v, lo, hi), v * 100.0)
+        }
         WardrobeRowKind::BreastSag => {
             let v = jiggle::config().sag;
             let (lo, hi) = jiggle::SAG_RANGE;
@@ -4538,6 +4546,7 @@ fn select_row(idx: usize, now_ms: u64) {
         | WardrobeRowKind::ButtBounce
         | WardrobeRowKind::BreastSoftness
         | WardrobeRowKind::BreastSettling
+        | WardrobeRowKind::BreastWeight
         | WardrobeRowKind::BreastSag
         | WardrobeRowKind::BreastUpDown
         | WardrobeRowKind::BreastBackForth
@@ -4896,6 +4905,7 @@ fn step_row(idx: usize, dir: f32, fine: bool, now_ms: u64) {
         | WardrobeRowKind::ButtBounce
         | WardrobeRowKind::BreastSoftness
         | WardrobeRowKind::BreastSettling
+        | WardrobeRowKind::BreastWeight
         | WardrobeRowKind::BreastSag
         | WardrobeRowKind::BreastUpDown
         | WardrobeRowKind::BreastBackForth
@@ -5272,6 +5282,7 @@ fn step_physics(mut c: BodyPhysicsConfig, row: WardrobeRowKind, dir: f32, fine: 
         WardrobeRowKind::ButtBounce => c.butt = step(c.butt, 2.0),
         WardrobeRowKind::BreastSoftness => c.softness = step(c.softness, 1.0),
         WardrobeRowKind::BreastSettling => c.settling = step(c.settling, 1.0),
+        WardrobeRowKind::BreastWeight => c.breast_weight = within(c.breast_weight, jiggle::WEIGHT_RANGE.0, jiggle::WEIGHT_RANGE.1),
         WardrobeRowKind::BreastSag => c.sag = within(c.sag, jiggle::SAG_RANGE.0, jiggle::SAG_RANGE.1),
         WardrobeRowKind::BreastUpDown => c.swing_up_down = within(c.swing_up_down, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
         WardrobeRowKind::BreastBackForth => c.swing_back_forth = within(c.swing_back_forth, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
@@ -5381,6 +5392,7 @@ fn reset_physics(mut c: BodyPhysicsConfig, row: WardrobeRowKind) -> BodyPhysicsC
         WardrobeRowKind::ButtBounce => c.butt = d.butt,
         WardrobeRowKind::BreastSoftness => c.softness = d.softness,
         WardrobeRowKind::BreastSettling => c.settling = d.settling,
+        WardrobeRowKind::BreastWeight => c.breast_weight = d.breast_weight,
         WardrobeRowKind::BreastSag => c.sag = d.sag,
         WardrobeRowKind::BreastUpDown => c.swing_up_down = d.swing_up_down,
         WardrobeRowKind::BreastBackForth => c.swing_back_forth = d.swing_back_forth,
@@ -5516,6 +5528,7 @@ fn reset_single_row(idx: usize, now_ms: u64) {
         | WardrobeRowKind::ButtBounce
         | WardrobeRowKind::BreastSoftness
         | WardrobeRowKind::BreastSettling
+        | WardrobeRowKind::BreastWeight
         | WardrobeRowKind::BreastSag
         | WardrobeRowKind::BreastUpDown
         | WardrobeRowKind::BreastBackForth
@@ -8788,18 +8801,18 @@ mod tests {
         let is_physics = |r: &WardrobeRowKind| {
             matches!(
                 r,
-                BreastBounce | BreastSoftness | BreastSettling | BreastSag | BreastUpDown | BreastBackForth | BreastLeftRight
+                BreastBounce | BreastSoftness | BreastSettling | BreastWeight | BreastSag | BreastUpDown | BreastBackForth | BreastLeftRight
                     | ButtBounce | ButtSoftness | ButtSettling | ButtHeight
             )
         };
-        assert_eq!(rows_for_slot(CharacterSlot::Lucia).iter().filter(|r| is_physics(r)).count(), 11);
+        assert_eq!(rows_for_slot(CharacterSlot::Lucia).iter().filter(|r| is_physics(r)).count(), 12);
         assert_eq!(rows_for_slot(CharacterSlot::Jason).iter().filter(|r| is_physics(r)).count(), 0);
         let d = BodyPhysicsConfig::default();
         assert_eq!(step_physics(d, BreastBounce, 1.0, false).breast, 1.1);
         assert_eq!(step_physics(d, ButtBounce, -1.0, true).butt, 0.98);
         assert_eq!(step_physics(d, ButtHeight, 1.0, false).butt_height_mm, 5.0);
         for row in [
-            BreastBounce, BreastSoftness, BreastSettling, BreastSag, BreastUpDown, BreastBackForth, BreastLeftRight, ButtBounce,
+            BreastBounce, BreastSoftness, BreastSettling, BreastWeight, BreastSag, BreastUpDown, BreastBackForth, BreastLeftRight, ButtBounce,
             ButtSoftness, ButtSettling, ButtHeight,
         ] {
             for dir in [-1.0, 1.0] {

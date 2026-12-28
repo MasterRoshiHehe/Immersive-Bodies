@@ -53,10 +53,12 @@ pub struct Motion {
     pub up_down: Option<f32>,
     pub back_forth: Option<f32>,
     pub left_right: Option<f32>,
+    /// How heavy the breasts feel (`jiggle::WEIGHT_RANGE`, 1 = as before).
+    pub weight: Option<f32>,
 }
 
 const HERS: Motion =
-    Motion { bounce: None, softness: None, settling: None, sag: None, up_down: None, back_forth: None, left_right: None };
+    Motion { bounce: None, softness: None, settling: None, sag: None, up_down: None, back_forth: None, left_right: None, weight: None };
 
 pub const NONE: Room = Room { breasts: 1.0, butt: 1.0, layered: false, support: 0.0, motion: HERS, press: Press { way: [[0.0; 3]; 2] } };
 

@@ -100,6 +100,7 @@ const SWING_BIG: f32 = 0.3;
 const DOWN: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 };
 /// Of the three swing-range sliders and physics.json.
 pub const SWING_RANGE: (f32, f32) = BodyPhysicsConfig::SWING_RANGE;
+pub const WEIGHT_RANGE: (f32, f32) = BodyPhysicsConfig::WEIGHT_RANGE;
 /// Narrowest range the spring is made for (a stiffer one would need smaller steps); below it that way is held still.
 const MIN_RANGE: f32 = 0.05;
 /// The middle bone of each breast.
@@ -164,15 +165,15 @@ const FOLLOWERS: [(u32, usize, f32); 39] = [
 
 /// Breast, butt, breast softness and settling, butt height in mm, butt softness and settling, hand contact (1/0),
 /// forearm contact (1/0), hand push in mm, hand grip, hang, how much tops shape the breasts (`f32` bits). Read on the posing thread without a lock.
-static CONFIG: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+static CONFIG: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
 /// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), 1 for two layers over the chest, and
 /// how much the clothes hold the breasts up (`breast_support`, `f32` bits), then the bounce, softness, settling and sag of
 /// the worn top (not a number: none of its own), for each of `SKELS`.
-static ROOMS: [[AtomicU32; 11]; MAX_SETS] = [const {
+static ROOMS: [[AtomicU32; 12]; MAX_SETS] = [const {
     const NAN: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
-    [AtomicU32::new(0x3F80_0000), AtomicU32::new(0x3F80_0000), AtomicU32::new(0), AtomicU32::new(0), NAN, NAN, NAN, NAN, NAN, NAN, NAN]
+    [AtomicU32::new(0x3F80_0000), AtomicU32::new(0x3F80_0000), AtomicU32::new(0), AtomicU32::new(0), NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN]
 }; MAX_SETS];
 /// Way of each breast (left, right) that the worn top gives it, in its parent bone's axes (`top_press`, `f32` bits).
 static PRESSES: [[AtomicU32; 6]; MAX_SETS] = [const { [const { AtomicU32::new(0) }; 6] }; MAX_SETS];
@@ -212,6 +213,7 @@ pub fn config() -> BodyPhysicsConfig {
         swing_up_down: v(13),
         swing_back_forth: v(14),
         swing_left_right: v(15),
+        breast_weight: v(16),
         ..BodyPhysicsConfig::default()
     }
 }
@@ -236,6 +238,7 @@ pub fn set_config(cfg: BodyPhysicsConfig) {
         c.swing_up_down,
         c.swing_back_forth,
         c.swing_left_right,
+        c.breast_weight,
     ];
     for (cell, v) in CONFIG.iter().zip(all) {
         cell.store(v.to_bits(), Ordering::Relaxed);
@@ -453,6 +456,15 @@ fn stiller((k, c): (f32, f32), still: f32) -> (f32, f32) {
     (k * f * f, c * f * (1.0 + 0.5 * still.clamp(0.0, 1.0)))
 }
 
+/// The same spring on a breast `weight` times as heavy: pull and damping per kilogram both go down by the weight, so it
+/// swings slower (by its square root), lags further behind her body and settles later; lighter the other way.
+fn heavier((k, c): (f32, f32), weight: f32) -> (f32, f32) {
+    if weight == 1.0 {
+        return (k, c);
+    }
+    (k / weight, c / weight)
+}
+
 fn spring(softness: f32, settling: f32, big: f32) -> (f32, f32) {
     let hz = (6.0 - 3.5 * softness) * (1.0 - BIG_SLOWER * big);
     let zeta = (0.45 - 0.37 * settling) * (1.0 - BIG_LOOSER * big);
@@ -498,6 +510,8 @@ struct Pull {
     c: f32,
     wall: f32,
     ways: Ways,
+    /// Steps per `STEPS_PER_S` step: more for a light breast, whose quicker spring needs smaller ones.
+    fine: f64,
 }
 
 impl Pull {
@@ -530,7 +544,7 @@ fn swing(s: &mut Spring, target: Vec3, pull: &Pull, dt: f64) {
     if dt <= 0.0 {
         return;
     }
-    let steps = (dt * STEPS_PER_S).ceil().max(1.0);
+    let steps = (dt * STEPS_PER_S * pull.fine).ceil().max(1.0);
     let h = (dt / steps) as f32;
     for _ in 0..steps as u32 {
         let a = pull.accel(s.x.sub(target), s.v);
@@ -574,7 +588,7 @@ fn swing_touching(
     if dt <= 0.0 {
         return 0;
     }
-    let steps = (dt * STEPS_PER_S).ceil().max(1.0);
+    let steps = (dt * STEPS_PER_S * pull.fine).ceil().max(1.0);
     let h = (dt / steps) as f32;
     // Below this the swing is hardly shown; what is shown is kept out of the hands after the spring instead.
     let moves = amount >= 0.05;
@@ -987,6 +1001,8 @@ impl Set {
             own.back_forth.unwrap_or(cfg.swing_back_forth),
             own.left_right.unwrap_or(cfg.swing_left_right),
         ];
+        let weight = own.weight.unwrap_or(cfg.breast_weight);
+        let weight = if weight.is_finite() { weight.clamp(WEIGHT_RANGE.0, WEIGHT_RANGE.1) } else { 1.0 };
         let butt = stiffness(cfg.butt_softness, cfg.butt_settling);
         // Never raise just one side.
         let both_butt = self.springs[2].is_some() && self.springs[3].is_some();
@@ -1108,7 +1124,7 @@ impl Set {
             }
             // Big breasts are heavy on a soft spring: slower, longer swing that settles later (`sized`).
             // Firm breasts and push-up tops hold them still: a stiffer spring and less of its swing shown.
-            let (k, c) = if i < 2 { stiller(sized(breast, p.big), hold.still) } else { butt };
+            let (k, c) = if i < 2 { heavier(stiller(sized(breast, p.big), hold.still), weight) } else { butt };
             let amount = if i < 2 { bounce * (1.0 - hold.still) } else { cfg.butt };
             // A resting offset on top of the spring: it never adds momentum.
             let lift = if i >= 2 { Vec3::new(0.0, 0.0, rear) } else { p.hang };
@@ -1187,7 +1203,8 @@ impl Set {
             // Her own ranges of swing (or the top's): the limits go as far as the widest.
             let ways = if i < 2 { Ways::of(p.points, swing_ranges) } else { Ways::SAME };
             let free = free * ways.widest();
-            let pull = Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), ways };
+            let fine = if i < 2 { (1.0 / weight as f64).max(1.0).ceil() } else { 1.0 };
+            let pull = Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), ways, fine };
             // How far hands may push the shown skin in during this pose (`PUSH_SPEED`).
             let mut budget = PUSH_SPEED * dt as f32;
             match surface {
@@ -1344,6 +1361,7 @@ pub fn on_pose(skel: usize) {
         up_down: own(8),
         back_forth: own(9),
         left_right: own(10),
+        weight: own(11),
     };
     let way: [f32; 6] = std::array::from_fn(|n| f32::from_bits(PRESSES[i][n].load(Ordering::Relaxed)));
     let press = Press { way: [[way[0], way[1], way[2]], [way[3], way[4], way[5]]] };
@@ -1416,7 +1434,7 @@ fn refresh_with(skels: &[(usize, Room)], index_of: impl Fn(usize, u32) -> Option
             at.store(v.to_bits(), Ordering::Relaxed);
         }
         let m = room.motion;
-        let all = [m.bounce, m.softness, m.settling, m.sag, m.up_down, m.back_forth, m.left_right];
+        let all = [m.bounce, m.softness, m.settling, m.sag, m.up_down, m.back_forth, m.left_right, m.weight];
         let motion = all.iter().zip(&ROOMS[i][4..]).fold(false, |new, (v, at)| {
             let bits = v.unwrap_or(f32::NAN).to_bits();
             at.swap(bits, Ordering::Relaxed) != bits || new
@@ -2658,6 +2676,71 @@ mod tests {
         }
         let moved = dist(f.object(2), rest);
         assert!(moved > 0.005 && moved <= FOREARM_MOST + 1e-4, "{moved}");
+    }
+
+    /// Her body drops 2 cm at once and stays there: the breast's way up and down over 3 s after it (one per pose).
+    fn after_a_drop(cfg: &BodyPhysicsConfig, room: Room) -> Vec<f32> {
+        let (mut f, mut set) = hfake();
+        let mut t = 1.0;
+        let mut out = Vec::new();
+        for n in 0..120 {
+            t += 1.0 / 30.0;
+            finger(&mut f, -1.5, 0.0);
+            f.locals[0] = [0.0, 0.0, if n < 30 { 0.0 } else { -0.02 }];
+            f.game_pose(0.0, true);
+            let rest = f.object(2);
+            unsafe { set.pose(f.at(), t, cfg, room) };
+            if n >= 30 {
+                out.push(f.object(2)[2] - rest[2]);
+            }
+        }
+        out
+    }
+
+    /// Farthest it went, the pose it first swung past its place (the slower, the later), and the last pose it was still over a tenth of a mm out.
+    fn drop_motion(way: &[f32]) -> (f32, usize, usize) {
+        let peak = way.iter().fold(0.0f32, |m, d| m.max(d.abs()));
+        let turn = (1..way.len()).find(|&n| way[n].signum() != way[0].signum()).unwrap_or(way.len());
+        let calm = way.iter().rposition(|d| d.abs() > 1e-4).unwrap_or(0);
+        (peak, turn, calm)
+    }
+
+    #[test]
+    fn heavy_breasts_swing_further_slower_and_settle_later() {
+        let base = after_a_drop(&still(), NONE);
+        assert_eq!(base, after_a_drop(&BodyPhysicsConfig { breast_weight: 1.0, ..still() }, NONE));
+        let at = |w: f32| drop_motion(&after_a_drop(&BodyPhysicsConfig { breast_weight: w, ..still() }, NONE));
+        let (b, heavy, light) = (drop_motion(&base), at(3.0), at(0.4));
+        assert!(heavy.0 > b.0 * 1.2 && heavy.1 > b.1 && heavy.2 > b.2, "heavy {heavy:?} against {b:?}");
+        assert!(light.0 < b.0 * 0.8 && light.1 <= b.1 && light.2 < b.2, "light {light:?} against {b:?}");
+        // The lightest on the firmest hold (the quickest spring there is) stays calm, and the heaviest inside its limit.
+        let quick = after_a_drop(&BodyPhysicsConfig { breast_weight: WEIGHT_RANGE.0, sag: -1.0, ..still() }, Room { support: 2.0, ..NONE });
+        assert!(quick.iter().all(|d| d.is_finite() && d.abs() < 0.02), "{quick:?}");
+        let most = (MAX_OFF * (1.0 + BIG_FURTHER)) * 2.0;
+        let heaviest = drop_motion(&after_a_drop(&BodyPhysicsConfig { breast_weight: WEIGHT_RANGE.1, breast: 2.0, ..still() }, NONE));
+        assert!(heaviest.0 <= most + 1e-4, "{heaviest:?} {most}");
+        // A top's own weight wins over hers.
+        let top = after_a_drop(&BodyPhysicsConfig { breast_weight: 4.0, ..still() }, Room { motion: Motion { weight: Some(1.0), ..Default::default() }, ..NONE });
+        assert_eq!(top, base);
+    }
+
+    #[test]
+    fn heavy_breasts_on_wide_ranges_stay_smooth_while_she_walks() {
+        for w in [WEIGHT_RANGE.0, WEIGHT_RANGE.1] {
+            let user = BodyPhysicsConfig {
+                breast: 2.0,
+                softness: 1.0,
+                settling: 0.4158,
+                sag: 1.0,
+                swing_up_down: 3.0,
+                swing_back_forth: 3.0,
+                swing_left_right: 3.0,
+                breast_weight: w,
+                ..still()
+            };
+            let (bone, middle, follower, game) = walk_roughness(&user, 2.5);
+            assert!(bone.1 < 1.0 && middle.1 < 1.0 && follower.1 < 1.0, "weight {w}: {bone:?} {middle:?} {follower:?} (game {game:?})");
+        }
     }
 
     #[test]

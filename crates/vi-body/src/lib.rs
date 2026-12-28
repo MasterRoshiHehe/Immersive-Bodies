@@ -26,6 +26,7 @@ mod female_skin_table;
 mod hair_makeup;
 mod hand_contact;
 mod soft_points;
+mod physics_presets;
 mod jiggle;
 mod layers;
 mod mod_settings;
@@ -988,9 +989,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 let (sag, support) = room.sag(jiggle::config().sag);
                 reshape = sag_shape::set(row.ped, sag_shape::hold(sag, support));
                 reshape |= breast_support::is_new_for(row.ped, &fit);
-                let tight = jiggle::config().top_press * breast_support::tightness(&worn);
-                let tight = if wardrobe_studio::race_menu::is_editing_body() { 0.0 } else { tight };
-                room.press = top_press::tick(row.ped, now, tight, breast_support::size(desired.as_ref()), &people, !is_player || !has_stand_in);
+                let strength = if wardrobe_studio::race_menu::is_editing_body() { 0.0 } else { jiggle::config().top_press };
+                room.press = top_press::tick(row.ped, now, breast_support::tightness(&worn), strength, breast_support::size(desired.as_ref()), &people, !is_player || !has_stand_in);
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 

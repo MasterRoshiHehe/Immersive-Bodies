@@ -7,6 +7,8 @@
 //! The rules of `face_mesh` for writing are kept: nothing while the played character changes or the game loads, nor for
 //! 8 s after it, and right before a write the mesh must still be there and hold what was left in it.
 
+mod along;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,6 +19,7 @@ use crate::cloth_marks::pointer;
 use crate::face_mesh::{self, QUIET_MS, Renderer, plain, read_words, switch_busy, write_words};
 use crate::rva;
 use crate::wardrobe_studio::read_safe;
+pub use along::{Along, find as along};
 
 /// `hand_fr1_000_nude_cull`, the trunk, arms and hands of most women, and `hand_fr1_000_full`, a mesh of the game that
 /// no clothes entry names.
@@ -25,6 +28,8 @@ const OWN: u64 = 0x75B9_3D9E_79C5_132C;
 const FILES: [&str; 3] = ["hand_fr1_000_full.zdd", "hand_fr1_000_full+hi.zdd", "hand_fr1_000_full+lo.zdd"];
 /// The lowest bytes of the first points of our copies: less than 0.02 mm.
 const MARK: [u8; 8] = *b"TopPress";
+/// The word of a piece that leads to the middle drawable, and its nearest level.
+const MIDDLE: (usize, usize) = (DRAWABLES[0], 0);
 /// Levels of detail of a drawable.
 const LEVELS: [usize; 4] = [0x50, 0x58, 0x60, 0x68];
 
@@ -48,8 +53,27 @@ const EVEN: f32 = 0.020;
 /// Points of one breast area in one mesh.
 const MOST: usize = 8_192;
 
-/// A mesh of hers, what lies over each of its places, and [`super::sits::bends`] of it.
-pub type OnHer = (Arc<Level>, Vec<Cell>, Arc<Vec<[V; 3]>>);
+/// A mesh of hers, what lies over each of its places, and how that mesh goes with her bones.
+pub type OnHer = (Arc<Level>, Vec<Cell>, Arc<Bends>);
+
+/// [`super::sits::bends`] of a mesh, and the way in it that takes each place out by one as she stands now. Both can be empty.
+#[derive(Default)]
+pub struct Bends {
+    of: Vec<[V; 3]>,
+    outs: Vec<V>,
+}
+
+/// What lies over a mesh of hers: `cloth` as it sits on her, `lies` the same clothes where they are now.
+pub fn on_her(level: Arc<Level>, cloth: &[shape::Cloth], lies: &[shape::Lies], ways: Option<&super::sits::Ways>) -> OnHer {
+    let mut cells = shape::cells_at(cloth, &level.places);
+    let of = ways.and_then(|w| super::sits::bends(&level, w)).unwrap_or_default();
+    let mut outs = Vec::new();
+    if let Some(under) = ways.filter(|_| !lies.is_empty()).and_then(|w| super::sits::under(&level, w, &of, lies)) {
+        cells.iter_mut().zip(&under.0).for_each(|(c, u)| (c.cover, c.grows) = (u.0, u.1));
+        outs = under.0.into_iter().map(|u| u.2).collect();
+    }
+    (level, cells, Arc::new(Bends { of, outs }))
+}
 
 /// Which mesh her piece gets in place of `model`. `None`: leave it.
 pub fn own_model(model: u64) -> Option<u64> {
@@ -82,6 +106,9 @@ fn unit(a: V) -> V {
     if l > 1e-12 { a.map(|v| v / l) } else { [0.0; 3] }
 }
 
+/// The largest number in each packed field.
+const MOST_OF: V = [16_777_215.0, 16_777_215.0, 65_535.0];
+
 /// Where the axes of the packed fields go, and the box.
 #[derive(Clone, Copy, Debug)]
 struct Packing {
@@ -99,12 +126,38 @@ impl Packing {
         (p.base.iter().all(|v| v.is_finite()) && p.step.iter().all(|v| v.is_finite() && *v > 0.0)).then_some(p)
     }
 
+    /// From the four words of a box, +0x60 to +0x80.
+    fn of(words: &[u64]) -> Option<Self> {
+        let h: Vec<u32> = words.iter().flat_map(|w| [*w as u32, (*w >> 32) as u32]).collect();
+        let three = |i: usize| Some([*h.get(i)?, *h.get(i + 1)?, *h.get(i + 2)?].map(f32::from_bits));
+        let axes = [[2, 1, 0], [2, 0, 1], [0, 1, 2]].get(*h.get(3)? as usize).copied()?;
+        let p = Self { axes, base: three(0)?, step: three(4)? };
+        (p.base.iter().all(|v| v.is_finite()) && p.step.iter().all(|v| v.is_finite() && *v > 0.0)).then_some(p)
+    }
+
+    /// The same box, larger by this much on every side.
+    fn with_room(&self, room: f32) -> Self {
+        Self { base: self.base.map(|b| b - room), step: std::array::from_fn(|k| self.step[k] + 2.0 * room / MOST_OF[k]), ..*self }
+    }
+
+    /// The words of this box, the rest as in `own`.
+    fn boxed(&self, own: &[u64]) -> Vec<u64> {
+        let mut h: Vec<u32> = own.iter().flat_map(|w| [*w as u32, (*w >> 32) as u32]).collect();
+        (0..3).for_each(|k| (h[k], h[4 + k]) = (self.base[k].to_bits(), self.step[k].to_bits()));
+        h.chunks_exact(2).map(|w| u64::from(w[0]) | u64::from(w[1]) << 32).collect()
+    }
+
+    /// The word of a point in this box.
+    fn word(&self, at: V) -> u64 {
+        // `base` goes by the packed fields, as `step` does.
+        self.moved(0, std::array::from_fn(|c| at[c] - self.axes.iter().position(|a| *a == c).map_or(0.0, |k| self.base[k])))
+    }
+
     /// The word of a point that lies `way` from where `word` is.
     fn moved(&self, word: u64, way: V) -> u64 {
         let f = [word >> 8 & 0xFF_FFFF, (word >> 32 & 0xFFFF) << 8 | word & 0xFF, word >> 48];
         let [a, b, c] = std::array::from_fn(|k| {
-            let most = if k == 2 { 65_535.0 } else { 16_777_215.0 };
-            (f[k] as f64 + f64::from(way[self.axes[k]]) / f64::from(self.step[k])).round().clamp(0.0, most) as u64
+            (f[k] as f64 + f64::from(way[self.axes[k]]) / f64::from(self.step[k])).round().clamp(0.0, f64::from(MOST_OF[k])) as u64
         });
         b & 0xFF | a << 8 | (b >> 8) << 32 | c << 48
     }
@@ -230,10 +283,59 @@ fn pack_slopes(own: &[u32], before: u32, after: u32, to: [V; 2]) -> [u32; 4] {
 }
 
 /// A run of words of a stream: where it starts, and what the game had there.
+#[derive(Clone)]
 struct Run {
     at: usize,
     own: Vec<u32>,
 }
+
+/// A vertex buffer: how many points, and where each stream starts in it. `slopes` with its words for each point.
+struct Buffers {
+    points: usize,
+    count: usize,
+    normals: usize,
+    tangents: Option<usize>,
+    slopes: Option<(usize, usize)>,
+    packing: Packing,
+}
+
+impl Buffers {
+    fn of(geometry: usize) -> Option<Self> {
+        let buffer = pointer(geometry + 8)?;
+        let points = pointer(buffer + 0x18)?;
+        let declaration = pointer(buffer + 0x40)?;
+        let count = (read_safe::<u32>(declaration + 0x138)? >> 10) as usize;
+        let whole = read_safe::<u32>(buffer + 8)? as usize * (read_safe::<u16>(buffer + 0xC)? & 0xFFF) as usize;
+        if !(1..=0x1_0000).contains(&count) {
+            return None;
+        }
+        // Offset of a stream with elements of this size and format.
+        let stream = |slot: usize, size: u8, format: u8| {
+            let at = read_safe::<u32>(declaration + 4 * slot)? as usize;
+            let fits = read_safe::<u8>(declaration + 0xD0 + slot)? == size && read_safe::<u8>(declaration + 0x104 + slot)? == format;
+            (fits && at >= HEADER && at + count * size as usize <= whole).then_some(at)
+        };
+        if stream(0, 8, 0x10)? != HEADER {
+            return None;
+        }
+        Some(Self {
+            points,
+            count,
+            normals: stream(4, 4, 0x29)?,
+            tangents: stream(10, 4, 0x18),
+            slopes: stream(33, 16, 0x2).map(|at| (4, at)).or_else(|| stream(33, 8, 0xA).map(|at| (2, at))),
+            packing: Packing::read(points)?,
+        })
+    }
+
+    /// End of what is shown to the renderer after a write.
+    fn len(&self) -> usize {
+        (self.normals.max(self.tangents.unwrap_or(0)) + 4 * self.count).max(self.slopes.map_or(0, |(n, at)| at + 4 * n * self.count))
+    }
+}
+
+/// What her skin does at a place: how its normal turns, and what a way along it gains, row by row.
+type Bent = [f32; 12];
 
 /// One vertex buffer of her own body: what never changes about it.
 pub struct Level {
@@ -244,6 +346,8 @@ pub struct Level {
     count: usize,
     /// End of what is shown to the renderer after a write.
     len: usize,
+    /// The word of the piece that leads here, and the level of detail.
+    kind: (usize, usize),
     /// The middle drawable's nearest level: the one ogc-cloth reads.
     pub middle: bool,
     packing: Packing,
@@ -274,28 +378,13 @@ pub struct Level {
 
 impl Level {
     /// `None`: not a mesh of hers, or nothing of it is near the breasts.
-    fn read(word: usize, (model, geometry): (usize, usize), middle: bool) -> Option<Level> {
-        let buffer = pointer(geometry + 8)?;
-        let points = pointer(buffer + 0x18)?;
-        let declaration = pointer(buffer + 0x40)?;
-        let count = (read_safe::<u32>(declaration + 0x138)? >> 10) as usize;
-        let whole = read_safe::<u32>(buffer + 8)? as usize * (read_safe::<u16>(buffer + 0xC)? & 0xFFF) as usize;
-        if !(MARK.len() + 1..=0x1_0000).contains(&count) {
+    fn read(word: usize, (model, geometry): (usize, usize), kind: (usize, usize)) -> Option<Level> {
+        let b = Buffers::of(geometry)?;
+        let len = b.len();
+        let Buffers { points, count, normals, tangents, slopes, packing } = b;
+        if count <= MARK.len() || !marked(&read_words(points + HEADER, MARK.len() + 1)?) {
             return None;
         }
-        // Offset of a stream with elements of this size and format.
-        let stream = |slot: usize, size: u8, format: u8| {
-            let at = read_safe::<u32>(declaration + 4 * slot)? as usize;
-            let fits = read_safe::<u8>(declaration + 0xD0 + slot)? == size && read_safe::<u8>(declaration + 0x104 + slot)? == format;
-            (fits && at >= HEADER && at + count * size as usize <= whole).then_some(at)
-        };
-        if stream(0, 8, 0x10)? != HEADER || !marked(&read_words(points + HEADER, MARK.len() + 1)?) {
-            return None;
-        }
-        let normals = stream(4, 4, 0x29)?;
-        let tangents = stream(10, 4, 0x18);
-        let slopes = stream(33, 16, 0x2).map(|at| (4, at)).or_else(|| stream(33, 8, 0xA).map(|at| (2, at)));
-        let packing = Packing::read(points)?;
         let mut mesh = shape::Mesh::default();
         super::geometry(geometry, None, &mut mesh)?;
         let words = read_words(points + HEADER, count)?;
@@ -377,7 +466,7 @@ impl Level {
         mine.iter().for_each(|&i| spots[number[of[i] as usize] as usize].push((i - first) as u32));
         let all = super::sits::names(model).and_then(|names| super::sits::holds(geometry, &names, count));
         let holds = all.as_ref().map(|h| spots.iter().map(|s| h[first + s[0] as usize]).collect());
-        let hang = all.filter(|_| middle).map(|h| {
+        let hang = all.filter(|_| kind == MIDDLE).map(|h| {
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
             places.iter().for_each(|p| (0..3).for_each(|k| (lo[k], hi[k]) = (lo[k].min(p.0[k] - super::sits::WIDER), hi[k].max(p.0[k] + super::sits::WIDER))));
             let mut seen = vec![false; at.len()];
@@ -392,8 +481,9 @@ impl Level {
             geometry,
             points,
             count,
-            len: (normals.max(tangents.unwrap_or(0)) + 4 * count).max(slopes.map_or(0, |(n, at)| at + 4 * n * count)),
-            middle,
+            len,
+            kind,
+            middle: kind == MIDDLE,
             packing,
             first,
             own: words[first..=last].to_vec(),
@@ -423,6 +513,16 @@ impl Level {
         Some(level)
     }
 
+    /// The way each place goes when it goes out by one.
+    pub fn outs(&self) -> &[V] {
+        &self.out
+    }
+
+    /// Faces that move, by numbers of places. Numbers past them are points that never do.
+    pub fn faces(&self) -> &[[u32; 3]] {
+        &self.faces
+    }
+
     /// Every place takes on some of what the places around it have, this many times over.
     pub fn even(&self, of: &mut [f32], rounds: usize, limit: impl Fn(usize, f32) -> f32) {
         let mut old = of.to_vec();
@@ -435,8 +535,8 @@ impl Level {
         }
     }
 
-    /// Which way each place goes for this field. `bends`: of [`super::sits::bends`], or nothing.
-    fn ways(&self, field: &Field, cells: &[Cell], bends: &[[V; 3]]) -> Vec<V> {
+    /// Which way each place goes for this field.
+    fn ways(&self, field: &Field, cells: &[Cell], bends: &Bends) -> Vec<V> {
         let n = cells.len();
         let hold: Vec<f32> = self.held.iter().map(|h| (h.gives.max(h.swells) * 2.0).min(1.0)).collect();
         // How high the edge stands and how high the roll is changes slowly along the edge.
@@ -455,6 +555,12 @@ impl Level {
             let inside = if cells[i].height.is_some() { ease((cells[i].edge - 0.006) / 0.012) } else { 0.0 };
             raw[i] + (v - raw[i]) * inside
         });
+        // The skin beside a strap or an edge goes in with it, or they would lie in a slit.
+        let back: Vec<f32> = (0..bends.outs.len()).map(|i| field.back(cells[i], way[i])).collect();
+        let mut wide = back.clone();
+        if back.iter().any(|b| *b > 0.0) {
+            self.even(&mut wide, self.rounds, |i, v| v.max(back[i]));
+        }
         // It leans over the edge, the most where it is steep.
         let mut over: [Vec<f32>; 3] = std::array::from_fn(|c| (0..n).map(|i| {
             let edge = cells[i].edge;
@@ -464,21 +570,16 @@ impl Level {
         // And it fades out where the skin has nothing to give.
         (0..n).map(|i| {
             let shown: V = std::array::from_fn(|c| over[c][i] + self.out[i][c] * way[i]);
-            let made = bends.get(i).map_or(shown, |b| std::array::from_fn(|c| b[0][c] * shown[0] + b[1][c] * shown[1] + b[2][c] * shown[2]));
-            made.map(|v| v * hold[i])
+            let made: V = bends.of.get(i).map_or(shown, |b| std::array::from_fn(|c| b[0][c] * shown[0] + b[1][c] * shown[1] + b[2][c] * shown[2]));
+            let back = wide.get(i).copied().unwrap_or(0.0);
+            std::array::from_fn(|c| (made[c] - bends.outs.get(i).map_or(0.0, |o| o[c] * back)) * hold[i])
         }).collect()
     }
 
-    /// The words of the moving part when every place has gone its way.
-    fn shaped(&self, way: &[V]) -> Words {
-        let mut out = Words {
-            points: self.own.clone(),
-            normals: self.normals.own.clone(),
-            tangents: self.tangents.as_ref().map(|t| t.own.clone()),
-            slopes: self.slopes.as_ref().map(|t| t.1.own.clone()),
-        };
+    /// How her skin bends when every place has gone its way.
+    fn bent(&self, way: &[V]) -> Vec<Bent> {
         if way.iter().all(|w| *w == [0.0; 3]) {
-            return out;
+            return vec![[0.0; 12]; way.len()];
         }
         let moved: Vec<V> = self.places.iter().zip(way).map(|((p, _), w)| std::array::from_fn(|k| p[k] + w[k])).collect();
         let place = |i: u32| moved.get(i as usize).or_else(|| self.fixed.get(i as usize - moved.len())).copied().unwrap_or_default();
@@ -507,7 +608,7 @@ impl Level {
             }
         }
         // Where the edge of a top crosses her faces aslant they fold a little, and the light would show every fold.
-        let mut bent: Vec<[f32; 12]> = facing.iter().zip(&before).zip(&drawn).map(|((new, old), (rows, area))| {
+        let mut bent: Vec<Bent> = facing.iter().zip(&before).zip(&drawn).map(|((new, old), (rows, area))| {
             let turn = sub(unit(*new), unit(*old));
             std::array::from_fn(|k| if k < 3 { turn[k] } else { rows[(k - 3) / 3][k % 3] / area.max(1e-12) })
         }).collect();
@@ -521,32 +622,24 @@ impl Level {
                 *b = if near.is_empty() { *w } else { std::array::from_fn(|k| w[k] * 0.5 + sum[k] * share) };
             }
         }
-        for (i, spots) in self.spots.iter().enumerate() {
-            let turn: V = std::array::from_fn(|k| bent[i][k]);
-            let rows: [V; 3] = std::array::from_fn(|r| std::array::from_fn(|c| bent[i][3 + 3 * r + c]));
-            let to = |t: V| -> V { std::array::from_fn(|k| t[k] + dot(rows[k], t)) };
-            let still = rows.iter().flatten().all(|v| v.abs() < 1e-4);
+        bent
+    }
+
+    /// The words of the moving part when every place has gone its way and her skin is [`Level::bent`] by it.
+    fn shaped(&self, way: &[V], bent: &[Bent]) -> Words {
+        let mut out = Words {
+            points: self.own.clone(),
+            normals: self.normals.own.clone(),
+            tangents: self.tangents.as_ref().map(|t| t.own.clone()),
+            slopes: self.slopes.as_ref().map(|t| t.1.own.clone()),
+        };
+        for ((spots, way), bent) in self.spots.iter().zip(way).zip(bent) {
             for &s in spots {
                 let s = s as usize;
-                if way[i] != [0.0; 3] {
-                    out.points[s] = self.packing.moved(self.own[s], way[i]);
+                if *way != [0.0; 3] {
+                    out.points[s] = self.packing.moved(self.own[s], *way);
                 }
-                if turn.iter().all(|v| v.abs() <= 1e-4) && still {
-                    continue;
-                }
-                let own = self.normals.own[s];
-                let old = normal(own);
-                let n = unit(std::array::from_fn(|k| old[k] + turn[k]));
-                let ways = [to(tangent(own)), to(across(own))];
-                let word = pack_normal(own, n, ways[0]);
-                out.normals[s] = word;
-                if let (Some(t), Some(own)) = (&mut out.tangents, &self.tangents) {
-                    t[s] = pack_tangent(own.own[s], n, to(tangent_of(own.own[s])));
-                }
-                if let (Some(to), Some((n, run))) = (&mut out.slopes, &self.slopes) {
-                    let at = n * s..n * (s + 1);
-                    to[at.clone()].copy_from_slice(&pack_slopes(&run.own[at], own, word, ways)[..*n]);
-                }
+                out.light(s, bent, &self.normals, self.tangents.as_ref(), self.slopes.as_ref());
             }
         }
         out
@@ -581,6 +674,29 @@ struct Words {
     slopes: Option<Vec<u32>>,
 }
 
+impl Words {
+    /// The normal of point `s` and all that goes with it, where the skin is bent like this.
+    fn light(&mut self, s: usize, bent: &Bent, normals: &Run, tangents: Option<&Run>, slopes: Option<&(usize, Run)>) {
+        if bent.iter().all(|v| v.abs() <= 1e-4) {
+            return;
+        }
+        let to = |t: V| -> V { std::array::from_fn(|k| t[k] + dot([bent[3 + 3 * k], bent[4 + 3 * k], bent[5 + 3 * k]], t)) };
+        let own = normals.own[s];
+        let old = normal(own);
+        let n = unit(std::array::from_fn(|k| old[k] + bent[k]));
+        let ways = [to(tangent(own)), to(across(own))];
+        let word = pack_normal(own, n, ways[0]);
+        self.normals[s] = word;
+        if let (Some(t), Some(own)) = (&mut self.tangents, tangents) {
+            t[s] = pack_tangent(own.own[s], n, to(tangent_of(own.own[s])));
+        }
+        if let (Some(to), Some((n, run))) = (&mut self.slopes, slopes) {
+            let at = n * s..n * (s + 1);
+            to[at.clone()].copy_from_slice(&pack_slopes(&run.own[at], own, word, ways)[..*n]);
+        }
+    }
+}
+
 fn face_normal([a, b, c]: [V; 3]) -> V {
     cross(sub(b, a), sub(c, a))
 }
@@ -606,6 +722,17 @@ fn write_u32(at: usize, v: &[u32]) -> bool {
 /// Meshes of hers that these pieces lead to, other than the `known` ones.
 pub fn levels(worn: &[Piece], known: &[usize]) -> Vec<Arc<Level>> {
     let mut out: Vec<Arc<Level>> = Vec::new();
+    each_geometry(worn, |word, kind, model, geometry| {
+        let points = pointer(geometry + 8).and_then(|b| pointer(b + 0x18)).unwrap_or(0);
+        if !known.contains(&points) && !out.iter().any(|l| l.points == points) {
+            out.extend(Level::read(word, (model, geometry), kind).map(Arc::new));
+        }
+    });
+    out
+}
+
+/// Everything these pieces draw: the word that leads there, which word that is and the level of detail, model, geometry.
+fn each_geometry(worn: &[Piece], mut take: impl FnMut(usize, (usize, usize), usize, usize)) {
     for piece in worn {
         for &w in &DRAWABLES {
             let word = piece[w] as usize;
@@ -614,15 +741,10 @@ pub fn levels(worn: &[Piece], known: &[usize]) -> Vec<Arc<Level>> {
             }
             let found = geometries(word).or_else(|| (0..REACH).step_by(8).filter_map(|o| pointer(word + o)).find_map(geometries));
             for (level, model, geometry) in found.unwrap_or_default() {
-                let points = pointer(geometry + 8).and_then(|b| pointer(b + 0x18)).unwrap_or(0);
-                if known.contains(&points) || out.iter().any(|l| l.points == points) {
-                    continue;
-                }
-                out.extend(Level::read(word, (model, geometry), w == 3 && level == 0).map(Arc::new));
+                take(word, (w, level), model, geometry);
             }
         }
     }
-    out
 }
 
 /// Every geometry of the drawable at `at`, with its level of detail and its model.
@@ -647,7 +769,7 @@ fn geometries(at: usize) -> Option<Vec<(usize, usize, usize)>> {
 struct Shown {
     level: Arc<Level>,
     cells: Vec<Cell>,
-    bends: Arc<Vec<[V; 3]>>,
+    bends: Arc<Bends>,
     from: Vec<V>,
     now: Vec<V>,
     goal: Vec<V>,
@@ -655,9 +777,35 @@ struct Shown {
     left: Vec<u64>,
     started: u64,
     moving: bool,
-    /// Written, but the renderer has not been told; and how often it was told again.
+    told: Told,
+    /// How her skin bends in what was written, and how often it was written: what lies on it follows.
+    bent: Vec<Bent>,
+    turn: u32,
+}
+
+/// Written, but the renderer has not been told; how often it was told again, and since when that counts.
+#[derive(Default)]
+struct Told {
     unseen: bool,
-    again: usize,
+    times: usize,
+    since: u64,
+}
+
+impl Told {
+    fn again(&mut self, now: u64) {
+        *self = Self { unseen: true, times: 0, since: now };
+    }
+
+    /// `there`: is the mesh worn and in its place?
+    fn tell(&mut self, now: u64, there: impl FnOnce() -> bool, show: impl FnOnce() -> bool) {
+        if self.since != 0 && AGAIN_MS.get(self.times).is_some_and(|t| now.saturating_sub(self.since) >= *t) {
+            self.times += 1;
+            self.unseen = there();
+        }
+        if self.unseen {
+            self.unseen = !show();
+        }
+    }
 }
 
 impl Shown {
@@ -679,6 +827,8 @@ struct State {
     ped: usize,
     worn: Vec<Piece>,
     shown: Vec<Shown>,
+    /// What lies on her skin and goes with it.
+    along: Vec<along::Rider>,
     /// The game's own points of each kind of mesh of hers, by the number of points: what a mesh holds that was just
     /// loaded.
     fresh: HashMap<usize, Vec<u64>>,
@@ -701,13 +851,20 @@ pub fn known() -> Vec<Arc<Level>> {
     guard.iter().flat_map(|s| &s.shown).map(|s| s.level.clone()).collect()
 }
 
-/// Script thread: an outfit was read. `found`: meshes of hers with what lies over each of their places.
-pub fn wear(ped: usize, worn: &[Piece], found: Vec<OnHer>, field: Option<&Field>, now: u64) {
+/// Pieces that lie on her skin and are already looked after.
+pub fn known_along() -> Vec<Arc<Along>> {
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().flat_map(|s| &s.along).map(|r| r.mesh.clone()).collect()
+}
+
+/// Script thread: an outfit was read. `found`: meshes of hers with what lies over each of their places. `along`: what lies
+/// on them and is skin too.
+pub fn wear(ped: usize, worn: &[Piece], found: Vec<OnHer>, along: &[Arc<Along>], field: Option<&Field>, now: u64) {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() && found.is_empty() {
         return;
     }
-    guard.get_or_insert_default().wear(ped, worn, found, field, now);
+    guard.get_or_insert_default().wear(ped, worn, found, along, field, now);
 }
 
 /// Script thread, each scan of the people around: the way the skin should go, `None` for none.
@@ -740,7 +897,7 @@ fn front((at, out): (V, V)) -> f32 {
 }
 
 impl State {
-    fn wear(&mut self, ped: usize, worn: &[Piece], found: Vec<OnHer>, field: Option<&Field>, now: u64) {
+    fn wear(&mut self, ped: usize, worn: &[Piece], found: Vec<OnHer>, along: &[Arc<Along>], field: Option<&Field>, now: u64) {
         (self.ped, self.worn) = (ped, worn.to_vec());
         for (level, cells, bends) in found {
             if let Some(s) = self.shown.iter_mut().find(|s| s.level.points == level.points) {
@@ -762,9 +919,10 @@ impl State {
             let still = vec![[0.0; 3]; level.places.len()];
             let left = level.own.clone();
             self.shown.push(Shown {
-                level, cells, bends, from: still.clone(), now: still.clone(), goal: still, left, started: now, moving: false, unseen: false, again: AGAIN_MS.len(),
+                level, cells, bends, from: still.clone(), now: still.clone(), goal: still, left, started: now, moving: false, told: Told::default(), bent: Vec::new(), turn: 0,
             });
         }
+        along.iter().for_each(|a| along::Rider::add(&mut self.along, a));
         self.shown.iter_mut().for_each(|m| m.aim(field, now));
     }
 
@@ -799,23 +957,26 @@ impl State {
                 let x = if since as f32 >= took { 1.0 } else { since as f32 / took };
                 let x = x * x * (3.0 - 2.0 * x);
                 m.now = m.from.iter().zip(&m.goal).map(|(a, b)| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * x)).collect();
-                let words = m.level.shaped(&m.now);
+                m.bent = m.level.bent(&m.now);
+                let words = m.level.shaped(&m.now, &m.bent);
                 if m.level.middle {
                     publish(self.ped, &m.level, &m.now, || m.level.write(&words));
                 } else {
                     m.level.write(&words);
                 }
                 m.left = words.points;
-                (m.moving, m.unseen, m.again) = (x < 1.0, true, 0);
+                (m.moving, m.turn) = (x < 1.0, m.turn + 1);
+                m.told.again(now);
                 wrote = true;
                 done &= !m.moving;
-            } else if AGAIN_MS.get(m.again).is_some_and(|t| since >= *t) {
-                m.again += 1;
-                m.unseen = m.level.is_worn(&self.worn) && m.level.there();
             }
-            if m.unseen {
-                m.unseen = !face_mesh::show(renderer, base, m.level.points, m.level.len);
-            }
+            m.told.tell(now, || m.level.is_worn(&self.worn) && m.level.there(), || face_mesh::show(renderer, base, m.level.points, m.level.len));
+        }
+        // What lies on her skin is written in the same moment, or it would be off it for a frame.
+        for r in &mut self.along {
+            wrote |= r.follow(&self.shown, &self.worn, now);
+            let mesh = &r.mesh;
+            r.told.tell(now, || mesh.is_worn(&self.worn), || face_mesh::show(renderer, base, mesh.points, mesh.len));
         }
         if wrote {
             self.next_write = now + WRITE_MS;
@@ -852,6 +1013,7 @@ impl State {
     /// Meshes that are gone are forgotten; one that was loaded again gets its shape again. One she does not wear now
     /// stays known, for it can come back with our shape in it.
     fn check(&mut self, now: u64) {
+        self.along.retain_mut(along::Rider::check);
         let fresh = &self.fresh;
         self.shown.retain_mut(|m| {
             if !m.level.there() {
@@ -1014,13 +1176,13 @@ mod tests {
         let skin = Skin::new(level, &Ways::new(&now, &rest, &[])).unwrap();
         let mut wrong = 0;
         for line in std::fs::read_to_string(raw).unwrap().lines() {
-            let (file, size) = line.split_once(';').unwrap();
+            let file = line.split_once(';').unwrap().0;
             let name = file.rsplit('/').next().unwrap().trim_end_matches(".zdd");
-            let mut b = vec![0u8; 16];
-            b[8..12].copy_from_slice(&size.parse::<u32>().unwrap().to_le_bytes());
-            b.extend(std::fs::read(file).unwrap());
-            let (made, at) = super::super::mesh_of(&piece([0, load(&b), 0])).unwrap();
+            let (made, at) = super::super::mesh_of(&self::raw(line)).unwrap();
+            // TOP_PRESS_FIT: another size, only to be written out.
+            let size = var("TOP_PRESS_FIT").and_then(|s| s.parse().ok()).unwrap_or(1.0f32);
             let start = std::time::Instant::now();
+            let made = made.sized(size);
             let ours = sits::sits(&made, &Ways::new(&now, &rest, &sits::brought(at)), &skin).expect(name);
             let took = start.elapsed().as_secs_f32() * 1e3;
             let theirs = garment(&std::fs::read(format!("{sat}/{name}")).unwrap());
@@ -1035,9 +1197,18 @@ mod tests {
             off.sort_by(f32::total_cmp);
             let at = |q: f32| off.get((off.len() as f32 * q) as usize).copied().unwrap_or(0.0);
             println!("SITS {name}: {} points, off by {:.1} mm, 90 % {:.1}, 98 % {:.1}, {took:.0} ms", off.len(), at(0.5), at(0.9), at(0.98));
-            wrong += usize::from(at(0.5) > 5.0 || at(0.9) > 17.0);
+            wrong += usize::from(size == 1.0 && (at(0.5) > 5.0 || at(0.9) > 17.0));
         }
         assert_eq!(wrong, 0);
+    }
+
+    /// A garment as the game has it: `file;size word`.
+    fn raw(line: &str) -> Piece {
+        let (file, size) = line.split_once(';').unwrap();
+        let mut b = vec![0u8; 16];
+        b[8..12].copy_from_slice(&size.parse::<u32>().unwrap().to_le_bytes());
+        b.extend(std::fs::read(file).unwrap());
+        piece([0, load(&b), 0])
     }
 
     /// A garment: number of points, number of faces, points, faces.
@@ -1057,6 +1228,26 @@ mod tests {
         p
     }
 
+    /// Blocks of memory as they were in the game, for the pieces of skin that lie on her: three words that lead to the
+    /// drawables, then `address, length, bytes`. Never freed.
+    fn blocks(b: &[u8]) -> Piece {
+        let word = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let (mut o, mut all) = (24, Vec::new());
+        while o < b.len() {
+            let (at, len) = (word(o), word(o + 8) as usize);
+            let mut words: Vec<u64> = b[o + 16..o + 16 + len].chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
+            words.push(0);
+            all.push((at, len as u64, Box::leak(words.into_boxed_slice())));
+            o += 16 + len;
+        }
+        let places: Vec<(u64, u64, u64)> = all.iter().map(|(at, len, w)| (*at, *len, w.as_ptr() as u64)).collect();
+        let new = |w: u64| places.iter().find(|(at, len, _)| (*at..at + len).contains(&w)).map(|(at, _, to)| to + w - at);
+        for w in all.iter_mut().flat_map(|a| a.2.iter_mut()) {
+            *w = new(*w).unwrap_or(*w);
+        }
+        piece([8, 16, 0].map(|o| new(word(o)).unwrap() as usize))
+    }
+
     unsafe extern "system" fn filled(_: *const [u64; 3], _: usize, _: usize) {}
 
     /// With TOP_PRESS_BODY (folder of the three files) and TOP_PRESS_TOPS (garments written by tools/export.py, by `;`): her real body under
@@ -1068,11 +1259,26 @@ mod tests {
         // Middle, near, far, as in a piece.
         let own = piece([body(0), body(1), body(2)]);
         let ways = std::env::var("TOP_PRESS_POSE").ok().map(|f| { let (rest, now) = pose(&f); super::super::sits::Ways::new(&now, &rest, &[]) });
-        let bends = |l: &Level| ways.as_ref().and_then(|w| super::super::sits::bends(l, w)).unwrap_or_default();
+        // TOP_PRESS_ALONE: as without ogc-cloth. A list of the garments as the game has them: `file;size word`, one a line.
+        let alone = std::env::var("TOP_PRESS_ALONE").ok().map(|f| { let (rest, now) = pose(&std::env::var("TOP_PRESS_POSE").unwrap()); (std::fs::read_to_string(f).unwrap(), rest, now) });
+        let lies = |top: &str| alone.as_ref().map(|(list, rest, now)| {
+            let (made, at) = super::super::mesh_of(&raw(list.lines().find(|l| l.contains(&format!("{}.zdd", top.rsplit('/').next().unwrap()))).expect(top))).unwrap();
+            vec![(super::super::sits::posed(&made, &super::super::sits::Ways::new(now, rest, &super::super::sits::brought(at))).unwrap(), made.faces)]
+        });
         let mut base = vec![0u64; 8];
         (0..8).for_each(|i| base[i] = 1);
         for top in tops.split(';') {
             let mut made = garment(&std::fs::read(top).unwrap());
+            if let Some(size) = std::env::var("TOP_PRESS_FIT").ok().and_then(|t| t.parse().ok()).filter(|s| *s != 1.0) {
+                let small = made.sized(size);
+                let fit = super::super::fit::Fit::new(&made.points, &made.faces, size);
+                let long = |p: &[V], (a, b): (u32, u32)| { let l = sub(p[a as usize], p[b as usize]); dot(l, l).sqrt() };
+                let mut by: Vec<f32> = made.faces.iter().flat_map(|f| [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])]).filter(|l| made.points[l.0 as usize] != small.points[l.0 as usize] && long(&made.points, *l) > 0.004).map(|l| long(&small.points, l) / long(&made.points, l)).collect();
+                by.sort_by(f32::total_cmp);
+                let at = |q: f32| by.get((by.len() as f32 * q) as usize).copied().unwrap_or(1.0);
+                println!("{} FIT edge {:.0} down {:.0} low {:.0} up {:.0} narrow {:.3} | lines {:.2} {:.2} .. {:.2} {:.2}", top.rsplit('/').next().unwrap(), fit.edge * 1e3, fit.down * 1e3, fit.low * 1e3, fit.up * 1e3, fit.narrow, at(0.0), at(0.02), at(0.98), at(0.9999));
+                made = small;
+            }
             // TOP_PRESS_SITS: the same garments as they lie on her in a pose (tools/pull.py).
             if let Ok(dir) = std::env::var("TOP_PRESS_SITS") {
                 made = made.sits(garment(&std::fs::read(format!("{dir}/{}", top.rsplit('/').next().unwrap())).unwrap()).points);
@@ -1081,7 +1287,9 @@ mod tests {
             let cloth = [cloth];
             let tight = std::env::var("TOP_PRESS_TIGHT").ok().and_then(|t| t.parse().ok()).unwrap_or(1.0);
             let size = std::env::var("TOP_PRESS_SIZE").ok().and_then(|t| t.parse().ok()).unwrap_or(2.1);
-            let mut field = Field::solve(&cloth[0].cells, tight, size);
+            let mut field = Field::solve(&cloth[0].cells, tight, size).alone(alone.is_some());
+            let lies = lies(top);
+            let on = |l: &Arc<Level>, cloth: &[shape::Cloth]| on_her(l.clone(), cloth, lies.as_deref().unwrap_or(&[]), ways.as_ref());
             let start = std::time::Instant::now();
             field.swell(&shape::cells_at(&cloth, shape::patch()));
             let levels = levels(&[own], &[]);
@@ -1090,16 +1298,16 @@ mod tests {
             assert_eq!(levels.iter().filter(|l| l.middle).count(), 1);
             let mut line = String::new();
             for l in &levels {
-                let cells = shape::cells_at(&cloth, &l.places);
-                let way = l.ways(&field, &cells, &bends(l));
+                let (_, cells, bends) = on(l, &cloth);
+                let way = l.ways(&field, &cells, &bends);
                 let t = std::time::Instant::now();
-                let words = l.shaped(&way);
+                let words = l.shaped(&way, &l.bent(&way));
                 let took = t.elapsed();
                 let (deep, out) = way.iter().zip(&l.places).map(|(w, p)| dot(*w, p.1)).fold((0.0f32, 0.0f32), |a, w| (a.0.min(w), a.1.max(w)));
-                assert!(way.iter().flatten().all(|w| w.is_finite()) && deep >= -0.025 && out <= 0.055, "{deep} {out}");
+                assert!(way.iter().flatten().all(|w| w.is_finite()) && deep >= if alone.is_some() { -0.06 } else { -0.025 } && out <= 0.055, "left: {top} deep {deep} out {out}");
                 // What is in the words is what was asked for, and no normal turns over.
                 let dir = |w: &Words, i: usize| normal(w.normals[i]);
-                let same = l.shaped(&vec![[0.0; 3]; way.len()]);
+                let same = l.shaped(&vec![[0.0; 3]; way.len()], &vec![[0.0; 12]; way.len()]);
                 assert!(same.points == l.own && same.normals == l.normals.own);
                 let mut most = 0.0f32;
                 for (i, spots) in l.spots.iter().enumerate() {
@@ -1117,16 +1325,16 @@ mod tests {
             println!("{} read {:.1} ms{line}", top.rsplit('/').next().unwrap(), read.as_secs_f64() * 1e3);
             if let Ok(to) = std::env::var("TOP_PRESS_OUT") {
                 let l = &levels.iter().max_by_key(|l| l.count).unwrap();
-                let way = l.ways(&field, &shape::cells_at(&cloth, &l.places), &bends(l));
+                let (_, cells, bends) = on(l, &cloth);
+                let way = l.ways(&field, &cells, &bends);
                 let text: String = l.places.iter().zip(&way).map(|((p, n), w)| format!("{} {} {} {} {} {} {} {} {}\n", p[0], p[1], p[2], n[0], n[1], n[2], w[0], w[1], w[2])).collect();
                 let faces: String = l.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < l.places.len())).map(|f| format!("f {} {} {}\n", f[0], f[1], f[2])).collect();
                 std::fs::write(format!("{to}/{}.txt", top.rsplit('/').next().unwrap()), text + &faces).unwrap();
                 if std::env::var("TOP_PRESS_CELLS").is_ok() {
-                    let cells = shape::cells_at(&cloth, &l.places);
-                    let text: String = cells.iter().enumerate().map(|(i, c)| format!("{} {} {} {} {} {} {} {} {} {} {}\n", c.height.unwrap_or(9.0), c.edge, c.rim, c.hang, c.wide, field.edge(*c), field.roll(l.held[i], *c), l.held[i].gives, l.held[i].swells, front((l.places[i].0, l.out[i])), shape::lower(*c))).collect();
+                    let text: String = cells.iter().enumerate().map(|(i, c)| format!("{} {} {} {} {} {} {} {} {} {} {} {}\n", c.height.unwrap_or(9.0), c.edge, c.rim, c.hang, c.wide, field.edge(*c), field.roll(l.held[i], *c), l.held[i].gives, l.held[i].swells, front((l.places[i].0, l.out[i])), shape::lower(*c), c.cover.min(9.0))).collect();
                     std::fs::write(format!("{to}/{}.cells", top.rsplit('/').next().unwrap()), text).unwrap();
                 }
-                let words = l.shaped(&way);
+                let words = l.shaped(&way, &l.bent(&way));
                 let text: String = l.spots.iter().flatten().map(|&s| {
                     let (n, at) = (l.slopes.as_ref().map_or(0, |x| x.0), s as usize);
                     let more: String = words.slopes.iter().flat_map(|x| x[n * at..n * (at + 1)].iter()).map(|w| format!(" {w}")).collect();
@@ -1135,9 +1343,13 @@ mod tests {
                 std::fs::write(format!("{to}/{}.words", top.rsplit('/').next().unwrap()), text).unwrap();
             }
 
+            // As made a top may leave all of her as she is: nothing to tell then.
+            if tight == 0.0 {
+                continue;
+            }
             // The whole way: worn, eased in, told to ogc-cloth, and everything back when the top comes off.
             let mut s = State { renderer: Some(Renderer::Whole(filled)), ..State::default() };
-            let found = |c: &[shape::Cloth]| levels.iter().map(|l| (l.clone(), shape::cells_at(c, &l.places), Arc::new(bends(l)))).collect::<Vec<_>>();
+            let found = |c: &[shape::Cloth]| levels.iter().map(|l| on(l, c)).collect::<Vec<_>>();
             let before: Vec<_> = levels.iter().map(|l| (l.in_memory().unwrap(), read_u32(l.points + l.normals.at, l.own.len()).unwrap())).collect();
             // Windows of the renderer: any memory that is not zero will do.
             let mut game = vec![0u8; 16];
@@ -1149,8 +1361,16 @@ mod tests {
                 let b = &BLOCK;
                 assert_eq!(b.turn.load(Ordering::Relaxed) % 2, 0);
             };
-            s.wear(7, &[own], found(&cloth), Some(&field), 10_000);
+            // TOP_PRESS_ALONG: the pieces of skin that lie on her, as they were in the game (tools/npblk.py).
+            let skin = std::env::var("TOP_PRESS_ALONG").ok().map(|f| blocks(&std::fs::read(f).unwrap()));
+            let on_skin = skin.iter().flat_map(|p| along(p, &levels, &[])).collect::<Vec<_>>();
+            let worn: Vec<Piece> = [own].into_iter().chain(skin).collect();
+            s.wear(7, &worn, found(&cloth), &on_skin, Some(&field), 10_000);
             run(&mut s, 800);
+            if skin.is_some() {
+                assert_eq!(on_skin.len(), 3, "every level but the box far away");
+                println!("{} ALONG{}", top.rsplit('/').next().unwrap(), along::tests::off_her_skin(&s.along, &s.shown));
+            }
             let middle = levels.iter().find(|l| l.middle).unwrap();
             let used = BLOCK.used.load(Ordering::Relaxed) as usize;
             assert_eq!((BLOCK.person.load(Ordering::Relaxed), BLOCK.points.load(Ordering::Relaxed)), (7, middle.points));
@@ -1164,8 +1384,9 @@ mod tests {
                 assert_eq!(words[p.point as usize], want);
             }
             assert!(marked(&words));
-            s.wear(7, &[own], found(&[]), None, 11_000);
+            s.wear(7, &worn, found(&[]), &on_skin, None, 11_000);
             run(&mut s, 800);
+            assert!(s.along.iter().all(along::tests::as_made), "back as it was");
             assert_eq!(BLOCK.person.load(Ordering::Relaxed), 0);
             for (l, (p, n)) in levels.iter().zip(&before) {
                 assert!(l.in_memory().as_ref() == Some(p) && read_u32(l.points + l.normals.at, l.own.len()).as_ref() == Some(n), "back as it was");

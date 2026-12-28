@@ -3918,6 +3918,9 @@ pub struct BodyPhysicsConfig {
     pub swing_up_down: f32,
     pub swing_back_forth: f32,
     pub swing_left_right: f32,
+    /// How heavy the breasts feel when they bounce ([`Self::WEIGHT_RANGE`], 1 = as before). Heavier starts later, swings
+    /// slower and further and settles later; lighter is quick and small and settles soon. The swing ranges stay the limit.
+    pub breast_weight: f32,
 }
 
 impl Default for BodyPhysicsConfig {
@@ -3940,6 +3943,7 @@ impl Default for BodyPhysicsConfig {
             swing_up_down: 1.0,
             swing_back_forth: 1.0,
             swing_left_right: 1.0,
+            breast_weight: 1.0,
         }
     }
 }
@@ -3949,6 +3953,8 @@ impl BodyPhysicsConfig {
     pub const SAG_RANGE: (f32, f32) = (-1.0, 2.0);
     /// Of each swing range.
     pub const SWING_RANGE: (f32, f32) = (0.0, 3.0);
+    /// Of the breasts' weight: a quarter to four times as heavy.
+    pub const WEIGHT_RANGE: (f32, f32) = (0.25, 4.0);
     /// 2: the sag is what shows. Before, the game's bra that she always has on below held 0.8 of it up.
     const VERSION: u32 = 2;
     const SHOWN_BEFORE_2: f32 = 0.2;
@@ -3982,6 +3988,7 @@ impl BodyPhysicsConfig {
             swing_up_down: fix(self.swing_up_down, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
             swing_back_forth: fix(self.swing_back_forth, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
             swing_left_right: fix(self.swing_left_right, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
+            breast_weight: fix(self.breast_weight, Self::WEIGHT_RANGE.0, Self::WEIGHT_RANGE.1, 1.0),
         }
     }
 }

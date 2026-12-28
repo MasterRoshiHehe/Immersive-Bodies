@@ -148,6 +148,13 @@ pub extern "system" fn vi_body_bridge(drawable: u64) -> i32 {
     item.and_then(breast_support::bridge_of).map_or(-1, i32::from)
 }
 
+/// For ogc-cloth, from any thread: the size set for the garment with this drawable, 1 as made.
+#[unsafe(no_mangle)]
+pub extern "C" fn vi_body_top_size(drawable: u64) -> f32 {
+    let item = with_state(|s| s.items.get(&(drawable as usize)).copied());
+    item.map_or(1.0, breast_support::size_of)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -242,6 +249,9 @@ pub(crate) mod tests {
         assert_eq!([near, middle, gone].map(|d| vi_body_bridge(d as u64)), [0, 0, -1]);
         breast_support::set_bridge(&top, Some(true));
         assert_eq!(vi_body_bridge(near as u64), 1);
+        assert_eq!(vi_body_top_size(middle as u64), 1.0, "as made");
+        breast_support::set_top_size(&top, Some(0.7));
+        assert_eq!([near, middle, gone].map(|d| vi_body_top_size(d as u64)), [0.7, 0.7, 1.0]);
 
         // The rule's answer comes from whichever drawable has one, and is kept while there is none.
         assert_eq!(rule_of(tee), None);

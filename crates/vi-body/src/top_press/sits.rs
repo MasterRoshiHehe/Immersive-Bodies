@@ -18,6 +18,25 @@ use crate::wardrobe_studio::read_safe;
 /// Bones of a point by name, with their shares.
 pub type Hold = [(u32, f32); 8];
 
+/// Several of them, each with its share.
+pub fn mixed(of: &[Hold], shares: &[f32]) -> Hold {
+    let mut all: Vec<(u32, f32)> = Vec::new();
+    for (&(name, by), share) in of.iter().zip(shares).flat_map(|(h, s)| h.iter().map(move |b| (b, *s))) {
+        if by * share > 0.0 {
+            match all.iter_mut().find(|b| b.0 == name) {
+                Some(b) => b.1 += by * share,
+                None => all.push((name, by * share)),
+            }
+        }
+    }
+    all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    all.truncate(8);
+    let sum: f32 = all.iter().map(|b| b.1).sum();
+    let mut out = [(0, 0.0); 8];
+    out.iter_mut().zip(&all).for_each(|(o, b)| *o = (b.0, b.1 / sum.max(1e-6)));
+    out
+}
+
 /// Columns of a 3x3 matrix, and a move.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place(pub [V; 4]);
@@ -234,6 +253,14 @@ impl Now {
             _ => false,
         })
     }
+
+    /// Are her breasts of the same size in both, wherever her arms pull them?
+    pub fn same_size(&self, o: &Now) -> bool {
+        BREASTS.iter().all(|b| match (self.0.get(b), o.0.get(b)) {
+            (Some(a), Some(b)) => (0..3).all(|k| (dot(a.0[k], a.0[k]).sqrt() - dot(b.0[k], b.0[k]).sqrt()).abs() < 0.05),
+            _ => false,
+        })
+    }
 }
 
 /// How each bone takes what hangs on it from where it was made to where it is.
@@ -314,6 +341,55 @@ pub fn bends(level: &Level, ways: &Ways) -> Option<Vec<[V; 3]>> {
         let off = bend.iter().zip(&as_made).map(|(a, b)| far(*a, *b)).fold(0.0, f32::max);
         if off < MOST_BEND * MOST_BEND { bend } else { as_made }
     }).collect())
+}
+
+/// A garment where it is now. `None` when its bones are not known.
+pub fn posed(mesh: &Mesh, ways: &Ways) -> Option<Vec<V>> {
+    if mesh.holds.len() != mesh.points.len() {
+        return None;
+    }
+    mesh.points.iter().zip(&mesh.holds).map(|(p, h)| Some(ways.of(h)?.point(*p))).collect()
+}
+
+/// What clothes that nothing lifts leave her: for each place of a mesh its cell's `cover` and `grows`, and the way in the
+/// mesh that takes it out by one as she stands now.
+pub struct Under(pub Vec<(f32, f32, V)>);
+
+/// `bends`: of [`bends`].
+pub fn under(level: &Level, ways: &Ways, bends: &[[V; 3]], worn: &[super::shape::Lies]) -> Option<Under> {
+    let own = level.holds.as_ref()?.iter().map(|h| ways.of(h)).collect::<Option<Vec<_>>>()?;
+    let at: Vec<V> = own.iter().zip(&level.places).map(|(w, (p, _))| w.point(*p)).collect();
+    // The way her skin faces now. `whole`: by the bones alone, for places at the end of what moves.
+    let whole = |i: usize| {
+        let ([a, b, c, _], n) = (own[i].0, level.places[i].1);
+        Place([cross(b, c), cross(c, a), cross(a, b), [0.0; 3]]).way(n)
+    };
+    let mut faces = vec![[0.0f32; 3]; at.len()];
+    for f in level.faces().iter().filter(|f| f.iter().all(|&i| (i as usize) < at.len())) {
+        let [a, b, c] = f.map(|i| at[i as usize]);
+        let n = cross(sum(b, a, -1.0), sum(c, a, -1.0));
+        f.iter().for_each(|&i| faces[i as usize] = sum(faces[i as usize], n, 1.0));
+    }
+    let unit = |v: V| v.map(|c| c / dot(v, v).sqrt().max(1e-12));
+    let round: f32 = (0..at.len()).map(|i| dot(unit(faces[i]), unit(whole(i)))).sum();
+    let faces: Vec<V> = (0..at.len()).map(|i| {
+        let (n, whole) = (unit(faces[i].map(|v| v * round.signum())), unit(whole(i)));
+        if dot(n, whole) > 0.3 { n } else { whole }
+    }).collect();
+    let mut even = faces.clone();
+    for k in 0..3 {
+        let mut one: Vec<f32> = faces.iter().map(|n| n[k]).collect();
+        level.even(&mut one, level.rounds, |_, v| v);
+        even.iter_mut().zip(&one).for_each(|(n, v)| n[k] = *v);
+    }
+    let skin: Vec<(V, V)> = at.into_iter().zip(even.into_iter().map(unit)).collect();
+    let worn: Vec<super::shape::Worn> = worn.iter().map(|w| super::shape::Worn::new(w, &skin)).collect();
+    Some(Under(skin.iter().enumerate().map(|(i, &(p, n))| {
+        let out = level.outs()[i];
+        let made: V = bends.get(i).map_or(out, |b| std::array::from_fn(|k| (0..3).map(|c| b[c][k] * out[c]).sum()));
+        let cover = worn.iter().filter_map(|w| w.outmost(p, n)).fold(f32::MAX, f32::min);
+        (cover, dot(own[i].way(made), n), own[i].inverse().map_or([0.0; 3], |b| b.way(n)))
+    }).collect()))
 }
 
 /// The garment as it sits on her, taken back over her skin as made. `None` when its bones are not known.

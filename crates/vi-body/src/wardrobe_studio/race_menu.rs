@@ -20,13 +20,17 @@ use body_core::face_shape::{self, FACE_CONTROLS, How};
 use super::*;
 use crate::obody_target::{self, TargetedPed};
 use crate::char_people::KINDS;
+use crate::physics_presets::{self, BODY, Part};
 use crate::{face_mesh, obody_naked, obody_ui, underwear};
+
+/// The heading of the presets for the "Motion" sliders.
+const PHYSICS: &str = "Physics Presets";
 
 /// The menu's tabs, and under each one its headings in order. A heading belongs to one tab.
 const TABS: &[(&str, &[&str])] = &[
     ("Presets", &["Body Preset", "Open One of Your Bodies", "Use This Preset as", "Face Preset", "Everything", "The Woman You Looked At"]),
     ("Character", &["Character Swap", "Skin Colour"]),
-    ("Body", &["Clothes", "Chest", "Waist", "Hips and Butt", "Legs", "Shoulders and Back", "Arms", "Anatomy", "Motion", "Limits"]),
+    ("Body", &["Clothes", "Chest", "Waist", "Hips and Butt", "Legs", "Shoulders and Back", "Arms", "Anatomy", PHYSICS, "Motion", "Limits"]),
     ("Skin", &["Skin Details", "Body Hair"]),
     ("Head", &["Head", "Ears", "Neck"]),
     ("Face", &["Jaw", "Chin", "Cheeks", "Nose"]),
@@ -90,12 +94,44 @@ enum Act {
     RandomBody,
     HerBody,
     HerBare,
+    // The presets of `physics_presets.rs`: the list, save over, save as new, delete.
+    BreastPhysics,
+    SaveBreastPhysics,
+    NewBreastPhysics,
+    DeleteBreastPhysics,
+    ButtPhysics,
+    SaveButtPhysics,
+    NewButtPhysics,
+    DeleteButtPhysics,
+}
+
+/// What a row of the physics presets does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Preset {
+    Choose,
+    Save,
+    New,
+    Delete,
 }
 
 impl Act {
     /// Not of the character the menu is open for, but of the woman in front of them.
     fn is_hers(self) -> bool {
         matches!(self, Self::HerBody | Self::HerBare)
+    }
+
+    fn physics(self) -> Option<(Part, Preset)> {
+        Some(match self {
+            Self::BreastPhysics => (Part::Breasts, Preset::Choose),
+            Self::SaveBreastPhysics => (Part::Breasts, Preset::Save),
+            Self::NewBreastPhysics => (Part::Breasts, Preset::New),
+            Self::DeleteBreastPhysics => (Part::Breasts, Preset::Delete),
+            Self::ButtPhysics => (Part::Butt, Preset::Choose),
+            Self::SaveButtPhysics => (Part::Butt, Preset::Save),
+            Self::NewButtPhysics => (Part::Butt, Preset::New),
+            Self::DeleteButtPhysics => (Part::Butt, Preset::Delete),
+            _ => return None,
+        })
     }
 
     fn is_switch(self) -> bool {
@@ -243,7 +279,7 @@ fn heading(row: WardrobeRowKind) -> Option<&'static str> {
         W::WaistBone => "Waist",
         W::ThighBone | W::CalfBone => "Legs",
         W::PenisLength | W::PenisGirth | W::PenisHead | W::ScrotumSize => "Anatomy",
-        W::BreastBounce | W::BreastSoftness | W::BreastSettling | W::BreastSag | W::BreastUpDown | W::BreastBackForth
+        W::BreastBounce | W::BreastSoftness | W::BreastSettling | W::BreastWeight | W::BreastSag | W::BreastUpDown | W::BreastBackForth
         | W::BreastLeftRight | W::ButtBounce | W::ButtSoftness | W::ButtSettling | W::ButtHeight => "Motion",
         W::Uncapped => "Limits",
         W::NormalTier | W::Cellulite | W::StretchmarksStyle | W::Stretchmarks | W::TanlinesStyle | W::Tanlines
@@ -305,8 +341,18 @@ fn rows(slot: CharacterSlot) -> Vec<(Row, &'static str)> {
         (Act::RemoveHair, "Body Hair"),
         (Act::HerBody, "The Woman You Looked At"),
         (Act::HerBare, "The Woman You Looked At"),
+        (Act::BreastPhysics, PHYSICS),
+        (Act::SaveBreastPhysics, PHYSICS),
+        (Act::NewBreastPhysics, PHYSICS),
+        (Act::DeleteBreastPhysics, PHYSICS),
+        (Act::ButtPhysics, PHYSICS),
+        (Act::SaveButtPhysics, PHYSICS),
+        (Act::NewButtPhysics, PHYSICS),
+        (Act::DeleteButtPhysics, PHYSICS),
     ];
-    let mut all: Vec<_> = studio.chain(face).chain(acts.into_iter().map(|(a, h)| (Row::Act(a), h))).collect();
+    // The physics are Lucia's, as their sliders.
+    let acts = acts.into_iter().filter(|(a, _)| a.physics().is_none() || !slot.is_male());
+    let mut all: Vec<_> = studio.chain(face).chain(acts.map(|(a, h)| (Row::Act(a), h))).collect();
     let order: HashMap<&str, usize> = TABS.iter().flat_map(|(_, h)| h.iter().copied()).zip(0..).collect();
     all.sort_by_key(|(_, h)| order.get(h).copied().unwrap_or(usize::MAX));
     all
@@ -374,6 +420,7 @@ fn motion(row: WardrobeRowKind, c: &mut BodyPhysicsConfig) -> Option<(&mut f32, 
         W::ButtBounce => (&mut c.butt, 0.0, 2.0),
         W::BreastSoftness => (&mut c.softness, 0.0, 1.0),
         W::BreastSettling => (&mut c.settling, 0.0, 1.0),
+        W::BreastWeight => (&mut c.breast_weight, jiggle::WEIGHT_RANGE.0, jiggle::WEIGHT_RANGE.1),
         W::BreastSag => (&mut c.sag, jiggle::SAG_RANGE.0, jiggle::SAG_RANGE.1),
         W::BreastUpDown => (&mut c.swing_up_down, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
         W::BreastBackForth => (&mut c.swing_back_forth, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
@@ -389,6 +436,7 @@ fn motion(row: WardrobeRowKind, c: &mut BodyPhysicsConfig) -> Option<(&mut f32, 
 fn ends(row: Row) -> &'static str {
     match row {
         Row::Studio(_, WardrobeRowKind::BreastSag) => "Firm|Saggy",
+        Row::Studio(_, WardrobeRowKind::BreastWeight) => "Light|Heavy",
         _ => "",
     }
 }
@@ -834,6 +882,8 @@ struct Menu {
     /// While pictures are made: how the character was before, and the choice that is tried on.
     trying: Option<(Shot, usize, Option<MixChannel>)>,
     silent: u32,
+    /// The physics when a list of their presets was opened, and the names in it.
+    physics: Option<(BodyPhysicsConfig, Vec<String>)>,
 }
 
 #[derive(Default)]
@@ -1053,6 +1103,7 @@ impl Menu {
             last_edit: None,
             trying: None,
             silent: 0,
+            physics: None,
         })
     }
 
@@ -1247,6 +1298,12 @@ impl Menu {
                     };
                     return self.dress_her(to);
                 }
+                ("list", a) if let Some((part, _)) = a.physics() => {
+                    self.physics = Some((jiggle::config(), physics_presets::names(part)));
+                }
+                ("pick" | "step" | "reset", a) if let Some((part, Preset::Choose)) = a.physics() => {
+                    return self.choose_physics(row?, part, verb, b, now);
+                }
                 ("list", Act::HerBody) if self.her().is_none() => return Some(NOBODY.to_owned()),
                 ("reset", Act::HerBody) => return self.dress_her(0),
                 ("reset", a) if a.is_switch() && self.switched_on(a) => return self.act(a, "", now),
@@ -1299,6 +1356,61 @@ impl Menu {
             _ => {}
         }
         None
+    }
+
+    /// `pick`: a line of the open list, whose first is how it was. `step`: the next preset. `reset`: the usual values.
+    fn choose_physics(&mut self, row: Row, part: Part, verb: &str, to: &str, now: u64) -> Option<String> {
+        let is = jiggle::config();
+        let (cfg, name) = if verb == "reset" {
+            (part.put(&part.of(BodyPhysicsConfig::default()), is), None)
+        } else {
+            let name = if verb == "pick" {
+                let (before, names) = self.physics.as_ref()?;
+                match to.parse::<usize>().ok()?.checked_sub(1) {
+                    None => Err(part.put(&part.of(*before), is)),
+                    Some(n) => Ok(names.get(n)?.clone()),
+                }
+            } else {
+                let names = physics_presets::names(part);
+                if names.is_empty() {
+                    return Some("There is no preset yet: save one first.".to_owned());
+                }
+                let at = physics_presets::preset_of(part, BODY, &part.of(is)).and_then(|(n, _)| names.iter().position(|m| *m == n));
+                let by = if to.starts_with('-') { names.len() - 1 } else { 1 };
+                Ok(names[at.map_or(0, |at| (at + by) % names.len())].clone())
+            };
+            match name {
+                Err(before) => (before, None),
+                Ok(name) => (part.put(&physics_presets::values(part, &name)?, is), Some(name)),
+            }
+        };
+        self.edit(row, now, |_| state::set_body_physics(cfg));
+        if let Some(name) = name {
+            physics_presets::chosen(part, BODY, &name);
+        }
+        None
+    }
+
+    /// Saves or deletes a preset. Nothing moves otherwise by it, so undo goes on.
+    fn keep_physics(part: Part, what: Preset, name: &str) -> String {
+        let now = part.of(jiggle::config());
+        let is = physics_presets::preset_of(part, BODY, &now);
+        let done = match (what, is) {
+            (Preset::Choose, _) => return String::new(),
+            (Preset::New, _) => {
+                let name = body_core::outfits::tidy_name(name);
+                physics_presets::save(part, BODY, &name, &now, false).map(|()| format!("Saved: {name}."))
+            }
+            (_, None) => Err("There is no preset open. Save it as a new one."),
+            (Preset::Save, Some((name, true))) => Ok(format!("{name} has no changes to save.")),
+            (Preset::Save, Some((name, false))) => {
+                physics_presets::save(part, BODY, &name, &now, true).map(|()| format!("Saved: {name}."))
+            }
+            (Preset::Delete, Some((name, _))) => {
+                physics_presets::rename(part, &name, None).map(|()| format!("Deleted: {name}. The sliders stay as they are."))
+            }
+        };
+        done.unwrap_or_else(str::to_owned)
     }
 
     fn go_back(
@@ -1397,6 +1509,9 @@ impl Menu {
                 select_row(i, now);
             }
         };
+        if let Some((part, what)) = act.physics() {
+            return Some(Self::keep_physics(part, what, name));
+        }
         let mut said = None;
         match act {
             Act::Bare => {
@@ -1436,7 +1551,8 @@ impl Menu {
                 self.edit(Row::Act(act), now, |slot| open_preset(slot, &slug));
                 return Some(format!("Open: {name}."));
             }
-            Act::HerBody => return None,
+            Act::HerBody | Act::BreastPhysics | Act::SaveBreastPhysics | Act::NewBreastPhysics | Act::DeleteBreastPhysics
+            | Act::ButtPhysics | Act::SaveButtPhysics | Act::NewButtPhysics | Act::DeleteButtPhysics => return None,
             Act::HerBare => {
                 let Some(her) = self.her() else { return Some(NOBODY.to_owned()) };
                 return Self::undress(her.ped, her.handle, her.story_slot, &her.display_name, now).unwrap_or_else(Some);
@@ -1559,6 +1675,11 @@ impl Menu {
             }
             return out;
         }
+        if let (Some(row @ Row::Act(a)), Some((_, names))) = (row, &self.physics)
+            && let Some((part, _)) = a.physics()
+        {
+            return physics_list(&row.id(), part, BODY, &part.of(jiggle::config()), names);
+        }
         let (Some(row @ Row::Studio(_, kind)), Some(draft)) = (row, draft) else { return String::new() };
         let Some((at, list)) = choices(kind, self.slot, &draft) else { return String::new() };
         let mut out = format!("{}\t{at}", row.id());
@@ -1582,6 +1703,17 @@ impl Menu {
         }
         out
     }
+}
+
+/// The list of the presets of a part, for either menu.
+pub(super) fn physics_list(id: &str, part: Part, of: u32, now: &physics_presets::Values, names: &[String]) -> String {
+    let is = physics_presets::preset_of(part, of, now).filter(|(_, is_same)| *is_same);
+    let at = is.and_then(|(name, _)| names.iter().position(|n| *n == name)).map_or(0, |i| i + 1);
+    let mut out = format!("{id}\t{at}\n0\tAs It Is Now\n");
+    for (n, name) in names.iter().enumerate() {
+        let _ = writeln!(out, "{}\t{}", n + 1, clean(name));
+    }
+    out
 }
 
 /// What the rows of the woman in front say when there is none.
@@ -1619,6 +1751,19 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
             let v = face_shape::value(&d.face_shape, c);
             let text = if v == 0.0 { "0".to_owned() } else if c.metres { format!("{:+.1} mm", v * 1000.0) } else { format!("{:+.0}%", v * 100.0) };
             return (c.label.to_owned(), text);
+        }
+        Row::Act(a) if let Some((part, what)) = a.physics() => {
+            let is = physics_presets::preset_of(part, BODY, &part.of(jiggle::config()));
+            let (name, which) = (part.name(), is.as_ref().map_or("", |(n, _)| n).to_owned());
+            return match what {
+                Preset::Choose => (format!("{name} Physics Preset"), physics_presets::shown(&is)),
+                Preset::Save => {
+                    let value = if matches!(is, Some((_, true))) { "No changes".to_owned() } else { which };
+                    (format!("Save {name} Physics Preset"), value)
+                }
+                Preset::New => (format!("Save as New {name} Physics Preset"), String::new()),
+                Preset::Delete => (format!("Delete {name} Physics Preset"), which),
+            };
         }
         Row::Act(a) => {
             let marks = Marks::take();
@@ -1816,7 +1961,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
         }
         let n = number(row, &mut draft);
         let kind = match row {
-            Row::Act(Act::HerBody) => 'o',
+            Row::Act(Act::HerBody | Act::BreastPhysics | Act::ButtPhysics) => 'o',
             Row::Act(a) if a.is_switch() => 't',
             Row::Act(_) => 'a',
             _ if n.is_some() => 'n',
@@ -1847,10 +1992,10 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
         if skin_off && matches!(row, Row::Face(i) if matches!(FACE_CONTROLS[i].how, How::Skin(_))) {
             flags.push('x');
         }
-        if matches!(row, Row::Act(Act::NewBody | Act::RenameBody | Act::NewFace | Act::RenameFace)) {
+        if matches!(row, Row::Act(Act::NewBody | Act::RenameBody | Act::NewFace | Act::RenameFace | Act::NewBreastPhysics | Act::NewButtPhysics)) {
             flags.push('g');
         }
-        if matches!(row, Row::Act(Act::DeleteBody | Act::DeleteFace | Act::ResetAll)) {
+        if matches!(row, Row::Act(Act::DeleteBody | Act::DeleteFace | Act::ResetAll | Act::DeleteBreastPhysics | Act::DeleteButtPhysics)) {
             flags.push('q');
         }
         let _ = write!(
@@ -2038,6 +2183,7 @@ mod tests {
                 last_edit: None,
                 trying: None,
                 silent: 0,
+            physics: None,
             };
             let mut list = None;
             let id = |name: &str| {
@@ -2152,6 +2298,41 @@ mod tests {
             };
             assert!(read(&format!("{}_face.json", slot.display_name().to_lowercase())).contains("jaw_wm"));
             assert!(read(&format!("{}_body.json", slot.display_name().to_lowercase())).contains("tanlines"));
+
+            // The physics presets: Lucia's alone, and undo goes on after they are saved.
+            m.run("tab", "2", "", "", &mut list, 9_230);
+            let of = |a: Act| Row::Act(a).id();
+            if slot.is_male() {
+                assert!(rows(slot).iter().all(|(r, _)| !matches!(r, Row::Act(a) if a.physics().is_some())));
+            } else {
+                let _p = physics_presets::tests::alone();
+                let bounce = id("Butt Bounce");
+                assert_eq!(m.run("step", &of(Act::ButtPhysics), "1", "1", &mut list, 9_231).unwrap(), "There is no preset yet: save one first.");
+                m.run("set", &bounce, "1.5", "", &mut list, 9_240);
+                assert!(line(&m, "Save as New Butt Physics Preset").ends_with("\ta\tg"));
+                assert_eq!(m.run("act", &of(Act::NewButtPhysics), "Lively", "", &mut list, 9_250).unwrap(), "Saved: Lively.");
+                assert_eq!(m.run("act", &of(Act::SaveButtPhysics), "", "", &mut list, 9_250).unwrap(), "Lively has no changes to save.");
+                m.run("reset", &of(Act::ButtPhysics), "", "", &mut list, 11_000);
+                assert_eq!(jiggle::config().butt, 1.0);
+                assert!(line(&m, "Butt Physics Preset").contains("\tLively, changed\to\t"));
+                m.run("list", &of(Act::ButtPhysics), "", "", &mut list, 12_000);
+                assert_eq!(list.take().unwrap(), format!("{}\t0\n0\tAs It Is Now\n1\tLively\n", of(Act::ButtPhysics)));
+                m.run("pick", &of(Act::ButtPhysics), "1", "", &mut list, 13_000);
+                assert_eq!((jiggle::config().butt, m.undo.last().unwrap().0.as_str()), (1.5, "Butt Physics Preset"));
+                m.run("pick", &of(Act::ButtPhysics), "0", "", &mut list, 13_100);
+                assert_eq!(jiggle::config().butt, 1.0);
+                m.run("step", &of(Act::ButtPhysics), "1", "1", &mut list, 15_000);
+                assert_eq!(jiggle::config().butt, 1.5);
+                assert_eq!(m.run("undo", "", "", "", &mut list, 16_000).as_deref(), Some("Undone: Butt Physics Preset"));
+                assert_eq!(jiggle::config().butt, 1.0);
+                assert!(std::fs::read_to_string(root.join("physics_presets.json")).unwrap().contains("Lively"));
+                m.run("set", &bounce, "1.5", "", &mut list, 17_000);
+                assert!(line(&m, "Delete Butt Physics Preset").ends_with("\tLively\ta\tq"));
+                assert_eq!(m.run("act", &of(Act::DeleteButtPhysics), "", "", &mut list, 17_000).unwrap(), "Deleted: Lively. The sliders stay as they are.");
+                assert_eq!(jiggle::config().butt, 1.5);
+                assert!(m.run("act", &of(Act::SaveBreastPhysics), "", "", &mut list, 17_000).unwrap().starts_with("There is no preset open."));
+                m.undo.clear();
+            }
 
             // The bodies of the lead: each can be opened, changed, and saved without touching another one.
             let who = slot.display_name();

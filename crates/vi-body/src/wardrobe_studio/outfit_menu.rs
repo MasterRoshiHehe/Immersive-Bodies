@@ -22,6 +22,7 @@ use super::outfit_trunk::{self as trunk, End, Run};
 use super::race_menu::{self, Slider, clean};
 use super::*;
 use crate::hair_makeup::{item_def_slot_pub, lookup_shop_meta_label, way_to_wear, ways_to_wear};
+use crate::physics_presets::{self, BODY, Part, Values};
 use crate::{breast_support, bridge, layers, underwear};
 use crate::wardrobe_naked::{self as clothes, Step};
 
@@ -63,6 +64,7 @@ const SHAPE: [(&str, &str, WardrobeRowKind); breast_support::SLIDERS.len()] = [
     (breast_support::BOUNCE, "Breast Bounce", WardrobeRowKind::BreastBounce),
     (breast_support::SOFTNESS, "Breast Bounce Softness", WardrobeRowKind::BreastSoftness),
     (breast_support::SETTLING, "Breast Bounce Settling", WardrobeRowKind::BreastSettling),
+    (breast_support::WEIGHT, "Breast Weight", WardrobeRowKind::BreastWeight),
     (breast_support::UP_DOWN, "Breast Swing Up/Down", WardrobeRowKind::BreastUpDown),
     (breast_support::BACK_FORTH, "Breast Swing Back/Forth", WardrobeRowKind::BreastBackForth),
     (breast_support::LEFT_RIGHT, "Breast Swing Left/Right", WardrobeRowKind::BreastLeftRight),
@@ -350,6 +352,8 @@ pub(super) struct Menu {
     shapes: RefCell<HashMap<(u32, usize), f32>>,
     /// The open list of breast presets: the top, what it had before, and the names.
     presets: Option<(u32, breast_support::Entry, Vec<String>)>,
+    /// The same of the physics presets, with her body's own physics for the butt.
+    physics: Option<(Part, u32, breast_support::Entry, BodyPhysicsConfig, Vec<String>)>,
     /// Hide Underwear.
     hidden: bool,
     /// Underwear in the look that the game put there. It is no part of an outfit, and goes when underwear is hidden.
@@ -536,6 +540,7 @@ impl Menu {
             seen: look.0.clone(),
             shapes: RefCell::default(),
             presets: None,
+            physics: None,
             want: look,
             trial: None,
             tried: HashSet::new(),
@@ -972,6 +977,11 @@ impl Menu {
                 if let Row::Preset(item) = row {
                     self.presets = Some((item, breast_support::entry_of(&self.shaped(item)?), breast_support::presets()));
                 }
+                if let Row::Physics(part, item) = row {
+                    self.physics_of(part, item)?;
+                    let before = self.shaped(item).map(|p| breast_support::entry_of(&p)).unwrap_or_default();
+                    self.physics = Some((part, item, before, jiggle::config(), physics_presets::names(part)));
+                }
                 *list = Some(self.write_list(row));
             }
             // The first line is what the top had when the list was opened.
@@ -981,6 +991,40 @@ impl Menu {
                     None => breast_support::put_back(item, before.clone()),
                     Some(n) => breast_support::wear_preset(item, names.get(n)?),
                 }
+            }
+            ("pick", Some(Row::Physics(part, item))) => {
+                let (_, _, before, body, names) = self.physics.as_ref().filter(|p| (p.0, p.1) == (part, item))?;
+                self.physics_of(part, item)?;
+                match (b.parse::<usize>().ok()?.checked_sub(1), part) {
+                    (None, Part::Breasts) => breast_support::put_back(item, before.clone()),
+                    (None, Part::Butt) => state::set_body_physics(part.put(&part.of(*body), jiggle::config())),
+                    (Some(n), _) => {
+                        let name = names.get(n)?;
+                        let values = physics_presets::values(part, name)?;
+                        match part {
+                            Part::Breasts => breast_support::set_all(&self.shaped(item)?, &values),
+                            Part::Butt => state::set_body_physics(part.put(&values, jiggle::config())),
+                        }
+                        physics_presets::chosen(part, item, name);
+                    }
+                }
+            }
+            ("act", Some(Row::Physics(part, item))) => {
+                let names = &self.physics.as_ref().filter(|p| (p.0, p.1) == (part, item))?.4;
+                return changed_name(b, names, |old, new| physics_presets::rename(part, old, new), "What has it stays as it is.");
+            }
+            ("act", Some(Row::SavePhysics(part, item))) => {
+                let name = outfits::tidy_name(b);
+                return Some(match physics_presets::save(part, item, &name, &self.physics_of(part, item)?, false) {
+                    Ok(()) => format!("Saved: {name}. RaceMenu has it too."),
+                    Err(why) => why.to_owned(),
+                });
+            }
+            ("act", Some(Row::PhysicsOver(part, item))) => {
+                let now = self.physics_of(part, item)?;
+                let (name, _) = physics_presets::preset_of(part, item, &now)?;
+                let done = physics_presets::save(part, item, &name, &now, true);
+                return Some(done.map_or_else(str::to_owned, |()| format!("Saved: {name}. What has it already stays as it is.")));
             }
             ("act", Some(Row::Preset(item))) => return self.change_preset(item, b),
             ("act", Some(Row::SavePreset(item))) => {
@@ -1060,18 +1104,8 @@ impl Menu {
 
     /// `<line of the list> <delete or name:New Name>`
     fn change_preset(&mut self, item: u32, what: &str) -> Option<String> {
-        let (n, what) = what.split_once(' ')?;
         let (_, _, names) = self.presets.as_ref().filter(|p| p.0 == item)?;
-        let old = names.get(n.parse::<usize>().ok()?.checked_sub(1)?)?.clone();
-        let new = what.strip_prefix("name:").map(outfits::tidy_name);
-        if new.as_deref() == Some("") || (new.is_none() && what != "delete") {
-            return None;
-        }
-        Some(match (breast_support::rename_preset(&old, new.as_deref()), new) {
-            (Err(why), _) => why.to_owned(),
-            (_, Some(new)) => format!("{old} is {new} now."),
-            (_, None) => format!("Deleted: {old}. Tops that have it stay as they are."),
-        })
+        changed_name(what, names, breast_support::rename_preset, "Tops that have it stay as they are.")
     }
 
     fn act(&mut self, act: Act, name: &str, now: u64) -> Option<String> {
@@ -1472,6 +1506,10 @@ impl Menu {
                 let at = is.and_then(|m| masks.iter().position(|i| *i == m.item)).map_or(0, |i| i + 1);
                 put(at, format!("{}.Clothes{:08X}", self.who(), CAT_MASKS), &[], Some("Whichever I Put On"), &masks, &|_| 0);
             }
+            Row::Physics(part, item) => {
+                let (Some((.., names)), Some(now)) = (&self.physics, self.physics_of(part, item)) else { return String::new() };
+                return race_menu::physics_list(&row.id(), part, item, &now, names);
+            }
             Row::Preset(item) => {
                 let Some((_, _, names)) = &self.presets else { return String::new() };
                 let is = self.shaped(item).and_then(|p| breast_support::preset_of(&p)).filter(|(_, is_same)| *is_same);
@@ -1639,6 +1677,29 @@ impl Menu {
         Some(s)
     }
 
+    /// The physics as they are: of the breasts in a top, or of her butt.
+    fn physics_of(&self, part: Part, item: u32) -> Option<Values> {
+        match part {
+            Part::Butt => (item == BODY && !self.lead.is_male()).then(|| part.of(jiggle::config())),
+            Part::Breasts => part.keys().map(|key| {
+                let k = SHAPE.iter().position(|s| s.0 == key)?;
+                Some((key, self.slider(item, k)?.value))
+            }).collect(),
+        }
+    }
+
+    /// The list of the presets, and the buttons that save one.
+    fn physics_rows(&self, out: &mut Vec<Line>, part: Part, item: u32, tab: usize) {
+        let Some(now) = self.physics_of(part, item) else { return };
+        let is = physics_presets::preset_of(part, item, &now);
+        let heading = if part == Part::Butt { "Butt Physics" } else { "Breast Physics Presets" };
+        out.push(Line::new(Row::Physics(part, item), tab, heading, format!("{} Physics Preset", part.name()), physics_presets::shown(&is), 'o', ""));
+        out.push(Line::new(Row::SavePhysics(part, item), tab, heading, format!("Save as New {} Physics Preset", part.name()), String::new(), 'a', "g"));
+        if let Some((name, false)) = is {
+            out.push(Line::new(Row::PhysicsOver(part, item), tab, heading, format!("Save Over {name}"), String::new(), 'a', "q"));
+        }
+    }
+
     fn slider(&self, item: u32, k: usize) -> Option<Slider> {
         self.slider_or(item, k, false)
     }
@@ -1674,6 +1735,7 @@ impl Menu {
         // Undo does not bring the settings of a top back, so it asks first.
         let (value, flags) = if is_hers { ("As her body is", "") } else { ("", "q") };
         out.push(Line::new(Row::HerOwn(item), tab, PRESETS, RESET_SHAPE, value.to_owned(), 'a', flags));
+        self.physics_rows(out, Part::Breasts, item, tab);
         out.extend((0..SHAPE.len()).filter_map(|k| self.slider_row(item, k, tab, &title)));
     }
 
@@ -1720,6 +1782,7 @@ impl Menu {
                 out.push(Line::new(Row::Shape(item), tab, "Pieces", BREAST_SHAPE, value, 'p', ""));
             }
         }
+        self.physics_rows(out, Part::Butt, BODY, tab);
         out.push(Line::new(Row::Act(Act::Bare), tab, "All of It", "Take Everything Off", String::new(), 'a', ""));
         out.push(Line::new(Row::Act(Act::Back), tab, "All of It", "Back to How It Was", String::new(), 'a', ""));
         let all = if with_book(|b| b.show_all) { "ON" } else { "OFF" };
@@ -2004,6 +2067,10 @@ enum Row {
     Preset(u32),
     SavePreset(u32),
     SaveOver(u32),
+    /// The same for the presets of `physics_presets.rs`, of the breasts in a top or of the butt ([`BODY`]).
+    Physics(Part, u32),
+    SavePhysics(Part, u32),
+    PhysicsOver(Part, u32),
     Outfit(u32),
     /// The pages of the saved outfits, of the ready-made ones that the lead has, and of the game's own rows.
     Saved,
@@ -2029,6 +2096,10 @@ impl Row {
             Self::Preset(i) => format!("b{i:08x}"),
             Self::SavePreset(i) => format!("n{i:08x}"),
             Self::SaveOver(i) => format!("u{i:08x}"),
+            // The menu's script takes `b` and a hexadecimal digit for a list of presets.
+            Self::Physics(p, i) => format!("b{}{i:08x}", part_id(p)),
+            Self::SavePhysics(p, i) => format!("n{}{i:08x}", part_id(p)),
+            Self::PhysicsOver(p, i) => format!("u{}{i:08x}", part_id(p)),
             Self::Outfit(s) => format!("o{s:08x}"),
             Self::Saved => "psaved".to_owned(),
             Self::Bought => "pbought".to_owned(),
@@ -2042,6 +2113,16 @@ impl Row {
     fn from_id(id: &str) -> Option<Self> {
         let (kind, rest) = id.split_at_checked(1)?;
         let hex = || u32::from_str_radix(rest, 16).ok();
+        if let ("b" | "n" | "u", 9) = (kind, rest.len()) {
+            let (part, item) = rest.split_at_checked(1)?;
+            let part = Part::ALL.into_iter().find(|p| part_id(*p) == part)?;
+            let item = u32::from_str_radix(item, 16).ok()?;
+            return Some(match kind {
+                "b" => Self::Physics(part, item),
+                "n" => Self::SavePhysics(part, item),
+                _ => Self::PhysicsOver(part, item),
+            });
+        }
         Some(match kind {
             "c" => Self::Category(rest.parse().ok()?),
             "w" => Self::Wear(hex()?),
@@ -2066,6 +2147,33 @@ impl Row {
             _ => return None,
         })
     }
+}
+
+fn part_id(part: Part) -> &'static str {
+    match part {
+        Part::Breasts => "a",
+        Part::Butt => "b",
+    }
+}
+
+/// `<line of the list> <delete or name:New Name>`: does it with `rename`, and says it.
+fn changed_name(
+    what: &str,
+    names: &[String],
+    rename: impl FnOnce(&str, Option<&str>) -> Result<(), &'static str>,
+    stays: &str,
+) -> Option<String> {
+    let (n, what) = what.split_once(' ')?;
+    let old = names.get(n.parse::<usize>().ok()?.checked_sub(1)?)?;
+    let new = what.strip_prefix("name:").map(outfits::tidy_name);
+    if new.as_deref() == Some("") || (new.is_none() && what != "delete") {
+        return None;
+    }
+    Some(match (rename(old, new.as_deref()), new) {
+        (Err(why), _) => why.to_owned(),
+        (_, Some(new)) => format!("{old} is {new} now."),
+        (_, None) => format!("Deleted: {old}. {stays}"),
+    })
 }
 
 /// Whether the top goes straight between the breasts now: as the player chose, else by the cloth mod's rule. `None` where
@@ -2138,7 +2246,7 @@ mod tests {
 
     #[test]
     fn rows_have_ids_that_come_back() {
-        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::Bridge(4), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Outfit(SLOT), Row::Saved, Row::Bought, Row::Games, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
+        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::Bridge(4), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Physics(Part::Breasts, 0xFF00_0001), Row::Physics(Part::Butt, BODY), Row::SavePhysics(Part::Butt, BODY), Row::PhysicsOver(Part::Breasts, 9), Row::Outfit(SLOT), Row::Saved, Row::Bought, Row::Games, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
             assert_eq!(Row::from_id(&row.id()), Some(row));
         }
         assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot"), Row::from_id("s000000c8.99"), Row::from_id("s000000c8")), (None, None, None, None, None, None, None));
@@ -2163,7 +2271,7 @@ mod tests {
         do_it(m, "page\tp000000c8");
         assert_eq!((m.tab, state(m).contains("\npage\tBreast Shape\n")), (worn, true));
         let rows = m.rows();
-        assert_eq!((rows.len(), rows[2].name.as_str(), rows[3].name.as_str()), (SHAPE.len() + 3, RESET_SHAPE, "Breast Sag"));
+        assert_eq!((rows.len(), rows[2].name.as_str(), rows[5].name.as_str()), (SHAPE.len() + 5, RESET_SHAPE, "Breast Sag"));
         assert!(line(m, "h000000c8").ends_with("\t\ta\tq"), "a support is something set too");
         for (_, name, kind) in SHAPE {
             assert!(!name.is_empty() && race_menu::slider(kind, &mut breast_support::body()).is_some(), "{name}");
@@ -2225,6 +2333,65 @@ mod tests {
         assert_eq!((size(m), m.slider(200, 1).unwrap().value), (0.5 + 0.05, 0.5));
         do_it(m, &format!("reset\t{id}"));
         assert_eq!(size(m), 1.0);
+        breast_support::tests::forget(&[200]);
+    }
+
+    #[test]
+    fn physics_presets_are_for_a_top_and_for_the_butt() {
+        let _g = alone();
+        let _p = physics_presets::tests::alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        breast_support::tests::forget(&[200]);
+        breast_support::tests::support(200, 0.0);
+        let her = jiggle::config();
+        // As RaceMenu saves them.
+        let soft = BodyPhysicsConfig { breast: 1.6, softness: 0.9, butt: 0.4, butt_settling: 0.9, ..her };
+        for part in Part::ALL {
+            physics_presets::save(part, 999, "Soft", &part.of(soft), false).unwrap();
+        }
+        let wearing = format!("tab\t{}", m.tabs().len() - 1);
+        do_it(m, &wearing);
+        let (top, butt) = ("ba000000c8", "bb00000000");
+        assert!(line(m, butt).contains("\tButt Physics\tButt Physics Preset\tNot saved\to\t"), "{}", line(m, butt));
+        assert_eq!(line(m, top), "", "on the page of the top");
+        assert_eq!(list(m, butt), format!("{butt}\t0\n0\tAs It Is Now\n1\tSoft\n"));
+        do_it(m, &format!("pick\t{butt}\t1"));
+        assert_eq!((jiggle::config().butt, jiggle::config().butt_settling, jiggle::config().breast), (0.4, 0.9, her.breast));
+        assert!(line(m, butt).contains("\tSoft\to\t"));
+        do_it(m, &format!("pick\t{butt}\t0"));
+        assert_eq!(jiggle::config(), her);
+
+        do_it(m, "page\tp000000c8");
+        do_it(m, "set\ts000000c8.1\t0.5");
+        assert_eq!(list(m, top), format!("{top}\t0\n0\tAs It Is Now\n1\tSoft\n"));
+        do_it(m, &format!("pick\t{top}\t1"));
+        let of = |m: &Menu, name: &str| m.slider(200, SHAPE.iter().position(|s| s.1 == name).unwrap()).unwrap().value;
+        assert_eq!((of(m, "Breast Bounce"), of(m, "Breast Bounce Softness"), of(m, "Breasts")), (1.6, 0.9, 0.5));
+        assert_eq!(jiggle::config(), her, "only in this top");
+        assert!(line(m, top).contains("\tBreast Physics Preset\tSoft\to\t"));
+        assert_eq!(line(m, "ua000000c8"), "");
+        do_it(m, &format!("pick\t{top}\t0"));
+        assert_eq!((of(m, "Breast Bounce"), of(m, "Breasts")), (her.breast, 0.5));
+        do_it(m, &format!("pick\t{top}\t1"));
+
+        // Changed, and saved over or as a new one: RaceMenu has it at once.
+        let bounce = SHAPE.iter().position(|s| s.0 == breast_support::BOUNCE).unwrap();
+        do_it(m, &format!("set\ts000000c8.{bounce}\t0.7"));
+        assert!(line(m, top).contains("\tSoft, changed\to\t") && line(m, "ua000000c8").contains("\tSave Over Soft\t\ta\tq"));
+        assert_eq!(do_it(m, "act\tna000000c8\t soft ").unwrap(), "There is a preset with this name already.");
+        assert_eq!(do_it(m, "act\tna000000c8\tCalm").unwrap(), "Saved: Calm. RaceMenu has it too.");
+        assert_eq!(physics_presets::names(Part::Breasts), ["Calm", "Soft"]);
+        assert_eq!(physics_presets::values(Part::Breasts, "Calm").unwrap()[breast_support::BOUNCE], 0.7);
+        do_it(m, &format!("set\ts000000c8.{bounce}\t0.6"));
+        assert!(do_it(m, "act\tua000000c8\t").unwrap().starts_with("Saved: Calm."));
+        assert_eq!(physics_presets::values(Part::Breasts, "Calm").unwrap()[breast_support::BOUNCE], 0.6);
+        list(m, top);
+        assert_eq!(do_it(m, &format!("act\t{top}\t2 name:Lively")).unwrap(), "Soft is Lively now.");
+        list(m, top);
+        assert_eq!(do_it(m, &format!("act\t{top}\t1 delete")).unwrap(), "Deleted: Calm. What has it stays as it is.");
+        assert_eq!((physics_presets::names(Part::Breasts), physics_presets::names(Part::Butt)), (vec!["Lively".to_owned()], vec!["Soft".to_owned()]));
+        assert_eq!(of(m, "Breast Bounce"), 0.6);
         breast_support::tests::forget(&[200]);
     }
 

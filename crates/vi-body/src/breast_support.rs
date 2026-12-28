@@ -77,7 +77,7 @@ pub(crate) fn size(body: Option<&BodyPreset>) -> f32 {
 }
 
 /// The breast sliders of the body menu, by the names they have in the file.
-pub const SLIDERS: [&str; 15] = [
+pub const SLIDERS: [&str; 16] = [
     "gcbreasts",
     "gcbreastheight",
     "gcbreastspacing",
@@ -90,6 +90,7 @@ pub const SLIDERS: [&str; 15] = [
     BOUNCE,
     SOFTNESS,
     SETTLING,
+    WEIGHT,
     UP_DOWN,
     BACK_FORTH,
     LEFT_RIGHT,
@@ -102,6 +103,8 @@ pub const SETTLING: &str = "settling";
 pub const UP_DOWN: &str = "swing_up_down";
 pub const BACK_FORTH: &str = "swing_back_forth";
 pub const LEFT_RIGHT: &str = "swing_left_right";
+/// Read once it is in `SLIDERS` (with its row in the outfit menu's `SHAPE`).
+pub const WEIGHT: &str = "weight";
 
 type Sliders = BTreeMap<&'static str, f32>;
 
@@ -214,6 +217,7 @@ impl Fit {
             up_down: at(UP_DOWN),
             back_forth: at(BACK_FORTH),
             left_right: at(LEFT_RIGHT),
+            weight: at(WEIGHT),
         }
     }
 }
@@ -290,6 +294,15 @@ pub(crate) fn set(piece: &WornPiece, slider: &'static str, to: Option<f32>) {
     });
 }
 
+/// Several sliders at once, for the piece in every style.
+pub(crate) fn set_all(piece: &WornPiece, sliders: &Sliders) {
+    with_rt(|rt| {
+        let mut entry = entry_in(&rt.items, piece).cloned().unwrap_or_default();
+        entry.sliders.extend(sliders);
+        rt.put(piece.item, entry);
+    });
+}
+
 impl Runtime {
     /// The entry of the piece in every style, as the one that was changed last.
     fn put(&mut self, item: u32, mut entry: Entry) {
@@ -312,6 +325,11 @@ pub(crate) fn set_top_size(piece: &WornPiece, to: Option<f32>) {
 
 pub(crate) fn top_size_of(piece: &WornPiece) -> f32 {
     with_rt(|rt| entry_in(&rt.items, piece)?.size).unwrap_or(1.0)
+}
+
+/// The size set for this item, in whatever style: ogc-cloth shows it in that one.
+pub(crate) fn size_of(item: u32) -> f32 {
+    with_rt(|rt| rt.items.iter().filter(|(k, _)| k.0 == item).find_map(|(_, e)| e.size)).unwrap_or(1.0)
 }
 
 /// Whether the cloth goes straight between the breasts, `None` for as the rule says (`bridge.rs`).
@@ -637,6 +655,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_menus_changes_go_to_the_file_and_come_back() {
+        // Others change the list too.
+        let _g = crate::bridge::tests::only_one();
         let root = std::env::temp_dir().join(format!("vi_breast_support_{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join(FILE);
