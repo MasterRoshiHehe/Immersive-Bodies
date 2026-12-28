@@ -62,6 +62,12 @@ const BELOW_OUTER: [u32; 2] = [SWIMSUITS, 0xF2A8_5059];
 /// The cropped tank top that the game puts on Lucia below an outer piece when nothing else is there.
 const GAME_TOP: u32 = 0x18CD_978D;
 
+/// Underwear and the game's own base layer (its bra, undies and cropped top). These are the business of this module,
+/// Hide Underwear on or off, so the default clothes guard in `saved_look` leaves them where the game puts them.
+pub(crate) fn is_base_layer(item: u32, slot: u32) -> bool {
+    SLOTS.contains(&slot) || item == GAME_TOP || item == GAME_BRA || GAME_UNDIES.contains(&item)
+}
+
 const MAX_KNOWN: usize = 64;
 
 const TRIES: u8 = 8;

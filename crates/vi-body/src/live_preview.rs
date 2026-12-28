@@ -175,13 +175,25 @@ fn snapshot(base: usize, id: u32, destination: Option<usize>) -> Option<Vec<Pair
 /// Runs `f` on a request that is still being built and takes out the clothes it added; body parts
 /// it added stay. None if the request can't be read, `f` has run in any case.
 pub(crate) fn without_new_clothes(base: usize, id: u32, f: impl FnOnce()) -> Option<Vec<u32>> {
+    without_new_clothes_but(base, id, |_, _| false, f)
+}
+
+/// Like [`without_new_clothes`], but what `keep(item, slot)` names stays in the request.
+pub(crate) fn without_new_clothes_but(
+    base: usize,
+    id: u32,
+    keep: impl Fn(u32, u32) -> bool,
+    f: impl FnOnce(),
+) -> Option<Vec<u32>> {
     let before = locked(base, || snapshot(base, id, None));
     f();
     let before = before?;
     let take: extern "win64" fn(u32, u32) -> u8 =
         unsafe { std::mem::transmute(base + clothes::RVA_REQ_REMOVE) };
+    let slot = hair_makeup::item_def_slot_pub;
     locked(base, || {
-        let mut new = new_clothes(&before, &snapshot(base, id, None)?, hair_makeup::item_def_slot_pub);
+        let mut new = new_clothes(&before, &snapshot(base, id, None)?, slot);
+        new.retain(|&item| !slot(item).is_some_and(|s| keep(item, s)));
         new.retain(|&item| take(item, id) != 0);
         Some(new)
     })

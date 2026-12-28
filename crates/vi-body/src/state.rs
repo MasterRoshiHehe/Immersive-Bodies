@@ -108,6 +108,7 @@ pub fn init() -> PathBuf {
     let face_presets = store.load_all_face_presets();
     let assignments = store.load_assignments();
     let garment_refit = store.load_garment_refit();
+    crate::saved_look::set_keep_empty_slots(garment_refit.keep_empty_slots);
     let obody_config = store.load_obody_config();
     let live_preview = store.load_live_preview();
     if let Err(e) = store
@@ -214,6 +215,7 @@ pub fn poll_hot_reload() -> bool {
         st.assignments = a;
     }
     st.garment_refit = st.store.load_garment_refit();
+    crate::saved_look::set_keep_empty_slots(st.garment_refit.keep_empty_slots);
     st.obody_config = st.store.load_obody_config();
     st.live_preview = st.store.load_live_preview();
     if let Some(p) = st.store.reload_physics() {

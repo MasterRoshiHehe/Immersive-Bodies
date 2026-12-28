@@ -3851,6 +3851,9 @@ pub struct GarmentRefitConfig {
     pub butt_push: f32,
     pub waist_push: f32,
     pub thigh_push: f32,
+    /// Lucia and Jason keep an empty top, bottom or shoe slot empty: the game's default clothes (grey hoodie, pants) are
+    /// taken out again whenever it adds them (`false` = the game's own way).
+    pub keep_empty_slots: bool,
 }
 
 impl Default for GarmentRefitConfig {
@@ -3867,6 +3870,7 @@ impl Default for GarmentRefitConfig {
             butt_push: 0.0,
             waist_push: 0.0,
             thigh_push: 0.0,
+            keep_empty_slots: true,
         }
     }
 }
