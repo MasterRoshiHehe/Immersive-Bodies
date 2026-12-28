@@ -6,6 +6,8 @@
 //! changed with it. That call is redirected here, and the one that does the same to the request built
 //! from it.
 //!
+//! `0x0277_2770` is also how one chosen piece goes on: its third argument names it. That piece stays.
+//!
 //! Everything else reaches "add default clothes" at its entry. For Lucia or Jason as the player, and for their
 //! wardrobe preview, whatever clothes it adds are taken out again, so an empty top, bottom or shoe slot stays empty
 //! (no grey hoodie and pants). Underwear and the game's base layer stay: that is `underwear.rs`'s business.
@@ -177,6 +179,12 @@ fn is_default_clothes(item: u32, slot: u32) -> bool {
     wardrobe_naked::FULL_NAKED_STRIP.contains(&slot) && !underwear::is_base_layer(item, slot)
 }
 
+/// The piece the game was asked to put on: `{item, variant}`, or nothing when it only fills the empty slots. The
+/// wardrobe passes its own default top and bottom in the two arguments after it; those are fill like any other.
+fn asked_for(piece: usize) -> u32 {
+    if piece == 0 { 0 } else { unsafe { *(piece as *const u32) } }
+}
+
 /// `entry` is the stack at the call: return address, 4 shadow slots, arguments 5 and 6.
 extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const usize) -> u32 {
     let on = state::is_enabled() && KEEP_EMPTY_SLOTS.load(Ordering::Relaxed);
@@ -197,8 +205,9 @@ extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const us
     let (ret, e, f) = unsafe { (*entry, *entry.add(5), *entry.add(6)) };
     let original: Fill = unsafe { std::mem::transmute(FILL_ORIGINAL.load(Ordering::Acquire)) };
     let mut answer = 0;
+    let chosen = asked_for(a);
     FILLING.set(true);
-    let taken = without_new_clothes_but(base, id, |item, slot| !is_default_clothes(item, slot), || {
+    let taken = without_new_clothes_but(base, id, |item, slot| item == chosen || !is_default_clothes(item, slot), || {
         answer = original(id, ped, a, b, e, f)
     });
     FILLING.set(false);
@@ -238,12 +247,70 @@ static LIST_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 type List = extern "win64" fn(u32, usize, u32) -> u32;
 
+/// The game's test whether an outfit of the trunk is the one she wears (script `08d17348`, function `16a75f`).
+const SHOP: u32 = 0x08d1_7348;
+const WORN_TEST: std::ops::Range<u32> = 0x16_a75f..0x16_a8da;
+/// An item that nobody wears.
+const NO_PIECE: [u32; 2] = [1, 0];
+static TRUNK_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether an outfit is only part of what she wears. The game finds every piece of it on her, takes it for the worn one
+/// and lets nobody put it on, although there is more on her: a shirt, trousers, shoes. Hats, glasses, jewellery and
+/// what the game puts below the clothes do not count, as they change without the outfit.
+fn is_only_part(outfit: &[u32], worn: &[(u32, u32)]) -> bool {
+    !outfit.is_empty()
+        && worn.iter().any(|&(item, slot)| {
+            !outfit.contains(&item) && wardrobe_naked::is_garment_slot(slot) && !underwear::is_base_layer(item, slot)
+        })
+}
+
+/// The items of the outfit `id`; the caller holds the game's lock.
+fn items_of(base: usize, id: u32) -> Option<(usize, Vec<u32>)> {
+    let look_of: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(base + LOOK_OF) };
+    let look = look_of(id);
+    if !rva::is_valid_ptr(look) {
+        return None;
+    }
+    let (count, items) = unsafe { (*((look + 4) as *const u32), *((look + 8) as *const usize)) };
+    if count == 0 || count > 256 || !rva::is_valid_ptr(items) {
+        return None;
+    }
+    Some((look, (0..count as usize).map(|i| unsafe { *((items + i * 8) as *const u32) }).collect()))
+}
+
+fn list_for_worn_test(id: u32, out: usize, flags: u32, original: List) -> Option<u32> {
+    let ped = rva::local_player_ped()
+        .filter(|&p| matches!(rva::identify_ped(p), Some(CharacterSlot::Lucia | CharacterSlot::Jason)))?;
+    let worn: Vec<_> = wardrobe_naked::worn_pieces(ped).into_iter().map(|w| (w.item, w.slot)).collect();
+    let base = rva::base();
+    locked(base, || {
+        let (look, items) = items_of(base, id)?;
+        let part = is_only_part(&items, &worn);
+        if TRUNK_LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
+            let on = items.iter().filter(|i| worn.iter().any(|w| w.0 == **i)).count();
+            tracing::info!(
+                "vi_body [saved look]: is outfit {id:#x} {items:08x?} worn? {on} of {} pieces are on her{}",
+                items.len(),
+                if part { ", with other clothes: not the worn one" } else { "" }
+            );
+        }
+        part.then(|| unsafe { with_one_item(look, &NO_PIECE, || original(id, out, flags)) })
+    })
+}
+
 /// The service takes an outfit without a single item for "no outfit" and leaves the clothes that are
 /// on her, so the last piece could not be taken off. The game never gets there by itself: it always
 /// has its underwear in the outfit. Here such an outfit counts as one with an item, a body part that
 /// is on her anyway. Only this answer changes, the outfit stays empty.
 extern "win64" fn list(id: u32, out: usize, flags: u32) -> u32 {
     let original: List = unsafe { std::mem::transmute(LIST_ORIGINAL.load(Ordering::Acquire)) };
+    if id as u16 != u16::MAX
+        && state::is_enabled()
+        && script_site().is_some_and(|(script, at)| script == SHOP && WORN_TEST.contains(&at))
+        && let Some(result) = list_for_worn_test(id, out, flags, original)
+    {
+        return result;
+    }
     let result = original(id, out, flags);
     if result as u8 != 0
         || id as u16 == u16::MAX
@@ -266,28 +333,30 @@ extern "win64" fn list(id: u32, out: usize, flags: u32) -> u32 {
             return result;
         }
         let pair = [part.item, part.variant];
+        if unsafe { ((look + 4) as *const u32).read_volatile() } != 0 {
+            return original(id, out, flags);
+        }
         unsafe { with_one_item(look, &pair, || original(id, out, flags)) }
     });
     tracing::info!("vi_body [saved look]: the last piece comes off, answered={}", result as u8 != 0);
     result
 }
 
-/// Runs `f` while the empty look at `look` (`+4` count, `+8` items) shows `item`.
+/// Runs `f` while the look at `look` (`+4` count, `+8` items) shows `item` and nothing else.
 ///
 /// # Safety
 /// `look` must be a look of the game, and its lock must be held.
 unsafe fn with_one_item<T>(look: usize, item: &[u32; 2], f: impl FnOnce() -> T) -> T {
     let (count, items) = ((look + 4) as *mut u32, (look + 8) as *mut usize);
     unsafe {
-        if count.read_volatile() != 0 {
-            return f();
-        }
-        let old = items.read_volatile();
+        let (many, old) = (count.read_volatile(), items.read_volatile());
+        count.write_volatile(many.min(1));
         items.write_volatile(item.as_ptr() as usize);
         count.write_volatile(1);
         let result = f();
-        count.write_volatile(0);
+        count.write_volatile(many.min(1));
         items.write_volatile(old);
+        count.write_volatile(many);
         result
     }
 }
@@ -456,5 +525,29 @@ mod tests {
         let first = || unsafe { *(((at + 8) as *const usize).read_volatile() as *const [u32; 2]) };
         assert_eq!(unsafe { with_one_item(at, &[7, 8], || (read(), first())) }, (1, [7, 8]));
         assert_eq!((look.room, look.count, look.items), (0, 0, 0x1234));
+        look.count = 3;
+        assert_eq!(unsafe { with_one_item(at, &NO_PIECE, || (read(), first())) }, (1, NO_PIECE));
+        assert_eq!((look.room, look.count, look.items), (0, 3, 0x1234), "the outfit is as it was");
+    }
+
+    #[test]
+    fn the_piece_that_was_asked_for_is_known() {
+        assert_eq!(asked_for(0), 0, "only a fill");
+        assert_eq!(asked_for([0x65A5_57A0u32, 0x44E2_1C90].as_ptr() as usize), 0x65A5_57A0);
+    }
+
+    #[test]
+    fn an_outfit_is_worn_only_without_other_clothes_on() {
+        const SUIT: u32 = 0x65A5_57A0;
+        const HOOPS: u32 = 0x4F4A_1246;
+        let denim = [(0x26AC_DD66, 0xB82D_0DBA), (0xDAF6_AC13, 0x9173_11A8), (0xC30F_DF1B, 0xB717_4333), (HOOPS, 0x1B2A_E76C)];
+        assert!(is_only_part(&[HOOPS], &denim), "earrings alone are not the denim outfit");
+        assert!(is_only_part(&[SUIT, HOOPS], &denim), "the suit is not on her, the game says so too");
+        let all: Vec<u32> = denim.iter().map(|w| w.0).collect();
+        assert!(!is_only_part(&all, &denim), "this is what she wears");
+        let mut more = denim.to_vec();
+        more.extend([(1, 0x7505_EF42), (2, 0x9925_C067), (3, 0xD49A_5421), (0xAD9D_1171, 0x768B_C00A), (4, 0x864B_03AE)]);
+        assert!(!is_only_part(&all, &more), "a mask, a hat, shades, underwear and hair change nothing");
+        assert!(!is_only_part(&[], &denim), "an empty outfit is left to the game");
     }
 }

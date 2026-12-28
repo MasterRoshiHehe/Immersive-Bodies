@@ -209,6 +209,13 @@ pub(crate) const FULL_NAKED_STRIP: &[u32] = &[
 /// Novelty masks, and ski masks with bandanas and gaiters.
 pub(crate) const MASK_SLOTS: [u32; 2] = [0x7505_EF42, 0xBF71_8B3A];
 
+/// Clothes proper: tops, dresses, trousers, shoes, socks. The list above has them first, underwear and accessories after.
+pub(crate) fn is_garment_slot(slot: u32) -> bool {
+    const SOCKS: u32 = 0x7B42_0F92;
+    let last = FULL_NAKED_STRIP.iter().position(|&s| s == SOCKS).unwrap_or(0);
+    FULL_NAKED_STRIP[..=last].contains(&slot) || slot == 0x1FA3_2872 // swimsuits
+}
+
 pub(crate) fn is_mask_slot(slot: u32) -> bool {
     MASK_SLOTS.contains(&slot)
 }

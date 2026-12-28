@@ -81,7 +81,7 @@ fn parse_hex(s: &str) -> Option<u32> {
     u32::from_str_radix(s, 16).ok()
 }
 
-fn parse_key(k: &str) -> Option<(u32, Option<u32>)> {
+pub(crate) fn parse_key(k: &str) -> Option<(u32, Option<u32>)> {
     match k.split_once(':') {
         Some((i, v)) => Some((parse_hex(i)?, Some(parse_hex(v)?))),
         None => Some((parse_hex(k)?, None)),

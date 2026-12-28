@@ -119,6 +119,8 @@ const GROOMING_NODES: &[u32] = &[
 
 // Verified the Xbox title `ItemDef` rig/gender, exclusion & overlay tag keys (`0x143E47B90`, `0x142777BB0`, `0x14278EF48`).
 const TAG_KEY_RIG: u32 = 0x3A57_A0FC;
+/// The ways in which a piece is meant to be worn, the usual one first.
+const TAG_KEY_WAYS: u32 = 0x1C65_C1AA;
 const TAG_RIG_FEMALE: u32 = 0x6D15_5A1B;
 const TAG_RIG_MALE: u32 = 0x1C2B_2213;
 const TAG_KEY_EXCLUSION: u32 = 0x002F_77D9;
@@ -2801,6 +2803,46 @@ pub(crate) fn item_def_variants(mut item: u32) -> Vec<u32> {
         item = parent;
     }
     out
+}
+
+/// The ways in which `item` is meant to be worn, the usual one first, as the game's own `0x3E464A0` finds them: a tag of
+/// the item or of what it is based on names them. Other ways are for the game's own ends. `Base` of an open shirt, say,
+/// hides the whole torso, and shoes have one for each foot.
+pub(crate) fn ways_to_wear(item: u32) -> Vec<u32> {
+    named_ways(item, item_def_ptr).unwrap_or_else(|| item_def_variants(item))
+}
+
+fn named_ways(mut item: u32, def_of: impl Fn(u32) -> Option<usize>) -> Option<Vec<u32>> {
+    for _ in 0..6 {
+        let def = def_of(item)?;
+        let tags = unsafe { rd::<usize>(def + 0x30) }.unwrap_or(0);
+        let count = unsafe { rd::<u16>(def + 0x38) }.unwrap_or(0) as usize;
+        let tag = (0..count.min(256)).map(|i| tags + i * 0x18).find(|&t| is_valid_ptr(tags) && unsafe { rd::<u32>(t) } == Some(TAG_KEY_WAYS));
+        if let Some(tag) = tag {
+            let ways = unsafe { rd::<usize>(tag + 0x10) }.filter(|&w| is_valid_ptr(w))?;
+            let count = unsafe { rd::<u32>(tag + 0x0C) }.unwrap_or(0) as usize;
+            let ways: Vec<u32> = (0..count.min(64)).filter_map(|i| unsafe { rd::<u32>(ways + i * 4) }).filter(|&w| w != 0).collect();
+            return (!ways.is_empty()).then_some(ways);
+        }
+        let parent = unsafe { rd::<u32>(def + 0x04) }.unwrap_or(0);
+        if parent == 0 || parent == item {
+            return None;
+        }
+        item = parent;
+    }
+    None
+}
+
+/// `variant`, unless that is `Base` (or none) for a piece that is not meant to be worn so: then its usual way.
+pub(crate) fn way_to_wear(item: u32, variant: u32) -> u32 {
+    way_among(variant, || named_ways(item, item_def_ptr))
+}
+
+fn way_among(variant: u32, named: impl FnOnce() -> Option<Vec<u32>>) -> u32 {
+    if variant != 0 && variant != BASE_VARIANT {
+        return variant;
+    }
+    named().filter(|w| !w.contains(&BASE_VARIANT)).map_or(variant, |w| w[0])
 }
 
 /// Resolves a guaranteed-valid variant hash for `item`, NEVER falling back to garbage shop tags.
@@ -6902,6 +6944,33 @@ pub fn tick(now_ms: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An open shirt as the game has it: its own entry says nothing, the one below names the ways, and the last has `Base`.
+    #[test]
+    fn clothes_have_a_usual_way_to_be_worn() {
+        fn put<T: Copy>(at: &mut [u64], off: usize, v: T) {
+            unsafe { at.as_mut_ptr().cast::<u8>().add(off).cast::<T>().write_unaligned(v) }
+        }
+        let ways: [u32; 3] = [0x3E73_C25E, 0xD0E9_DCBF, 0x312B_3086];
+        let mut tags = [0u64; 6];
+        put(&mut tags, 0, TAG_KEY_RIG);
+        put(&mut tags, 0x18, TAG_KEY_WAYS);
+        put(&mut tags, 0x18 + 0x0C, 3u32);
+        put(&mut tags, 0x18 + 0x10, ways.as_ptr());
+        let mut defs = [[0u64; 8]; 3];
+        put(&mut defs[0], 0x04, 2u32);
+        put(&mut defs[1], 0x04, 3u32);
+        put(&mut defs[1], 0x30, tags.as_ptr());
+        put(&mut defs[1], 0x38, 2u16);
+        let def_of = |i: u32| defs.get((i as usize).checked_sub(1)?).map(|d| d.as_ptr() as usize);
+        assert_eq!(named_ways(1, def_of).as_deref(), Some(&ways[..]));
+        assert_eq!((named_ways(3, def_of), named_ways(9, def_of)), (None, None));
+
+        let is = |variant| way_among(variant, || Some(ways.to_vec()));
+        assert_eq!([is(0), is(BASE_VARIANT), is(ways[1]), is(5)], [ways[0], ways[0], ways[1], 5]);
+        assert_eq!(way_among(BASE_VARIANT, || Some(vec![9, BASE_VARIANT])), BASE_VARIANT, "it can be worn so");
+        assert_eq!(way_among(BASE_VARIANT, || None), BASE_VARIANT);
+    }
 
     #[test]
     fn independent_edits_survive_retries_and_group_sync() {

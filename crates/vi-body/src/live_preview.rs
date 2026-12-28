@@ -16,6 +16,7 @@ pub(crate) use native::{SERVICE, script_site, trace_apply};
 static SUBMIT: AtomicUsize = AtomicUsize::new(0);
 static REPORTS: AtomicU32 = AtomicU32::new(0);
 static MASK_LOGS: AtomicU32 = AtomicU32::new(0);
+static WAY_LOGS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
@@ -211,6 +212,17 @@ fn new_clothes(before: &[Pair], after: &[Pair], slot: impl Fn(u32) -> Option<u32
         .map(|p| p[0])
         .filter(|&item| !before.iter().any(|b| b[0] == item))
         .filter(|&item| slot(item).is_some_and(|s| clothes::FULL_NAKED_STRIP.contains(&s)))
+        .collect()
+}
+
+/// Steps for clothes that are asked for in a way they are not meant to be worn in. What `steps` changes is left alone.
+fn usual_ways(current: &[WornPiece], steps: &[Step], usual: impl Fn(u32, u32) -> u32) -> Vec<Step> {
+    current
+        .iter()
+        .filter(|w| w.item != 0 && clothes::is_garment_slot(w.slot) && !steps.iter().any(|s| s.item == w.item))
+        .map(|w| (w, usual(w.item, w.variant)))
+        .filter(|(w, way)| *way != w.variant)
+        .map(|(w, variant)| Step { item: w.item, variant, add: true })
         .collect()
 }
 
@@ -445,6 +457,13 @@ fn merge(
     if !loading && !restoring {
         steps.extend(crate::underwear::preview_steps(slot, &current, handoff));
     }
+    // Our outfit menu used to put clothes on in a way that hides the body below; saved outfits may still have it.
+    let fixed = usual_ways(&current, &steps, hair_makeup::way_to_wear);
+    if !fixed.is_empty() && WAY_LOGS.fetch_add(1, Ordering::Relaxed) < 100 {
+        let list: Vec<_> = fixed.iter().map(|s| format!("{:08x}:{:08x}", s.item, s.variant)).collect();
+        tracing::info!("vi_body [ways to wear]: req={id:#x} {origin:?} the usual way for {}", list.join(" "));
+    }
+    steps.extend(fixed);
     let seq = REPORTS.fetch_add(1, Ordering::Relaxed);
     if handoff || seq < 12 || (seq < 180 && (!steps.is_empty() || destination.is_some())) {
         tracing::info!(
@@ -552,6 +571,19 @@ mod tests {
     use super::*;
     use body_details::SLOT_HEADS;
     use std::cell::RefCell;
+
+    #[test]
+    fn clothes_go_on_in_their_usual_way() {
+        const SHIRT: u32 = 0x1B3E_549C;
+        let w = |item, variant, slot| WornPiece { item, variant, slot };
+        let look = [w(1, 7, SHIRT), w(2, 7, SHIRT), w(3, 9, SHIRT), w(4, 7, SLOT_HEADS)];
+        let usual = |item: u32, v: u32| if v == 7 && item != 2 { 8 } else { v };
+        let put = |steps: &[Step]| usual_ways(&look, steps, usual).iter().map(|s| (s.item, s.variant, s.add)).collect::<Vec<_>>();
+        assert_eq!(put(&[]), [(1, 8, true)], "only clothes, and only those that need it");
+        assert_eq!(put(&[Step { item: 1, variant: 0, add: false }]), []);
+        let (add, remove) = delta(&look, &usual_ways(&look, &[], usual), |_| Some(1)).unwrap();
+        assert_eq!((add, remove), (vec![[1, 8]], vec![]));
+    }
 
     #[test]
     fn only_clothes_the_fill_added_are_new() {

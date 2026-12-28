@@ -21,8 +21,8 @@ use super::outfit_data::{self as data, CAT_MASKS, Catalogue, Names, ROW_SLOTS, S
 use super::outfit_trunk::{self as trunk, End, Run};
 use super::race_menu::clean;
 use super::*;
-use crate::hair_makeup::{item_def_slot_pub, item_def_variants, lookup_shop_meta_label, resolve_valid_variant_pub};
-use crate::underwear;
+use crate::hair_makeup::{item_def_slot_pub, lookup_shop_meta_label, way_to_wear, ways_to_wear};
+use crate::{breast_support, underwear};
 use crate::wardrobe_naked::{self as clothes, Step};
 
 const SILENT_TICKS: u32 = 900;
@@ -297,6 +297,8 @@ pub(super) struct Menu {
     kit: Option<u32>,
     /// Everything worn since the menu opened, so that it can go on again.
     seen: Vec<Piece>,
+    /// The support of the pieces when they were first shown.
+    support: RefCell<HashMap<u32, f32>>,
     /// Hide Underwear.
     hidden: bool,
     /// Underwear in the look that the game put there. It is no part of an outfit, and goes when underwear is hidden.
@@ -474,6 +476,7 @@ impl Menu {
             saved_at: now,
             start: look.clone(),
             seen: look.0.clone(),
+            support: RefCell::default(),
             want: look,
             trial: None,
             tried: HashSet::new(),
@@ -712,7 +715,8 @@ impl Menu {
         all.iter().copied().filter(|&i| is_games_own(i) && is_games(i)).collect()
     }
 
-    fn wear_outfit(&mut self, name: String, look: Look, own: Option<&Look>, now: u64) {
+    fn wear_outfit(&mut self, name: String, mut look: Look, own: Option<&Look>, now: u64) {
+        look.0.iter_mut().for_each(|p| p.variant = way_to_wear(p.item, p.variant));
         let games = self.games_in(&look, own);
         self.games.retain(|i| !look.has(*i));
         self.games.extend(games);
@@ -728,8 +732,8 @@ impl Menu {
 
     /// The wanted look with this piece in the place of what is of its kind.
     fn look_with(&self, item: u32) -> Look {
-        let known = self.seen.iter().find(|p| p.item == item).map(|p| p.variant);
-        let variant = known.or_else(|| resolve_valid_variant_pub(item, 0)).unwrap_or(clothes::BASE_VARIANT);
+        let known = self.seen.iter().find(|p| p.item == item).map(|p| way_to_wear(item, p.variant));
+        let variant = known.or_else(|| ways_to_wear(item).first().copied()).unwrap_or(clothes::BASE_VARIANT);
         let keep_both = with_book(|b| b.same_kind);
         let mut look = self.want.clone();
         look.put_on(Piece { item, variant }, |i| !keep_both && same_kind(&self.list, i, item));
@@ -803,7 +807,7 @@ impl Menu {
     }
 
     /// Runs one command. The answer is a line for the player.
-    pub(super) fn run(&mut self, verb: &str, a: &str, b: &str, list: &mut Option<String>, now: u64) -> Option<String> {
+    pub(super) fn run(&mut self, verb: &str, a: &str, b: &str, c: &str, list: &mut Option<String>, now: u64) -> Option<String> {
         match verb {
             "active" => {
                 let slot = u32::from_str_radix(a, 16).ok()?;
@@ -855,13 +859,25 @@ impl Menu {
             ("step" | "act", Some(Row::Wear(item))) => self.turn(item, now),
             ("reset", Some(Row::Wear(item))) => self.change(self.title(item), now, |w| w.take_off(item)),
             ("step", Some(Row::Style(item))) => {
-                let styles = item_def_variants(item);
+                let styles = ways_to_wear(item);
                 let is = self.want.0.iter().find(|p| p.item == item)?.variant;
                 let at = styles.iter().position(|v| clothes::swatch(*v) == clothes::swatch(is)).unwrap_or(0);
                 let to = (at + if b.starts_with('-') { styles.len() - 1 } else { 1 }) % styles.len().max(1);
                 let variant = *styles.get(to)?;
                 self.change(format!("Style of {}", self.title(item)), now, |w| w.put_on(Piece { item, variant }, |_| false));
             }
+            ("step", Some(Row::Support(item))) => {
+                let step = [0.01, 0.05, 0.10][c.parse().unwrap_or(1).min(2)];
+                let dir = if b.starts_with('-') { -1.0 } else { 1.0 };
+                let to = ((self.support_of(item)? + dir * step) / step).round() * step;
+                breast_support::set(item, Some(to));
+            }
+            ("set", Some(Row::Support(item))) => {
+                let to: f32 = b.parse().ok().filter(|v: &f32| v.is_finite())?;
+                self.support_of(item)?;
+                breast_support::set(item, Some((to * 100.0).round() / 100.0));
+            }
+            ("reset", Some(Row::Support(item))) => breast_support::set(item, None),
             ("step", Some(Row::Act(Act::SameKind))) => {
                 with_book(|b| b.same_kind = !b.same_kind);
                 keep_book();
@@ -994,7 +1010,7 @@ impl Menu {
             if s.look.0.is_empty() || !is_dressed(&look, &s.look, &is_games_own) {
                 s.look = look;
             }
-            s.mask = mask.map(|item| Piece { item, variant: resolve_valid_variant_pub(item, 0).unwrap_or(0) });
+            s.mask = mask.map(|item| Piece { item, variant: ways_to_wear(item).first().copied().unwrap_or(0) });
         });
         keep_book();
         Some(match mask {
@@ -1294,7 +1310,7 @@ impl Menu {
         put("page", if self.in_saved && self.search.is_empty() && self.tab == 0 { "Saved Outfits" } else { "" });
         let worn = self.want.0.iter().map(|p| p.item).chain(self.worn_kit());
         put("worn", &worn.map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" "));
-        let styled = self.want.0.iter().filter(|p| item_def_variants(p.item).len() > 1);
+        let styled = self.want.0.iter().filter(|p| ways_to_wear(p.item).len() > 1);
         put("styled", &styled.map(|p| format!("{:08x}", p.item)).collect::<Vec<_>>().join(" "));
         put("all", if with_book(|b| b.show_all) { "1" } else { "0" });
         put("both", if with_book(|b| b.same_kind) { "1" } else { "0" });
@@ -1309,7 +1325,7 @@ impl Menu {
         };
         put("busy", busy);
         for r in self.rows() {
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 "r\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 r.row.id(),
@@ -1320,6 +1336,10 @@ impl Menu {
                 r.kind,
                 r.flags
             );
+            if let Some(n) = r.number {
+                n.iter().for_each(|v| _ = write!(out, "\t{v:.5}"));
+            }
+            out.push('\n');
         }
     }
 
@@ -1361,6 +1381,23 @@ impl Menu {
         Line::new(Row::Wear(item), tab, heading, self.title(item), if on { "ON" } else { "OFF" }.to_owned(), 't', flags)
     }
 
+    /// `None` for what is not worn or does not hold the chest, and for Jason.
+    fn support_of(&self, item: u32) -> Option<f32> {
+        let p = self.want.0.iter().find(|p| p.item == item && !self.lead.is_male())?;
+        let slot = item_def_slot_pub(item).unwrap_or(0);
+        breast_support::support_of(&clothes::WornPiece { item, variant: p.variant, slot })
+    }
+
+    fn support_row(&self, item: u32, tab: usize) -> Option<Line> {
+        let is = self.support_of(item)?;
+        let was = *self.support.borrow_mut().entry(item).or_insert(is);
+        let base = breast_support::default_support(item_def_slot_pub(item).unwrap_or(0), item);
+        let flags = if (was - is).abs() > 1e-5 { "c" } else { "" };
+        let mut line = Line::new(Row::Support(item), tab, "Pieces", "Breast Support", format!("{:.0}%", is * 100.0), 'n', flags);
+        line.number = Some([is, 0.0, 1.0, base, was]);
+        Some(line)
+    }
+
     fn worn_rows(&self, out: &mut Vec<Line>, tab: usize) {
         // In the wardrobe's order, so that a row does not move while it is switched.
         let order: HashMap<u32, usize> = self.stock.iter().flatten().copied().zip(0..).collect();
@@ -1369,13 +1406,14 @@ impl Menu {
         for item in all {
             out.push(self.wear_row(item, tab, "Pieces"));
             if let Some(p) = self.want.0.iter().find(|p| p.item == item) {
-                let styles = item_def_variants(item);
+                let styles = ways_to_wear(item);
                 if styles.len() > 1 {
                     let at = styles.iter().position(|v| clothes::swatch(*v) == clothes::swatch(p.variant)).unwrap_or(0);
                     let value = format!("{} of {}", at + 1, styles.len());
                     out.push(Line::new(Row::Style(item), tab, "Pieces", format!("Style of {}", self.title(item)), value, 's', ""));
                 }
             }
+            out.extend(self.support_row(item, tab));
         }
         let both = with_book(|b| b.same_kind);
         out.push(Line::new(Row::Act(Act::SameKind), tab, "Layers", "Same Kind Twice", if both { "ON" } else { "OFF" }.to_owned(), 't', ""));
@@ -1481,7 +1519,7 @@ impl Menu {
         self.saved_rows(&mut fixed);
         self.worn_rows(&mut fixed, tabs.len() - 1);
         fixed.retain(|l| !matches!(l.row, Row::Category(_)));
-        out.extend(fixed.into_iter().filter(|l| !matches!(l.row, Row::Wear(_) | Row::Style(_))).filter(|l| fits(format!("{} {}", l.heading, l.name))));
+        out.extend(fixed.into_iter().filter(|l| !matches!(l.row, Row::Wear(_) | Row::Style(_) | Row::Support(_))).filter(|l| fits(format!("{} {}", l.heading, l.name))));
         for c in 0..self.stock.len() {
             let name = self.category_name(c);
             if fits(name.clone()) {
@@ -1513,11 +1551,13 @@ struct Line {
     value: String,
     kind: char,
     flags: String,
+    /// Of a slider: where it is, least, most, what is usual, and what it was.
+    number: Option<[f32; 5]>,
 }
 
 impl Line {
     fn new(row: Row, tab: usize, heading: &str, name: impl Into<String>, value: String, kind: char, flags: &str) -> Self {
-        Self { row, tab, heading: heading.to_owned(), name: name.into(), value, kind, flags: flags.to_owned() }
+        Self { row, tab, heading: heading.to_owned(), name: name.into(), value, kind, flags: flags.to_owned(), number: None }
     }
 }
 
@@ -1550,6 +1590,8 @@ enum Row {
     Category(usize),
     Wear(u32),
     Style(u32),
+    /// How much the piece holds the breasts up.
+    Support(u32),
     Outfit(u32),
     /// The page of the saved outfits.
     Saved,
@@ -1566,6 +1608,7 @@ impl Row {
             Self::Category(c) => format!("c{c}"),
             Self::Wear(i) => format!("w{i:08x}"),
             Self::Style(i) => format!("v{i:08x}"),
+            Self::Support(i) => format!("s{i:08x}"),
             Self::Outfit(s) => format!("o{s:08x}"),
             Self::Saved => "psaved".to_owned(),
             Self::Kit(k) => format!("k{k:08x}"),
@@ -1581,6 +1624,7 @@ impl Row {
             "c" => Self::Category(rest.parse().ok()?),
             "w" => Self::Wear(hex()?),
             "v" => Self::Style(hex()?),
+            "s" => Self::Support(hex()?),
             "o" => Self::Outfit(hex()?),
             "p" => (rest == "saved").then_some(Self::Saved)?,
             "k" => Self::Kit(hex()?),
@@ -1623,13 +1667,13 @@ mod tests {
     fn do_it(m: &mut Menu, line: &str) -> Option<String> {
         let mut part = line.split('\t');
         let mut next = || part.next().unwrap_or("");
-        let (verb, a, b) = (next(), next(), next());
-        m.run(verb, a, b, &mut None, 1_000)
+        let (verb, a, b, c) = (next(), next(), next(), next());
+        m.run(verb, a, b, c, &mut None, 1_000)
     }
 
     fn list(m: &mut Menu, id: &str) -> String {
         let mut out = None;
-        m.run("list", id, "", &mut out, 0);
+        m.run("list", id, "", "", &mut out, 0);
         out.unwrap()
     }
 
@@ -1654,10 +1698,38 @@ mod tests {
 
     #[test]
     fn rows_have_ids_that_come_back() {
-        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Outfit(SLOT), Row::Saved, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
+        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Support(0xFF00_0001), Row::Outfit(SLOT), Row::Saved, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
             assert_eq!(Row::from_id(&row.id()), Some(row));
         }
         assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot")), (None, None, None, None, None));
+    }
+
+    #[test]
+    fn a_top_has_its_support_below_it() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        do_it(m, &format!("tab\t{}", m.tabs().len() - 1));
+        assert_eq!(line(m, "s000000c8"), "", "what does not hold the chest has none");
+        breast_support::set(200, Some(0.5));
+        let row = |at: &str, percent: u32, c: &str| format!("r\ts000000c8\t3\tPieces\tBreast Support\t{percent}%\tn\t{c}\t{at}\t0.00000\t1.00000\t0.00000\t0.50000");
+        assert_eq!(line(m, "s000000c8"), row("0.50000", 50, ""));
+        do_it(m, "step\ts000000c8\t1\t1");
+        assert_eq!(line(m, "s000000c8"), row("0.55000", 55, "c"));
+        do_it(m, "step\ts000000c8\t-1\t0");
+        assert_eq!(line(m, "s000000c8"), row("0.54000", 54, "c"));
+        do_it(m, "set\ts000000c8\t7");
+        assert_eq!(line(m, "s000000c8"), row("1.00000", 100, "c"));
+        do_it(m, "set\ts000000c8\tnan");
+        do_it(m, "find\tsupport");
+        assert!(!state(m).contains("Breast Support"));
+        do_it(m, "find\t");
+        do_it(m, "reset\tw000000c8");
+        assert_eq!(line(m, "s000000c8"), "", "not worn");
+        do_it(m, "undo");
+        do_it(m, "reset\ts000000c8");
+        assert_eq!(line(m, "s000000c8"), "");
+        assert!(m.undo.is_empty(), "clothes only");
     }
 
     #[test]

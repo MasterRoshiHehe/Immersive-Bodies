@@ -677,6 +677,11 @@ impl Quat {
     }
 
     #[inline]
+    pub(crate) fn to_arr(self) -> [f32; 4] {
+        [self.x, self.y, self.z, self.w]
+    }
+
+    #[inline]
     pub(crate) fn conj(self) -> Self {
         Self { x: -self.x, y: -self.y, z: -self.z, w: self.w }
     }
@@ -692,7 +697,7 @@ impl Quat {
     }
 
     #[inline]
-    fn from_axis_angle(axis: Vec3, angle: f32) -> Self {
+    pub(crate) fn from_axis_angle(axis: Vec3, angle: f32) -> Self {
         let len = axis.len();
         if len < 1e-6 || angle.abs() < 1e-6 {
             return Self { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };

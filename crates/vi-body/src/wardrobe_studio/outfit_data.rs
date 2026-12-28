@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use body_core::outfits::{self, Look, Piece};
 
 use super::*;
-use crate::hair_makeup::item_def_slot_pub;
+use crate::hair_makeup::{item_def_slot_pub, way_to_wear};
 use crate::wardrobe_naked::{self as clothes, FULL_NAKED_STRIP, WornPiece, is_mask_slot};
 
 /// `*(this)`: the shops' lists. Roots `+0x10` (count `+0x18`), one after the other in 0x28 bytes each: hash `+0`,
@@ -388,7 +388,11 @@ pub(super) fn saved(lead: CharacterSlot) -> Option<Vec<Saved>> {
     }
     let table = [read_safe::<usize>(b + RVA_STORAGE)?, read_safe::<u16>(b + RVA_STORAGE + 8)? as usize];
     let look_of: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(b + RVA_LOOK_OF) };
-    crate::live_preview::locked(b, || saved_at(table, character_hash(lead), |id| look_of(id), item_def_slot_pub))
+    let mut all = crate::live_preview::locked(b, || saved_at(table, character_hash(lead), |id| look_of(id), item_def_slot_pub))?;
+    for p in all.iter_mut().filter_map(|s| s.look.as_mut()).flat_map(|l| &mut l.0) {
+        p.variant = way_to_wear(p.item, p.variant);
+    }
+    Some(all)
 }
 
 fn saved_at(

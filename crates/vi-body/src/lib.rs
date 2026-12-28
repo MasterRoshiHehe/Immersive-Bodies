@@ -49,6 +49,7 @@ mod wardrobe_naked;
 mod wardrobe_studio;
 mod workout;
 mod game_script;
+mod breast_support;
 mod garment_fixes;
 mod sun_exposure;
 mod tan;
@@ -665,6 +666,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         // Per-piece clothing fixes and clip reports (clip-report.asi): files of their own, polled here.
         let root = state::store_root();
         garment_fixes::poll_fixes(now, &root);
+        breast_support::poll(now, &root);
         if let Some(nonce) = garment_fixes::new_request(&root) {
             answer_clip_report(&root, &nonce);
         }
@@ -956,6 +958,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     refit.jacket_room = false;
                     room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
                 }
+                room.support = breast_support::support(&worn);
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 
