@@ -24,6 +24,7 @@ mod face_lips;
 mod face_mesh;
 mod female_skin_table;
 mod hair_makeup;
+mod hand_contact;
 mod jiggle;
 mod mod_settings;
 mod morphs;

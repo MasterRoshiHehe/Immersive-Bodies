@@ -3896,6 +3896,14 @@ pub struct BodyPhysicsConfig {
     pub butt_settling: f32,
     /// Raises or lowers the butt, in millimetres (`-25.0..=25.0`).
     pub butt_height_mm: f32,
+    /// Her own hands push her breasts. `false`: they pass through as before.
+    pub hand_contact: bool,
+    /// Her forearms push too (crossed arms). Only with `hand_contact`.
+    pub forearm_contact: bool,
+    /// Farthest a hand can push a breast, in millimetres (`0.0..=80.0`). Pressed further, the hand goes in.
+    pub hand_push_mm: f32,
+    /// How much a hand sliding over a breast takes it along (`0.0` = slides off, `1.0` = holds it).
+    pub hand_grip: f32,
 }
 
 impl Default for BodyPhysicsConfig {
@@ -3909,6 +3917,10 @@ impl Default for BodyPhysicsConfig {
             butt_softness: 0.5,
             butt_settling: 0.5,
             butt_height_mm: 0.0,
+            hand_contact: true,
+            forearm_contact: true,
+            hand_push_mm: 45.0,
+            hand_grip: 0.35,
         }
     }
 }
@@ -3933,6 +3945,10 @@ impl BodyPhysicsConfig {
             butt_softness: fix(self.butt_softness, 0.0, 1.0, softness),
             butt_settling: fix(self.butt_settling, 0.0, 1.0, settling),
             butt_height_mm: fix(self.butt_height_mm, -25.0, 25.0, d.butt_height_mm),
+            hand_contact: self.hand_contact,
+            forearm_contact: self.forearm_contact,
+            hand_push_mm: fix(self.hand_push_mm, 0.0, 80.0, d.hand_push_mm),
+            hand_grip: fix(self.hand_grip, 0.0, 1.0, d.hand_grip),
         }
     }
 }
@@ -4861,6 +4877,14 @@ mod tests {
             assert_eq!((old.softness, old.butt_softness), (1.0, 1.0));
             assert_eq!((old.settling, old.butt_settling), (0.4158, 0.4158));
         }
+        // A file from before hand contact: hands push, with the default reach and grip.
+        let pre = store.load_physics();
+        assert!(pre.hand_contact && pre.forearm_contact);
+        assert_eq!((pre.hand_push_mm, pre.hand_grip), (45.0, 0.35));
+        fs::write(store.physics_path(), r#"{"hand_contact": false, "hand_push_mm": 500, "hand_grip": -3}"#).unwrap();
+        let hands = store.load_physics();
+        assert!(!hands.hand_contact && hands.forearm_contact);
+        assert_eq!((hands.hand_push_mm, hands.hand_grip), (80.0, 0.0));
         let apart = BodyPhysicsConfig { softness: 0.9, butt_softness: 0.1, settling: 0.2, butt_settling: 0.8, ..Default::default() };
         store.save_physics(&apart).unwrap();
         assert_eq!(store.load_physics(), apart);
