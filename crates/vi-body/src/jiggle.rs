@@ -689,6 +689,12 @@ impl Pose {
         Some(Self { buf, obj: buf + (n + 1) * 0x30, remap: buf + n * 0x60 + 0x30, slots })
     }
 
+    /// The places of all slots in the skeleton's own space as they are in memory, six words each, and how many.
+    pub(crate) fn whole(&self) -> Option<(Vec<u64>, usize)> {
+        let n = self.slots as usize;
+        Some((crate::face_mesh::read_words(self.obj, n * 6)?, n))
+    }
+
     pub(crate) unsafe fn slot(&self, bone: i32) -> Option<usize> {
         if bone < 0 {
             return None;

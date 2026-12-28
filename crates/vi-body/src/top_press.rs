@@ -12,6 +12,7 @@
 
 mod data;
 pub(crate) mod shape;
+pub(crate) mod sits;
 pub(crate) mod skin;
 
 use std::sync::{Arc, Mutex, mpsc};
@@ -22,6 +23,7 @@ use crate::rva;
 use crate::wardrobe_studio::read_safe;
 pub(crate) use shape::Press;
 use shape::{Cell, Cells, Cloth, Field, Mesh, Over, V};
+use sits::{Now, Rest, Ways};
 
 const PIECE_WORDS: usize = 10;
 const MAX_PIECES: u32 = 64;
@@ -108,7 +110,8 @@ fn faces(b: &[u8], points: usize) -> Option<Vec<[u32; 3]>> {
     Some(out)
 }
 
-fn geometry(at: usize, out: &mut Mesh) -> Option<()> {
+/// `names`: of the bones, for what the points hang on.
+fn geometry(at: usize, names: Option<&[u32]>, out: &mut Mesh) -> Option<()> {
     let buffer = pointer(at + 8)?;
     let points = pointer(buffer + 0x18)?;
     let declaration = pointer(buffer + 0x40)?;
@@ -120,6 +123,12 @@ fn geometry(at: usize, out: &mut Mesh) -> Option<()> {
         return None;
     }
     let from = out.points.len() as u32;
+    // A mesh of which one part cannot be read is taken as made.
+    if out.holds.len() == from as usize
+        && let Some(holds) = names.and_then(|n| sits::holds(at, n, count))
+    {
+        out.holds.extend(holds);
+    }
     let faces = faces(&bytes(pointer(list + 0x18)?, len)?, count)?;
     out.points.extend(positions(&bytes(points, HEADER)?, &read_words(points + HEADER, count)?)?);
     out.faces.extend(faces.into_iter().map(|f| f.map(|i| i + from)));
@@ -135,16 +144,19 @@ fn drawable(at: usize) -> Option<Mesh> {
     for i in 0..usize::from(models) {
         let model = pointer(first + 8 * i)?;
         let (list, n) = (pointer(model + 8)?, read_safe::<u16>(model + 0x36).filter(|&n| n > 0 && n <= 256)?);
+        let names = sits::names(model);
         for k in 0..usize::from(n) {
-            geometry(pointer(list + 8 * k)?, &mut out)?;
+            geometry(pointer(list + 8 * k)?, names.as_deref(), &mut out)?;
         }
     }
     (!out.faces.is_empty()).then_some(out)
 }
 
-fn mesh_of(piece: &Piece) -> Option<Mesh> {
+/// The mesh of a piece, and the drawable it is from.
+fn mesh_of(piece: &Piece) -> Option<(Mesh, usize)> {
+    let read = |at: usize| Some((drawable(at)?, at));
     DRAWABLES.iter().map(|&w| piece[w] as usize).filter(|&w| plain(w)).find_map(|word| {
-        drawable(word).or_else(|| (0..REACH).step_by(8).filter_map(|o| pointer(word + o)).find_map(drawable))
+        read(word).or_else(|| (0..REACH).step_by(8).filter_map(|o| pointer(word + o)).find_map(read))
     })
 }
 
@@ -166,25 +178,45 @@ struct Found {
     /// Words of the pieces that are her skin.
     skin: Vec<u64>,
     /// The meshes of hers alone, with what lies over each of their places.
-    own: Vec<(Arc<skin::Level>, Vec<Cell>)>,
+    own: Vec<skin::OnHer>,
     /// How many others show the same skin: none should, but her shape does not wait for them.
     others: usize,
+    /// Where her bones were for this, and how many of the tops were taken as they sit on her.
+    now: Option<Now>,
+    sitting: usize,
     took_ms: f32,
 }
 
-/// `before`: what was found the last time. `hers`: she and her stand-in.
-fn find(pieces: &[Piece], before: Option<&Found>, hers: &[usize], people: &[usize]) -> Found {
+/// `body`: her bones now and as made. `before`: what was found the last time. `hers`: she and her stand-in.
+fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, hers: &[usize], people: &[usize]) -> Found {
     let start = std::time::Instant::now();
     let (mut out, mut tops) = (Found::default(), Vec::new());
+    let mut own = skin::known();
+    let points: Vec<usize> = own.iter().map(|l| l.points).collect();
+    own.extend(skin::levels(pieces, &points));
+    let ways = body.as_ref().map(|(now, rest)| Ways::new(now, rest, &[]));
+    let skin = ways.as_ref().and_then(|w| sits::Skin::new(own.iter().find(|l| l.middle)?, w));
     for piece in pieces {
         if is_own_skin(piece) {
             out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0));
             continue;
         }
-        match mesh_of(piece).as_ref().map(shape::look) {
-            None => out.unread += 1,
-            Some((Over::Skin, _)) => out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0)),
-            Some((_, cloth)) => tops.extend(cloth),
+        let Some((made, at)) = mesh_of(piece) else {
+            out.unread += 1;
+            continue;
+        };
+        let sits = || {
+            let (now, rest) = body.as_ref()?;
+            sits::sits(&made, &Ways::new(now, rest, &sits::brought(at)), skin.as_ref()?)
+        };
+        match shape::look(&made) {
+            (Over::Skin, _) => out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0)),
+            (_, None) => {}
+            (_, Some(cloth)) => {
+                let sits = sits().and_then(|m| shape::look(&m).1);
+                out.sitting += usize::from(sits.is_some());
+                tops.push(sits.unwrap_or(cloth));
+            }
         }
     }
     out.tops = tops.len();
@@ -192,17 +224,20 @@ fn find(pieces: &[Piece], before: Option<&Found>, hers: &[usize], people: &[usiz
     out.cloth = Arc::new(tops);
     if let Some(b) = before.filter(|b| b.tops == out.tops && b.unread == 0) {
         // The same outfit again: the first reading stays.
+        let same_body = match (&b.now, &body) { (Some(a), Some((b, _))) => a.same_body(b), (None, None) => true, _ => false };
         if let (Some(old), Some(new)) = (&b.cells, &out.cells)
+            && same_body
             && shape::alike(old, new)
         {
-            (out.cells, out.cloth) = (b.cells, b.cloth.clone());
+            (out.cells, out.cloth, out.now) = (b.cells, b.cloth.clone(), b.now.clone());
         }
     }
     out.patch = Arc::new(shape::cells_at(&out.cloth, shape::patch()));
-    let mut own = skin::known();
-    let points: Vec<usize> = own.iter().map(|l| l.points).collect();
-    own.extend(skin::levels(pieces, &points));
-    out.own = own.into_iter().map(|l| (l.clone(), shape::cells_at(&out.cloth, &l.places))).collect();
+    out.now = out.now.or(body.map(|b| b.0));
+    out.own = own.into_iter().map(|l| {
+        let bends = ways.as_ref().and_then(|w| sits::bends(&l, w)).unwrap_or_default();
+        (l.clone(), shape::cells_at(&out.cloth, &l.places), Arc::new(bends))
+    }).collect();
     out.others = others_with(&out.skin, hers, people);
     out.took_ms = start.elapsed().as_secs_f32() * 1e3;
     out
@@ -228,7 +263,17 @@ struct Watch {
     field: Option<Field>,
     looked: u64,
     seen: u64,
+    /// Her skeleton, its bones as made and their numbers, and where they were in the last looks at her.
+    skel: usize,
+    rest: Arc<Rest>,
+    bones: Vec<(u32, i32)>,
+    looks: Vec<Now>,
+    /// Looks in a row at which her breasts were of another size than in what was found.
+    other: usize,
 }
+
+/// So many looks at her bones are taken together.
+const LOOKS: usize = 8;
 
 /// An outfit is being read: a menu asks again in the next frame.
 pub(crate) fn is_reading() -> bool {
@@ -259,7 +304,9 @@ pub(crate) fn tick(ped: usize, now: u64, tight: f32, size: f32, people: &[usize]
     let mut read = false;
     if now.saturating_sub(w.looked) >= LOOK_MS || crate::jiggle::at_once() {
         w.looked = now;
-        read = w.step(now, pieces(ped), &hers, people);
+        let worn = pieces(ped);
+        w.look(now, crate::rva::entity_skeleton(ped), &worn);
+        read = w.step(now, worn, &hers, people);
     }
     // Her stand-in came or left: the skin follows the other one's outfit now.
     read |= seen && w.found.is_some() && skin::whose().is_some_and(|p| p != ped);
@@ -277,6 +324,35 @@ pub(crate) fn tick(ped: usize, now: u64, tight: f32, size: f32, people: &[usize]
 }
 
 impl Watch {
+    /// Script thread: where her bones are now. With breasts of another size her clothes sit elsewhere, and are read again.
+    fn look(&mut self, now: u64, skel: Option<usize>, worn: &[Piece]) {
+        let Some(skel) = skel else { return };
+        if skel != self.skel || self.rest.0.is_empty() {
+            (self.skel, self.rest) = (skel, Arc::new(Rest::read(skel).unwrap_or_default()));
+            (self.bones, self.looks) = (Vec::new(), Vec::new());
+        }
+        // Clothes bring bones along.
+        if self.bones.is_empty() || (!worn.is_empty() && worn != self.worn) {
+            (self.bones, self.looks) = (crate::pose_dump::bones(skel), Vec::new());
+        }
+        let Some(look) = Now::read(skel, self.bones.iter().copied()) else { return };
+        if self.looks.last().is_some_and(|l| !l.same_body(&look)) {
+            self.looks.clear();
+        }
+        if self.found.as_ref().and_then(|f| f.now.as_ref()).is_some_and(|f| !f.same_body(&look)) {
+            self.other += 1;
+        } else {
+            self.other = 0;
+        }
+        self.looks.push(look);
+        if self.looks.len() > LOOKS {
+            self.looks.remove(0);
+        }
+        if self.other >= 2 && self.job.is_none() && self.reads > 0 {
+            (self.since, self.reads, self.other) = (now, 0, 0);
+        }
+    }
+
     /// `true` when an outfit was read.
     fn step(&mut self, now: u64, worn: Vec<Piece>, hers: &[usize], people: &[usize]) -> bool {
         // What she wears can read as nothing for a moment while it changes.
@@ -293,11 +369,12 @@ impl Watch {
                     let same = self.found.as_ref().is_some_and(|f| f.cells == found.cells && f.skin == found.skin && f.own.len() == found.own.len());
                     if !same || self.reads == 1 {
                         tracing::info!(
-                            "vi_body [top press]: {} of {} pieces lie over the breasts ({} unread), {} of 130 points covered, read in {:.0} ms; \
+                            "vi_body [top press]: {} of {} pieces lie over the breasts ({} unread, {} taken as they sit on her), {} of 130 points covered, read in {:.0} ms; \
                              {} meshes of her own body, her skin mesh is worn by {} of {} others around",
                             found.tops,
                             self.worn.len(),
                             found.unread,
+                            found.sitting,
                             found.cells.map_or(0, |c| c.iter().flatten().filter(|c| c.height.is_some()).count()),
                             found.took_ms,
                             found.own.len(),
@@ -322,7 +399,8 @@ impl Watch {
             self.reads += 1;
             let (tx, rx) = mpsc::channel();
             let (worn, before, hers, people) = (self.worn.clone(), self.found.clone(), hers.to_vec(), people.to_vec());
-            let job = move || tx.send(find(&worn, before.as_ref(), &hers, &people));
+            let (body, rest) = (Now::middle(&self.looks), self.rest.clone());
+            let job = move || tx.send(find(&worn, body.map(|b| (b, &*rest)), before.as_ref(), &hers, &people));
             let started = std::thread::Builder::new().name("vi_body top press".into()).spawn(job);
             self.job = started.is_ok().then_some(rx);
         }
@@ -460,7 +538,7 @@ mod tests {
     fn shell(off: f32, top: f32) -> Mesh {
         let points = SKIN.iter().map(|(p, n)| [0, 1, 2].map(|k| p[k] + n[k] * off)).collect::<Vec<V>>();
         let low = |f: &&[u16; 3]| f.iter().all(|&i| SKIN[i as usize].0[2] < top);
-        Mesh { faces: SKIN_FACES.iter().filter(low).map(|f| f.map(u32::from)).collect(), points }
+        Mesh { faces: SKIN_FACES.iter().filter(low).map(|f| f.map(u32::from)).collect(), points, ..Mesh::default() }
     }
 
     fn middle() -> f32 {
@@ -481,7 +559,7 @@ mod tests {
         m.put(record + 0x88, at);
         let mut piece = [0u64; PIECE_WORDS];
         piece[0] = record as u64;
-        assert_eq!(mesh_of(&piece).map(|m| m.faces.len()), Some(made.faces.len()));
+        assert_eq!(mesh_of(&piece).map(|m| m.0.faces.len()), Some(made.faces.len()));
         piece[0] = m.block(REACH) as u64;
         assert!(mesh_of(&piece).is_none() && mesh_of(&[0; PIECE_WORDS]).is_none() && mesh_of(&[7; PIECE_WORDS]).is_none());
     }
@@ -508,6 +586,67 @@ mod tests {
         skirt.points.iter_mut().for_each(|p| p[2] -= 0.4);
         assert_eq!(shape::cells(&skirt), Over::Nothing);
         assert_eq!(Field::solve(&c, 0.0, 1.8).press(1.8), Press::default());
+    }
+
+    #[test]
+    fn the_roll_goes_on_past_a_strap_and_a_turned_in_rim_is_no_cloth() {
+        let (low, tight, size) = (shell(0.003, middle()), 2.0, 2.0);
+        let over = |z: f32| SKIN.iter().filter(|p| p.0[0] > 0.0).min_by(|a, b| {
+            let far = |p: &(V, V)| (p.0[0] - 0.09).abs() + (p.0[2] - z).abs();
+            far(a).total_cmp(&far(b))
+        }).unwrap();
+        // How far the skin comes out 2 cm over the edge.
+        let at = over(middle() + 0.02);
+        let way = |mesh: &Mesh| {
+            let cloth = shape::look(mesh).1.expect("cloth");
+            let mut field = Field::solve(&cloth.cells, tight, size);
+            let cloth = [cloth];
+            field.swell(&shape::cells_at(&cloth, shape::patch()));
+            let cell = shape::cells_at(&cloth, &[*at])[0];
+            (field.at(shape::held(at.0).expect("her breast"), cell), cell.line)
+        };
+        let (plain, none) = way(&low);
+        assert!(plain > 0.003 && none == 0.0, "{plain} {none}");
+
+        // A strap of 8 mm straight up over that place.
+        let mut strap = low.clone();
+        let first = strap.points.len() as u32;
+        for i in 0..20 {
+            let up = i as f32 * 0.004 - 0.02;
+            // Along the skin there, 3 mm over it.
+            let n = at.1;
+            let along = [0.0, -n[2], n[1]];
+            let side = [1.0, 0.0, -n[0] / n[2].abs().max(0.2) * n[2].signum()];
+            for s in [-0.004f32, 0.004] {
+                strap.points.push(std::array::from_fn(|k| at.0[k] + n[k] * 0.003 + along[k] * up * n[1].signum() + side[k] * s * f32::from(k == 0)));
+            }
+            if i > 0 {
+                let b = first + 2 * i;
+                strap.faces.extend([[b - 2, b - 1, b], [b - 1, b + 1, b]]);
+            }
+        }
+        let (under, line) = way(&strap);
+        assert!(line > 0.5, "the strap lies there: {line}");
+        assert!(under > plain * 0.5, "{under} under the strap, {plain} without it");
+
+        // The rim of a cup turns in towards her, 3 cm deep.
+        let mut rim = low.clone();
+        let mut ends = std::collections::HashMap::new();
+        for f in &low.faces {
+            for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
+                *ends.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        for (&(a, b), _) in ends.iter().filter(|(_, n)| **n == 1) {
+            let first = rim.points.len() as u32;
+            for i in [a, b] {
+                let (p, n) = SKIN[i as usize];
+                rim.points.push(std::array::from_fn(|k| p[k] - n[k] * 0.03));
+            }
+            rim.faces.extend([[a, b, first], [b, first + 1, first]]);
+        }
+        let (with, _) = way(&rim);
+        assert!((with - plain).abs() < 0.002, "{with} {plain}");
     }
 
     #[test]

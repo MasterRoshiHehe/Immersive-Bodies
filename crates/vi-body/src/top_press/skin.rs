@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::shape::{self, Cell, Field, Held, V, ease, rolls};
+use super::shape::{self, Cell, Field, Held, V, ease};
 use super::{DRAWABLES, HEADER, Piece, REACH};
 use crate::cloth_marks::pointer;
 use crate::face_mesh::{self, QUIET_MS, Renderer, plain, read_words, switch_busy, write_words};
@@ -40,10 +40,16 @@ const LEAN: f32 = 0.10;
 const LEANS: f32 = 0.040;
 /// This much of the roll is not there where the skin faces sideways.
 const AT_THE_SIDE: f32 = 0.7;
+const UNDERNEATH: f32 = 0.8;
+/// Skin that can come out beside a cup can be pressed in there too, by this share.
+const SOFT_BESIDE: f32 = 0.6;
 /// How far the bulge is evened out.
 const EVEN: f32 = 0.020;
 /// Points of one breast area in one mesh.
 const MOST: usize = 8_192;
+
+/// A mesh of hers, what lies over each of its places, and [`super::sits::bends`] of it.
+pub type OnHer = (Arc<Level>, Vec<Cell>, Arc<Vec<[V; 3]>>);
 
 /// Which mesh her piece gets in place of `model`. `None`: leave it.
 pub fn own_model(model: u64) -> Option<u64> {
@@ -239,7 +245,7 @@ pub struct Level {
     /// End of what is shown to the renderer after a write.
     len: usize,
     /// The middle drawable's nearest level: the one ogc-cloth reads.
-    middle: bool,
+    pub middle: bool,
     packing: Packing,
     /// The moving part of the buffer: from the first to the last point near a breast.
     first: usize,
@@ -250,6 +256,10 @@ pub struct Level {
     slopes: Option<(usize, Run)>,
     /// Points near the breasts, those in one place together. `spots`: the points of `own` in each place.
     pub places: Vec<(V, V)>,
+    /// The places of her skin near the breasts and further around, with the bones they hang on. Only in the middle one.
+    pub hang: Option<Vec<(V, super::sits::Hold)>>,
+    /// The bones that each of `places` hangs on.
+    pub holds: Option<Vec<super::sits::Hold>>,
     held: Vec<Held>,
     spots: Vec<Vec<u32>>,
     /// Faces that move, as numbers of places, and of points that never move after them.
@@ -258,13 +268,13 @@ pub struct Level {
     neighbours: Vec<Vec<u32>>,
     /// Rounds of evening out that reach [`EVEN`] in this mesh, and the way out of each place, evened out alike: a bulge
     /// of some centimetres would make a wrinkle of every bump of the skin.
-    rounds: usize,
+    pub rounds: usize,
     out: Vec<V>,
 }
 
 impl Level {
     /// `None`: not a mesh of hers, or nothing of it is near the breasts.
-    fn read(word: usize, geometry: usize, middle: bool) -> Option<Level> {
+    fn read(word: usize, (model, geometry): (usize, usize), middle: bool) -> Option<Level> {
         let buffer = pointer(geometry + 8)?;
         let points = pointer(buffer + 0x18)?;
         let declaration = pointer(buffer + 0x40)?;
@@ -287,7 +297,7 @@ impl Level {
         let slopes = stream(33, 16, 0x2).map(|at| (4, at)).or_else(|| stream(33, 8, 0xA).map(|at| (2, at)));
         let packing = Packing::read(points)?;
         let mut mesh = shape::Mesh::default();
-        super::geometry(geometry, &mut mesh)?;
+        super::geometry(geometry, None, &mut mesh)?;
         let words = read_words(points + HEADER, count)?;
 
         // Points in one place are one: textures have seams, the skin has none.
@@ -365,8 +375,19 @@ impl Level {
         }
         let mut spots = vec![Vec::new(); moving];
         mine.iter().for_each(|&i| spots[number[of[i] as usize] as usize].push((i - first) as u32));
+        let all = super::sits::names(model).and_then(|names| super::sits::holds(geometry, &names, count));
+        let holds = all.as_ref().map(|h| spots.iter().map(|s| h[first + s[0] as usize]).collect());
+        let hang = all.filter(|_| middle).map(|h| {
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            places.iter().for_each(|p| (0..3).for_each(|k| (lo[k], hi[k]) = (lo[k].min(p.0[k] - super::sits::WIDER), hi[k].max(p.0[k] + super::sits::WIDER))));
+            let mut seen = vec![false; at.len()];
+            (0..count).filter(|&i| {
+                let (o, p) = (of[i] as usize, at[of[i] as usize]);
+                (0..3).all(|k| (lo[k]..hi[k]).contains(&p[k])) && !std::mem::replace(&mut seen[o], true)
+            }).map(|i| (at[of[i] as usize], h[i])).collect()
+        });
         let run = |from: usize| Some(Run { at: from + 4 * first, own: read_u32(points + from + 4 * first, last + 1 - first)? });
-        Some(Level {
+        let mut level = Level {
             word,
             geometry,
             points,
@@ -383,6 +404,8 @@ impl Level {
                 Some((n, Run { at, own: read_u32(points + at, n * (last + 1 - first))? }))
             }),
             places,
+            hang,
+            holds,
             held,
             spots,
             faces,
@@ -390,11 +413,18 @@ impl Level {
             neighbours,
             rounds,
             out,
-        })
+        };
+        // How much the skin gives is known at 130 points only, and jumps between them.
+        let mut gives: Vec<f32> = level.held.iter().map(|h| h.gives.max(h.swells * SOFT_BESIDE)).collect();
+        let mut swells: Vec<f32> = level.held.iter().map(|h| h.swells).collect();
+        level.even(&mut gives, level.rounds * 2, |_, v| v);
+        level.even(&mut swells, level.rounds, |_, v| v);
+        level.held.iter_mut().zip(gives.iter().zip(&swells)).for_each(|(h, (g, s))| (h.gives, h.swells) = (*g, *s));
+        Some(level)
     }
 
     /// Every place takes on some of what the places around it have, this many times over.
-    fn even(&self, of: &mut [f32], rounds: usize, limit: impl Fn(usize, f32) -> f32) {
+    pub fn even(&self, of: &mut [f32], rounds: usize, limit: impl Fn(usize, f32) -> f32) {
         let mut old = of.to_vec();
         for _ in 0..rounds {
             for (i, near) in self.neighbours.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
@@ -405,17 +435,26 @@ impl Level {
         }
     }
 
-    /// Which way each place goes for this field.
-    fn ways(&self, field: &Field, cells: &[Cell]) -> Vec<V> {
+    /// Which way each place goes for this field. `bends`: of [`super::sits::bends`], or nothing.
+    fn ways(&self, field: &Field, cells: &[Cell], bends: &[[V; 3]]) -> Vec<V> {
         let n = cells.len();
         let hold: Vec<f32> = self.held.iter().map(|h| (h.gives.max(h.swells) * 2.0).min(1.0)).collect();
-        // How high the roll is changes slowly along the edge.
-        let mut roll: Vec<f32> = (0..n).map(|i| field.roll(self.held[i], cells[i]) * front(self.out[i])).collect();
+        // How high the edge stands and how high the roll is changes slowly along the edge.
+        let mut edge: Vec<f32> = cells.iter().map(|c| field.edge(*c)).collect();
+        self.even(&mut edge, self.rounds * 2, |_, v| v);
+        let mut roll: Vec<f32> = (0..n).map(|i| field.roll(self.held[i], cells[i]) * front((self.places[i].0, self.out[i]))).collect();
         self.even(&mut roll, self.rounds * 2, |_, v| v);
-        let mut way: Vec<f32> = (0..n).map(|i| field.level(self.held[i], cells[i]) + if cells[i].height.is_none() { roll[i] * rolls(cells[i].edge, roll[i]) } else { 0.0 }).collect();
-        // The edge of the cloth runs between the points of the mesh, so what follows it point by point is jagged. The
-        // skin is evened out across the edge, and only has to stay under the cloth where there is cloth.
-        self.even(&mut way, self.rounds, |i, v| cells[i].height.map_or(v, |h| v.min(field.under(h))));
+        let mut lower: Vec<f32> = cells.iter().map(|c| shape::lower(*c)).collect();
+        self.even(&mut lower, self.rounds * 2, |_, v| v);
+        let most = |i: usize, way: f32| cells[i].height.map_or(way, |h| way.min(field.under(cells[i], h, edge[i])));
+        let mut way: Vec<f32> = (0..n).map(|i| most(i, field.level(self.held[i], cells[i], edge[i], roll[i], lower[i]))).collect();
+        // Deep under the cloth she is smooth, whatever the cloth does. Not near the edge: points at uneven ways from each
+        // other would make folds of the lip there.
+        let raw = way.clone();
+        self.even(&mut way, self.rounds, |i, v| {
+            let inside = if cells[i].height.is_some() { ease((cells[i].edge - 0.006) / 0.012) } else { 0.0 };
+            raw[i] + (v - raw[i]) * inside
+        });
         // It leans over the edge, the most where it is steep.
         let mut over: [Vec<f32>; 3] = std::array::from_fn(|c| (0..n).map(|i| {
             let edge = cells[i].edge;
@@ -423,7 +462,11 @@ impl Level {
         }).collect());
         over.iter_mut().for_each(|o| self.even(o, self.rounds, |_, v| v));
         // And it fades out where the skin has nothing to give.
-        (0..n).map(|i| std::array::from_fn(|c| (over[c][i] + self.out[i][c] * way[i]) * hold[i])).collect()
+        (0..n).map(|i| {
+            let shown: V = std::array::from_fn(|c| over[c][i] + self.out[i][c] * way[i]);
+            let made = bends.get(i).map_or(shown, |b| std::array::from_fn(|c| b[0][c] * shown[0] + b[1][c] * shown[1] + b[2][c] * shown[2]));
+            made.map(|v| v * hold[i])
+        }).collect()
     }
 
     /// The words of the moving part when every place has gone its way.
@@ -463,11 +506,26 @@ impl Level {
                 }
             }
         }
+        // Where the edge of a top crosses her faces aslant they fold a little, and the light would show every fold.
+        let mut bent: Vec<[f32; 12]> = facing.iter().zip(&before).zip(&drawn).map(|((new, old), (rows, area))| {
+            let turn = sub(unit(*new), unit(*old));
+            std::array::from_fn(|k| if k < 3 { turn[k] } else { rows[(k - 3) / 3][k % 3] / area.max(1e-12) })
+        }).collect();
+        let mut was = bent.clone();
+        for _ in 0..(self.rounds / 5).max(1) {
+            std::mem::swap(&mut bent, &mut was);
+            for ((b, w), near) in bent.iter_mut().zip(&was).zip(&self.neighbours) {
+                let mut sum = [0.0f32; 12];
+                near.iter().for_each(|&k| sum.iter_mut().zip(&was[k as usize]).for_each(|(s, v)| *s += v));
+                let share = 0.5 / near.len().max(1) as f32;
+                *b = if near.is_empty() { *w } else { std::array::from_fn(|k| w[k] * 0.5 + sum[k] * share) };
+            }
+        }
         for (i, spots) in self.spots.iter().enumerate() {
-            let turn = sub(unit(facing[i]), unit(before[i]));
-            let (rows, area) = drawn[i];
-            let to = |t: V| -> V { std::array::from_fn(|k| t[k] + dot(rows[k], t) / area.max(1e-12)) };
-            let still = rows.iter().flatten().all(|v| v.abs() < 1e-4 * area);
+            let turn: V = std::array::from_fn(|k| bent[i][k]);
+            let rows: [V; 3] = std::array::from_fn(|r| std::array::from_fn(|c| bent[i][3 + 3 * r + c]));
+            let to = |t: V| -> V { std::array::from_fn(|k| t[k] + dot(rows[k], t)) };
+            let still = rows.iter().flatten().all(|v| v.abs() < 1e-4);
             for &s in spots {
                 let s = s as usize;
                 if way[i] != [0.0; 3] {
@@ -555,20 +613,20 @@ pub fn levels(worn: &[Piece], known: &[usize]) -> Vec<Arc<Level>> {
                 continue;
             }
             let found = geometries(word).or_else(|| (0..REACH).step_by(8).filter_map(|o| pointer(word + o)).find_map(geometries));
-            for (level, geometry) in found.unwrap_or_default() {
+            for (level, model, geometry) in found.unwrap_or_default() {
                 let points = pointer(geometry + 8).and_then(|b| pointer(b + 0x18)).unwrap_or(0);
                 if known.contains(&points) || out.iter().any(|l| l.points == points) {
                     continue;
                 }
-                out.extend(Level::read(word, geometry, w == 3 && level == 0).map(Arc::new));
+                out.extend(Level::read(word, (model, geometry), w == 3 && level == 0).map(Arc::new));
             }
         }
     }
     out
 }
 
-/// Every geometry of the drawable at `at`, with its level of detail.
-fn geometries(at: usize) -> Option<Vec<(usize, usize)>> {
+/// Every geometry of the drawable at `at`, with its level of detail and its model.
+fn geometries(at: usize) -> Option<Vec<(usize, usize, usize)>> {
     let mut out = Vec::new();
     for (level, o) in LEVELS.iter().enumerate() {
         let Some(list) = pointer(at + o) else { continue };
@@ -578,7 +636,7 @@ fn geometries(at: usize) -> Option<Vec<(usize, usize)>> {
             let model = pointer(first + 8 * i)?;
             let (list, n) = (pointer(model + 8)?, read_safe::<u16>(model + 0x36).filter(|&n| n > 0 && n <= 256)?);
             for k in 0..usize::from(n) {
-                out.push((level, pointer(list + 8 * k)?));
+                out.push((level, model, pointer(list + 8 * k)?));
             }
         }
     }
@@ -589,6 +647,7 @@ fn geometries(at: usize) -> Option<Vec<(usize, usize)>> {
 struct Shown {
     level: Arc<Level>,
     cells: Vec<Cell>,
+    bends: Arc<Vec<[V; 3]>>,
     from: Vec<V>,
     now: Vec<V>,
     goal: Vec<V>,
@@ -604,7 +663,7 @@ struct Shown {
 impl Shown {
     fn aim(&mut self, field: Option<&Field>, now: u64) {
         let goal = match field {
-            Some(f) if self.cells.len() == self.level.places.len() => self.level.ways(f, &self.cells),
+            Some(f) if self.cells.len() == self.level.places.len() => self.level.ways(f, &self.cells, &self.bends),
             _ => vec![[0.0; 3]; self.level.places.len()],
         };
         if goal.iter().zip(&self.goal).any(|(a, b)| sub(*a, *b).iter().any(|d| d.abs() > 2e-5)) {
@@ -643,7 +702,7 @@ pub fn known() -> Vec<Arc<Level>> {
 }
 
 /// Script thread: an outfit was read. `found`: meshes of hers with what lies over each of their places.
-pub fn wear(ped: usize, worn: &[Piece], found: Vec<(Arc<Level>, Vec<Cell>)>, field: Option<&Field>, now: u64) {
+pub fn wear(ped: usize, worn: &[Piece], found: Vec<OnHer>, field: Option<&Field>, now: u64) {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() && found.is_empty() {
         return;
@@ -674,16 +733,18 @@ pub fn tick(now: u64) {
 }
 
 /// There is less to press out at the side of a breast than in front: 1 where the skin faces forward, less to the side.
-fn front(out: V) -> f32 {
-    1.0 - AT_THE_SIDE * ease((out[0].abs() - 0.3) / 0.45)
+/// Between the breasts there is no room at all: big ones touch. And skin that faces down lies on the ribs.
+fn front((at, out): (V, V)) -> f32 {
+    let inner = out[0] * at[0].signum() < 0.0;
+    (1.0 - if inner { 1.0 } else { AT_THE_SIDE } * ease((out[0].abs() - 0.3) / 0.45)) * (1.0 - UNDERNEATH * ease((-out[2] - 0.1) / 0.5))
 }
 
 impl State {
-    fn wear(&mut self, ped: usize, worn: &[Piece], found: Vec<(Arc<Level>, Vec<Cell>)>, field: Option<&Field>, now: u64) {
+    fn wear(&mut self, ped: usize, worn: &[Piece], found: Vec<OnHer>, field: Option<&Field>, now: u64) {
         (self.ped, self.worn) = (ped, worn.to_vec());
-        for (level, cells) in found {
+        for (level, cells, bends) in found {
             if let Some(s) = self.shown.iter_mut().find(|s| s.level.points == level.points) {
-                s.cells = cells;
+                (s.cells, s.bends) = (cells, bends);
                 continue;
             }
             let fresh = self.fresh.entry(level.count).or_insert_with(|| level.own.clone());
@@ -701,7 +762,7 @@ impl State {
             let still = vec![[0.0; 3]; level.places.len()];
             let left = level.own.clone();
             self.shown.push(Shown {
-                level, cells, from: still.clone(), now: still.clone(), goal: still, left, started: now, moving: false, unseen: false, again: AGAIN_MS.len(),
+                level, cells, bends, from: still.clone(), now: still.clone(), goal: still, left, started: now, moving: false, unseen: false, again: AGAIN_MS.len(),
             });
         }
         self.shown.iter_mut().for_each(|m| m.aim(field, now));
@@ -924,6 +985,61 @@ mod tests {
         (at..at + size).step_by(16).find(|&o| pointer(o + LEVELS[0]).is_some() && geometries(o).is_some()).expect("a drawable")
     }
 
+    /// Her bones as made and in a pose, from a file of tools/posebin.py.
+    fn pose(file: &str) -> (super::super::sits::Rest, super::super::sits::Now) {
+        use super::super::sits::{Now, Place, Rest};
+        let (mut rest, mut now) = (Rest::default(), Now::default());
+        for b in std::fs::read(file).unwrap().chunks_exact(100) {
+            let v: Vec<f32> = b[4..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let place = |o: usize| Place(std::array::from_fn(|c| std::array::from_fn(|k| v[o + 3 * c + k])));
+            let tag = u32::from_le_bytes(b[..4].try_into().unwrap());
+            if v[0].is_finite() { rest.0.insert(tag, place(0)); }
+            now.0.insert(tag, place(12));
+        }
+        (rest, now)
+    }
+
+    /// With TOP_PRESS_POSE (her bones as made and in a pose, tools/posebin.py), TOP_PRESS_RAW (garments as the game has
+    /// them: `file;size word`, one a line) and TOP_PRESS_SITS (the same worked out by tools/pull.py on her finest mesh): both
+    /// must agree, but for what the coarser mesh here leaves out.
+    #[test]
+    fn clothes_sit_where_the_pose_puts_them() {
+        use super::super::sits::{self, Skin, Ways};
+        let var = |n: &str| std::env::var(n).ok();
+        let (Some(dir), Some(pose), Some(raw), Some(sat)) = (var("TOP_PRESS_BODY"), var("TOP_PRESS_POSE"), var("TOP_PRESS_RAW"), var("TOP_PRESS_SITS")) else { return };
+        let (rest, now) = self::pose(&pose);
+        let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
+        let levels = levels(&[own], &[]);
+        let level = levels.iter().find(|l| l.middle).unwrap();
+        let skin = Skin::new(level, &Ways::new(&now, &rest, &[])).unwrap();
+        let mut wrong = 0;
+        for line in std::fs::read_to_string(raw).unwrap().lines() {
+            let (file, size) = line.split_once(';').unwrap();
+            let name = file.rsplit('/').next().unwrap().trim_end_matches(".zdd");
+            let mut b = vec![0u8; 16];
+            b[8..12].copy_from_slice(&size.parse::<u32>().unwrap().to_le_bytes());
+            b.extend(std::fs::read(file).unwrap());
+            let (made, at) = super::super::mesh_of(&piece([0, load(&b), 0])).unwrap();
+            let start = std::time::Instant::now();
+            let ours = sits::sits(&made, &Ways::new(&now, &rest, &sits::brought(at)), &skin).expect(name);
+            let took = start.elapsed().as_secs_f32() * 1e3;
+            let theirs = garment(&std::fs::read(format!("{sat}/{name}")).unwrap());
+            assert_eq!(ours.points.len(), theirs.points.len(), "{name}");
+            if let Some(to) = var("TOP_PRESS_OUT") {
+                let words = [ours.points.len() as u32, ours.faces.len() as u32].into_iter()
+                    .chain(ours.points.iter().flatten().map(|v| v.to_bits())).chain(ours.faces.iter().flatten().copied());
+                std::fs::write(format!("{to}/{name}"), words.flat_map(u32::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+            }
+            let mut off: Vec<f32> = (0..ours.points.len()).filter(|&i| ours.points[i] != made.points[i] && (0.2..0.4).contains(&made.points[i][2]) && made.points[i][1] < -0.03 && made.points[i][0].abs() < 0.15)
+                .map(|i| { let d = sub(ours.points[i], theirs.points[i]); dot(d, d).sqrt() * 1e3 }).collect();
+            off.sort_by(f32::total_cmp);
+            let at = |q: f32| off.get((off.len() as f32 * q) as usize).copied().unwrap_or(0.0);
+            println!("SITS {name}: {} points, off by {:.1} mm, 90 % {:.1}, 98 % {:.1}, {took:.0} ms", off.len(), at(0.5), at(0.9), at(0.98));
+            wrong += usize::from(at(0.5) > 5.0 || at(0.9) > 17.0);
+        }
+        assert_eq!(wrong, 0);
+    }
+
     /// A garment: number of points, number of faces, points, faces.
     fn garment(b: &[u8]) -> Mesh {
         let word = |i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
@@ -931,6 +1047,7 @@ mod tests {
         Mesh {
             points: (0..n).map(|i| std::array::from_fn(|k| f32::from_bits(word(2 + 3 * i + k)))).collect(),
             faces: (0..word(1) as usize).map(|i| std::array::from_fn(|k| word(2 + 3 * n + 3 * i + k))).collect(),
+            ..Mesh::default()
         }
     }
 
@@ -950,10 +1067,16 @@ mod tests {
         let body = |f: usize| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap());
         // Middle, near, far, as in a piece.
         let own = piece([body(0), body(1), body(2)]);
+        let ways = std::env::var("TOP_PRESS_POSE").ok().map(|f| { let (rest, now) = pose(&f); super::super::sits::Ways::new(&now, &rest, &[]) });
+        let bends = |l: &Level| ways.as_ref().and_then(|w| super::super::sits::bends(l, w)).unwrap_or_default();
         let mut base = vec![0u64; 8];
         (0..8).for_each(|i| base[i] = 1);
         for top in tops.split(';') {
-            let made = garment(&std::fs::read(top).unwrap());
+            let mut made = garment(&std::fs::read(top).unwrap());
+            // TOP_PRESS_SITS: the same garments as they lie on her in a pose (tools/pull.py).
+            if let Ok(dir) = std::env::var("TOP_PRESS_SITS") {
+                made = made.sits(garment(&std::fs::read(format!("{dir}/{}", top.rsplit('/').next().unwrap())).unwrap()).points);
+            }
             let Some(cloth) = shape::look(&made).1 else { println!("{top}: not over the breasts"); continue };
             let cloth = [cloth];
             let tight = std::env::var("TOP_PRESS_TIGHT").ok().and_then(|t| t.parse().ok()).unwrap_or(1.0);
@@ -968,7 +1091,7 @@ mod tests {
             let mut line = String::new();
             for l in &levels {
                 let cells = shape::cells_at(&cloth, &l.places);
-                let way = l.ways(&field, &cells);
+                let way = l.ways(&field, &cells, &bends(l));
                 let t = std::time::Instant::now();
                 let words = l.shaped(&way);
                 let took = t.elapsed();
@@ -994,10 +1117,15 @@ mod tests {
             println!("{} read {:.1} ms{line}", top.rsplit('/').next().unwrap(), read.as_secs_f64() * 1e3);
             if let Ok(to) = std::env::var("TOP_PRESS_OUT") {
                 let l = &levels.iter().max_by_key(|l| l.count).unwrap();
-                let way = l.ways(&field, &shape::cells_at(&cloth, &l.places));
+                let way = l.ways(&field, &shape::cells_at(&cloth, &l.places), &bends(l));
                 let text: String = l.places.iter().zip(&way).map(|((p, n), w)| format!("{} {} {} {} {} {} {} {} {}\n", p[0], p[1], p[2], n[0], n[1], n[2], w[0], w[1], w[2])).collect();
                 let faces: String = l.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < l.places.len())).map(|f| format!("f {} {} {}\n", f[0], f[1], f[2])).collect();
                 std::fs::write(format!("{to}/{}.txt", top.rsplit('/').next().unwrap()), text + &faces).unwrap();
+                if std::env::var("TOP_PRESS_CELLS").is_ok() {
+                    let cells = shape::cells_at(&cloth, &l.places);
+                    let text: String = cells.iter().enumerate().map(|(i, c)| format!("{} {} {} {} {} {} {} {} {} {} {}\n", c.height.unwrap_or(9.0), c.edge, c.rim, c.hang, c.wide, field.edge(*c), field.roll(l.held[i], *c), l.held[i].gives, l.held[i].swells, front((l.places[i].0, l.out[i])), shape::lower(*c))).collect();
+                    std::fs::write(format!("{to}/{}.cells", top.rsplit('/').next().unwrap()), text).unwrap();
+                }
                 let words = l.shaped(&way);
                 let text: String = l.spots.iter().flatten().map(|&s| {
                     let (n, at) = (l.slopes.as_ref().map_or(0, |x| x.0), s as usize);
@@ -1009,7 +1137,7 @@ mod tests {
 
             // The whole way: worn, eased in, told to ogc-cloth, and everything back when the top comes off.
             let mut s = State { renderer: Some(Renderer::Whole(filled)), ..State::default() };
-            let found = |c: &[shape::Cloth]| levels.iter().map(|l| (l.clone(), shape::cells_at(c, &l.places))).collect::<Vec<_>>();
+            let found = |c: &[shape::Cloth]| levels.iter().map(|l| (l.clone(), shape::cells_at(c, &l.places), Arc::new(bends(l)))).collect::<Vec<_>>();
             let before: Vec<_> = levels.iter().map(|l| (l.in_memory().unwrap(), read_u32(l.points + l.normals.at, l.own.len()).unwrap())).collect();
             // Windows of the renderer: any memory that is not zero will do.
             let mut game = vec![0u8; 16];

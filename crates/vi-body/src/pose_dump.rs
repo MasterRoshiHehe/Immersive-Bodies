@@ -137,6 +137,12 @@ const TAGS: [u32; 81] = [
     0xFD25_77C6,
 ];
 
+/// The names of all bones that carry the body and the clothes, with their numbers in this skeleton. Script thread only.
+pub(crate) fn bones(skel: usize) -> Vec<(u32, i32)> {
+    let tags = NAMES.iter().map(|n| joaat32(n)).chain(TAGS);
+    tags.filter_map(|tag| Some((tag, bone_index_from_tag(skel, tag).filter(|b| *b >= 0)?))).collect()
+}
+
 /// `{name: {parent, local: [turn x y z w, place, size], object: [the same in the skeleton's own space]}}`.
 /// Script thread only. The pose is the one that was drawn last, with everything this mod puts on top.
 pub fn dump(skel: usize) -> Option<serde_json::Value> {
