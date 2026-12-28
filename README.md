@@ -35,7 +35,8 @@ Everything VICBBE does itself is described in [its own page](docs/VICBBE-README.
 | [VISE](https://github.com/letilav0/VISE) | **1.0.0** or **1.2.0** |
 | For soft breasts and tops that press in: [Python](https://www.python.org/downloads/) with numpy, and [vicerpf](https://github.com/0x000NULL/vicerpf) | tried with Python 3.10 and vicerpf **0.12.0** |
 
-Optional: [Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.8** (keeps clothes out of her body), Leonida Outfitters,
+Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.18.0** (character editor and outfit menu),
+[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.8** (keeps clothes out of her body), Leonida Outfitters,
 [More Jacked](https://github.com/1FalseMemory/More-Jacked) (strength levels 5 to 10).
 
 **Not together with** BBC Mods, the original `vi_body.dll` or Modmee Character Editor. They change the same body.
@@ -72,9 +73,9 @@ Don't share the files this makes: they contain game data. Without them everythin
 ## Good to know
 
 - Physics, soft breasts and pressed-in tops are for Lucia only.
-- The race menu and outfit menu in this source need two more files. They will come as a mod of their own,
-  [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port). Until then the size of a top can't be set in a menu.
-- The soft breasts of build 63 pass their tests on ten of the game's own poses, but have not been tried in the game yet.
+- The race menu and outfit menu need [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) as well. The size of a
+  top is set in its outfit menu.
+- The soft breasts of build 63 are new: they pass their tests on ten of the game's own poses, but are not confirmed in play yet.
 - Known gaps: with one arm under and one in front, a breast can lose up to 12 % of its size. A faint line at her waist can show.
 - Something wrong? Look in `logs\vi-body.log`. To remove the mod, delete `plugins\vi_body.asi` and `mods\stream\top_press`.
 
