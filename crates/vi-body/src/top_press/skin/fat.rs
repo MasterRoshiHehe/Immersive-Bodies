@@ -33,6 +33,10 @@ const LOOSE: f32 = 0.035;
 const DRAWS: f32 = 250.0;
 /// Without an arm that carries it, only one that has lost more than this share of itself does.
 const PRESSED: f32 = 0.02;
+/// The same for a carried one: how soon it is given more room to come out as large as it is, and how much more at most.
+const CARRIED_SWELLS: (f32, f32) = (12.0, 0.8);
+/// How small and how large a part of a carried breast becomes, of what it is as held.
+const PARTS: (f32, f32) = (0.3, 3.0);
 const STEP_S: f32 = 1.0 / 240.0;
 /// Times in each step that the cells are brought back to their size.
 const ROUNDS: usize = 2;
@@ -51,11 +55,27 @@ const BOTH: (f32, f32) = (0.12, 0.22);
 const CARRIES_S: f32 = 0.22;
 /// The underside of a carried breast lies on the arm and hangs down in front of it by this share of the way further out.
 const HANGS: f32 = 0.55;
-/// Its top comes up by this much at most (metres), what has no room over the arm goes forward, over this way in front of
-/// the arm less and less, and by so many times at most.
-const RISES: f32 = 0.055;
-const FORWARD: f32 = 2.2;
-const LESS: f32 = 0.05;
+/// What an arm pushes up fills her upper chest first, up to this far over where the breast began (metres), then goes out to
+/// the side, by so many times its width at most, and only what is left goes forward, this far at most. Its front would stay
+/// at this share of how far it stands out.
+const RISES: f32 = 0.105;
+const WIDER: f32 = 1.25;
+const FORWARD: f32 = 0.09;
+const KEEPS: f32 = 0.95;
+/// Lifted by less than this it keeps its own shape.
+const LIFTED: f32 = 0.06;
+/// How steeply it comes up again behind and before an arm that is in its way.
+const AROUND: f32 = 5.0;
+/// How round its top is, and how high its front is above the arm (share of its height there).
+const ROUND: i32 = 3;
+const TIP: f32 = 0.3;
+/// So far around the ribs beneath and beside it nothing goes along: only from the top it goes up her chest.
+const ROOT: f32 = 0.030;
+/// How steep her upper chest goes back where that is not known.
+const STEEP: f32 = -1.4;
+/// Cuts across a breast, and how fine each is looked at (metres): as held, and as it lies.
+const CUTS: usize = 11;
+const FINE: (f32, f32) = (0.005, 0.004);
 /// How near points stand under each other (metres), and how sharp the lowest of them counts.
 const COLUMN: f32 = 0.022;
 const LOWEST: f32 = 0.010;
@@ -102,6 +122,8 @@ pub(super) struct Flesh {
     sides: Vec<usize>,
     /// The points that hold each place of the skin.
     skin: Vec<Vec<(u32, f32)>>,
+    /// Her skin around, which never moves with this, and what it hangs on.
+    pub(super) around: Vec<(V, Vec<(u16, f32)>)>,
     front: f32,
 }
 
@@ -111,7 +133,7 @@ fn six(a: V, b: V, c: V, d: V) -> f32 {
 
 impl Flesh {
     pub(super) fn new(places: &[(V, V)], soft: &[f32], left: &[bool], hangs: &[[(u16, f32); 8]], swings: &[bool]) -> Flesh {
-        let mut f = Flesh { made: Vec::new(), holds: Vec::new(), soft: Vec::new(), side: Vec::new(), rides: Vec::new(), nearest: Vec::new(), ties: Vec::new(), cells: Vec::new(), sides: Vec::new(), skin: vec![Vec::new(); places.len()], front: 1.0 };
+        let mut f = Flesh { made: Vec::new(), holds: Vec::new(), soft: Vec::new(), side: Vec::new(), rides: Vec::new(), nearest: Vec::new(), ties: Vec::new(), cells: Vec::new(), sides: Vec::new(), skin: vec![Vec::new(); places.len()], around: Vec::new(), front: 1.0 };
         f.front = places.iter().zip(soft).map(|(p, s)| p.1[1] * s).sum::<f32>().signum();
         for side in [false, true] {
             let mine: Vec<usize> = (0..places.len()).filter(|&i| left[i] == side && soft[i] > 0.02).collect();
@@ -221,6 +243,8 @@ pub(super) struct Fat {
     carries: [[f32; 2]; 2],
     /// By how much each breast swells for what is pressed together in it.
     swells: [f32; 2],
+    /// Six times what the skin on top of the flesh took from each breast in the last frame.
+    pub(super) taken: [f32; 2],
     pub(super) moves: bool,
 }
 
@@ -233,7 +257,7 @@ impl Fat {
         let n = f.made.len();
         let goal: Vec<V> = f.made.iter().zip(&f.holds).map(|(p, h)| h.iter().fold([0.0; 3], |a, (b, s)| add(a, bones[*b as usize].point(*p), *s))).collect();
         if afresh || self.at.len() != n {
-            *self = Fat { at: goal.clone(), speed: vec![[0.0; 3]; n], goal: goal.clone(), held: goal.clone(), hangs: [None; 2], carries: [[0.0; 2]; 2], swells: [0.0; 2], moves: false };
+            *self = Fat { at: goal.clone(), speed: vec![[0.0; 3]; n], goal: goal.clone(), held: goal.clone(), hangs: [None; 2], carries: [[0.0; 2]; 2], swells: [0.0; 2], taken: [0.0; 2], moves: false };
         }
         let held_was = std::mem::replace(&mut self.held, goal.clone());
         let held = goal;
@@ -244,7 +268,7 @@ impl Fat {
         let mut goal = held.clone();
         self.upper(f, &mut goal, seconds);
         let carried = self.carries.map(|c| c.map(ease));
-        f.carry(&mut goal, (x[0], &body.left), &arms, carried, [up, front]);
+        f.carry(&mut goal, (x[0], &body.soft, &body.left), bones, &arms, (carried, self.swells), [up, front]);
         let was = std::mem::replace(&mut self.goal, goal.clone());
         let steps = (seconds / STEP_S).ceil().max(1.0) as usize;
         let h = seconds / steps as f32;
@@ -269,6 +293,13 @@ impl Fat {
         let rest: Vec<f32> = f.ties.iter().map(|t| long(sub(goal[t[0] as usize], goal[t[1] as usize]))).collect();
         let size: Vec<f32> = f.cells.iter().map(|c| { let [a, b, c, d] = c.map(|i| held[i as usize]); six(a, b, c, d) }).collect();
         let lifted = self.carried();
+        // Carried it belongs in another shape: each part of it is then as large as it is there.
+        let wants: Vec<f32> = f.cells.iter().zip(&f.sides).zip(&size).map(|((c, side), size)| {
+            let on = carried[0][*side].max(carried[1][*side]);
+            let [a, b, c, d] = c.map(|i| goal[i as usize]);
+            let there = (six(a, b, c, d) / size).clamp(PARTS.0, PARTS.1);
+            size * (1.0 + self.swells[*side]) * (1.0 - on + there * on)
+        }).collect();
         let light: Vec<f32> = soft.iter().map(|s| if *s > 0.02 { 1.0 } else { 0.0 }).collect();
         let back: Vec<f32> = soft.iter().map(|s| { let hz = HEAVY_HZ + (RIBS_HZ - HEAVY_HZ) * (1.0 - s).powi(3) + HELD_HZ * lifted; 1.0 / (1.0 + 1.0 / ((hz * TAU).powi(2) * h * h)) }).collect();
         let give = 1.0 / (PULLS * h * h);
@@ -304,8 +335,7 @@ impl Fat {
                 }
             }
             for _ in 0..ROUNDS {
-                for ((cell, size), side) in f.cells.iter().zip(&size).zip(&f.sides) {
-                    let size = size * (1.0 + self.swells[*side]);
+                for (cell, &size) in f.cells.iter().zip(&wants) {
                     let c = cell.map(|i| i as usize);
                     let [p, q, r, s] = c.map(|i| self.at[i]);
                     let ways = [cross(sub(s, q), sub(r, q)), cross(sub(r, p), sub(s, p)), cross(sub(s, p), sub(q, p)), cross(sub(q, p), sub(r, p))];
@@ -407,15 +437,16 @@ impl Fat {
         // What an arm presses together in one part of a breast swells the rest of it: she keeps her size.
         let mut whole = [1e-6f32; 2];
         size.iter().zip(&f.sides).for_each(|(s, side)| whole[*side] += s);
-        let mut lost = [0.0f32; 2];
+        let mut lost = if self.carried() > 0.0 { self.taken } else { [0.0; 2] };
         for face in body.level.faces.iter().filter(|c| c.iter().all(|i| (*i as usize) < way.len())) {
             let [a, b, c] = face.map(|i| x[0][i as usize]);
             let [p, q, r] = face.map(|i| add(x[0][i as usize], way[i as usize], 1.0));
             lost[usize::from(body.left[face[0] as usize])] += dot(cross(a, b), c) - dot(cross(p, q), r);
         }
         let carried = self.carried();
+        let (soon, most) = if carried > 0.0 { CARRIED_SWELLS } else { (SWELLS, MOST_SWELL.1) };
         for (side, swell) in self.swells.iter_mut().enumerate() {
-            *swell = if carried > 0.0 || lost[side] > PRESSED * whole[side] { (*swell + SWELLS * seconds * lost[side] / whole[side]).clamp(MOST_SWELL.0, MOST_SWELL.1) } else { *swell * (-6.0 * seconds).exp() };
+            *swell = if carried > 0.0 || lost[side] > PRESSED * whole[side] { (*swell + soon * seconds * lost[side] / whole[side]).clamp(MOST_SWELL.0, most) } else { *swell * (-6.0 * seconds).exp() };
         }
         way
     }
@@ -576,61 +607,272 @@ impl Flesh {
         (many > 0.0 && b.up.0 < b.up.1 && b.ribs < b.front).then_some(b)
     }
 
-    /// Where the points of a breast belong while arms carry it. Seen as columns that stand beside each other: each is
-    /// lifted until its foot is on the arm, or on the line that hangs down in front of it. Where there is not room enough
-    /// for it above the arm it gets lower and by as much wider, to the front, so that the breast keeps its size.
-    fn carry(&self, goal: &mut [V], (skin, left): (&[V], &[bool]), arms: &[Option<Arm>; 2], carries: [[f32; 2]; 2], [up, front]: [V; 2]) {
+    /// Where the points of a breast belong while arms carry it. Seen as columns that stand beside each other in cuts across
+    /// her: each stands on the arm, or on the line that hangs down in front of it, and reaches up to a round line that begins
+    /// on her upper chest. The columns move back or forward until each cut holds as much as it did, so she keeps her size.
+    fn carry(&self, goal: &mut [V], (skin, soft, left): (&[V], &[f32], &[bool]), bones: &[Place], arms: &[Option<Arm>; 2], (carries, swells): ([[f32; 2]; 2], [f32; 2]), [up, front]: [V; 2]) {
+        if carries == [[0.0; 2]; 2] {
+            return;
+        }
         let aside = cross(up, front);
-        for side in (0..2).filter(|&s| carries[0][s].max(carries[1][s]) > 0.0) {
+        let to = |p: V| [dot(p, up), dot(p, front), dot(p, aside)];
+        let around: Vec<V> = self.around.iter().map(|(p, h)| to(h.iter().fold([0.0; 3], |a, (b, s)| add(a, bones[*b as usize].point(*p), *s)))).collect();
+        let hers: [Vec<(V, f32)>; 2] = [0, 1].map(|side| (0..skin.len()).filter(|&k| usize::from(left[k]) == side && !self.skin[k].is_empty()).map(|k| (to(skin[k]), soft[k])).collect());
+        let across = [0, 1].map(|s| hers[s].iter().filter(|q| q.1 > 0.5).map(|q| q.0[2]).fold((f32::MAX, f32::MIN), |a, v| (a.0.min(v), a.1.max(v))));
+        for side in (0..2).filter(|&s| carries[0][s].max(carries[1][s]) > 0.0 && !hers[s].is_empty()) {
             let Some(b) = self.breast(goal, side, [up, front]) else { continue };
-            let mine: Vec<(usize, V)> = (0..goal.len()).filter(|&i| self.side[i] == side).map(|i| (i, [dot(goal[i], up), dot(goal[i], front), dot(goal[i], aside)])).collect();
-            // Her skin under each column is what comes to lie on the arm.
-            let mut low: Vec<(V, f32)> = (0..skin.len()).filter(|&k| usize::from(left[k]) == side && !self.skin[k].is_empty()).map(|k| [dot(skin[k], up), dot(skin[k], front), dot(skin[k], aside)]).filter(|q| q[0] < 0.5 * (b.up.0 + b.up.1)).map(|q| (q, (-(q[0] - b.up.0) / LOWEST).exp())).collect();
-            low.sort_unstable_by(|a, b| a.0[2].total_cmp(&b.0[2]));
-            for &(i, p) in mine.iter().filter(|m| self.soft[m.0] > 0.0) {
-                // The arms where they cross this column, each as far as it carries here.
-                let under = [0, 1].map(|k| arms[k].as_ref().filter(|_| carries[k][side] > 0.0).map(|arm| {
-                    let (at, r, past) = arm.at(p[2]);
-                    (at, r + SKIN, carries[k][side] * (1.0 - ease(past / ENDS)))
-                }));
-                let on = under.iter().flatten().map(|u| u.2).fold(0.0, f32::max);
-                if on <= 0.0 {
-                    continue;
+            let other = if hers[1 - side].is_empty() { b.across } else { across[1 - side] };
+            let inner = if across[side].0 + across[side].1 < other.0 + other.1 { across[side].1 } else { across[side].0 };
+            let Some(lies) = Lies::of(&hers[side], &around, (b.ribs, inner), 1.0 + swells[side], [0, 1].map(|k| arms[k].as_ref().map(|a| (a, carries[k][side])))) else { continue };
+            for i in (0..goal.len()).filter(|&i| self.side[i] == side && self.soft[i] > 0.0) {
+                let p = to(goal[i]);
+                if let Some((q, on)) = lies.to(p) {
+                    // What hangs on the ribs stays there, but not what an arm is in the way of.
+                    let share = on * ease(self.soft[i] / 0.2).max(lies.past(p)) * ease((p[1] - b.ribs + ROOT) / ROOT).max(ease((p[0] - lies.high) / ROOT + 2.0));
+                    let goes = sub(q, p).map(|v| v * share);
+                    goal[i] = add(add(add(goal[i], up, goes[0]), front, goes[1]), aside, goes[2]);
                 }
-                let near = low.partition_point(|q| q.0[2] < p[2] - COLUMN)..low.partition_point(|q| q.0[2] < p[2] + COLUMN);
-                let (sum, all) = low[near].iter().fold((0.0f32, 0.0f32), |a, (q, low)| {
-                    let d = ((q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2)) / (COLUMN * COLUMN);
-                    if d < 1.0 { let w = (1.0 - d).powi(2) * low; (a.0 + w * q[0], a.1 + w) } else { a }
-                });
-                let foot = if all > 0.0 { sum / all } else { p[0] };
-                let back = under.iter().flatten().map(|u| u.0[1]).fold(f32::MAX, f32::min);
-                // One that carries less here lies lower by that.
-                let top = |u: &(V, f32, f32)| u.0[0] + u.1 - (1.0 - u.2) * 0.25;
-                let ground = |deep: f32| {
-                    let e = under.each_ref().map(|u| u.as_ref().map_or(-9.0, |u| {
-                        let d = deep - u.0[1];
-                        top(u) - if d > 0.0 { HANGS * ((d * d + u.1 * u.1).sqrt() - u.1) } else { 0.3 * d.abs().min(u.0[1] - back) }
-                    }));
-                    // Both, one running over into the other.
-                    let (hi, lo) = (e[0].max(e[1]), e[0].min(e[1]));
-                    hi + 0.25 * (0.02 - (hi - lo)).max(0.0).powi(2) / 0.02
-                };
-                let high = under.iter().flatten().map(top).fold(f32::MIN, f32::max);
-                let until = under.iter().flatten().map(|u| u.0[1] + u.1 - (1.0 - u.2) * 0.1).fold(f32::MIN, f32::max);
-                let wide = ((b.up.1 - b.up.0) / (b.up.1 + RISES - high).max(0.01)).clamp(1.0, FORWARD);
-                // Forward from the ribs, as wide as the columns get there.
-                let (mut deep, mut left, mut by) = (p[1].min(b.ribs), (p[1] - b.ribs).max(0.0), if p[1] > b.ribs { wide } else { 1.0 });
-                while left > 0.0 {
-                    by = 1.0 + (wide - 1.0) * (1.0 - ease((deep - until) / LESS));
-                    let step = left.min(0.004);
-                    (deep, left) = (deep + step * by, left - step);
-                }
-                let goes = [ground(deep) + (p[0] - foot).max(0.0) / by - p[0], deep - p[1]];
-                // What hangs on the ribs stays there, but not what an arm is in the way of.
-                let past = under.iter().flatten().map(|u| ease((p[1] - (u.0[1] - u.1)) / 0.02)).fold(0.0, f32::max);
-                let share = on * ease(self.soft[i] / 0.2).max(past);
-                goal[i] = add(add(goal[i], up, goes[0] * share), front, goes[1] * share);
             }
         }
+    }
+}
+
+/// One cut through a breast that an arm carries.
+struct Cut {
+    /// How far the arms carry it here, and how far it keeps its own shape.
+    on: f32,
+    own: f32,
+    /// Its underside and its top as held, and where each column goes, from the ribs forward.
+    held: Vec<(f32, f32)>,
+    goes: Vec<f32>,
+    /// Its underside and its top as it lies, from [`Lies::back`] forward, and the ground alone.
+    lies: Vec<(f32, f32)>,
+    ground: Vec<f32>,
+}
+
+/// How a breast lies on arms.
+struct Lies {
+    cuts: Vec<Cut>,
+    from: f32,
+    apart: f32,
+    ribs: f32,
+    high: f32,
+    back: f32,
+    inner: f32,
+    wide: f32,
+    /// The back of the arms at each cut.
+    behind: Vec<f32>,
+}
+
+/// The value between the entries of a table.
+fn between(all: &[f32], at: f32) -> f32 {
+    let at = at.clamp(0.0, all.len() as f32 - 1.0);
+    let k = (at as usize).min(all.len().saturating_sub(2));
+    let t = at - k as f32;
+    all[k] * (1.0 - t) + all[(k + 1).min(all.len() - 1)] * t
+}
+
+fn between2(all: &[(f32, f32)], at: f32) -> (f32, f32) {
+    let at = at.clamp(0.0, all.len() as f32 - 1.0);
+    let k = (at as usize).min(all.len().saturating_sub(2));
+    let (t, a, b) = (at - k as f32, all[k], all[(k + 1).min(all.len() - 1)]);
+    (a.0 * (1.0 - t) + b.0 * t, a.1 * (1.0 - t) + b.1 * t)
+}
+
+impl Lies {
+    /// All seen up, forward and across. `size`: how much more than it held it has to hold there to come out as large. `skin`: hers on this breast and how soft it is. `around`: the skin around that stays.
+    fn of(skin: &[(V, f32)], around: &[V], (ribs, inner): (f32, f32), size: f32, arms: [Option<(&Arm, f32)>; 2]) -> Option<Lies> {
+        let edge = |k: usize| skin.iter().filter(|q| q.1 > 0.5).map(|q| q.0[k]).fold((f32::MAX, f32::MIN), |a, v| (a.0.min(v), a.1.max(v)));
+        let (high, deep, across) = (edge(0), edge(1), edge(2));
+        if !(high.1 - high.0 > 0.02 && deep.1 - ribs > 0.02 && across.1 - across.0 > 0.02) {
+            return None;
+        }
+        let apart = (across.1 - across.0) / (CUTS + 1) as f32;
+        let from = across.0 + apart;
+        let x = |c: usize| from + apart * c as f32;
+        // Her upper chest as a plane: how far forward it is.
+        let near: Vec<V> = around.iter().copied().filter(|q| q[0] > high.1 + 0.005 && q[0] < high.1 + 0.1 && q[1] > ribs - 0.1 && (across.0..across.1).contains(&q[2])).map(|q| [q[2], q[1], q[0]]).collect();
+        let chest = if near.len() < 8 { [ribs - STEEP * high.1, 0.0, STEEP] } else { plane(&near) };
+        let chest = if (-4.0..-0.4).contains(&chest[2]) { chest } else { [ribs - STEEP * high.1, 0.0, STEEP] };
+
+        // Her skin as held under and over each column.
+        let many = ((deep.1 - ribs) / FINE.0) as usize + 1;
+        let mut sums = vec![[0.0f32; 4]; CUTS * many];
+        for (q, _) in skin {
+            let low = q[0] < 0.5 * (high.0 + high.1);
+            let edge = if low { (-(q[0] - high.0) / LOWEST).exp() } else { ((q[0] - high.1) / LOWEST).exp() };
+            let (c, y) = ((q[2] - from) / apart, (q[1] - ribs) / FINE.0);
+            let (dc, dy) = (COLUMN / apart, COLUMN / FINE.0);
+            for c in (c - dc).ceil().max(0.0) as usize..((c + dc).floor() + 1.0).clamp(0.0, CUTS as f32) as usize {
+                for y in (y - dy).ceil().max(0.0) as usize..((y + dy).floor() + 1.0).clamp(0.0, many as f32) as usize {
+                    let d = ((q[1] - ribs - FINE.0 * y as f32).powi(2) + (q[2] - x(c)).powi(2)) / (COLUMN * COLUMN);
+                    if d < 1.0 {
+                        let w = (1.0 - d).powi(2) * edge;
+                        let s = &mut sums[c * many + y];
+                        let k = if low { 0 } else { 2 };
+                        (s[k], s[k + 1]) = (s[k] + w * q[0], s[k + 1] + w);
+                    }
+                }
+            }
+        }
+        let mut held: Vec<(Vec<(f32, f32)>, Vec<f32>)> = sums.chunks_exact(many).map(|s| {
+            let known: Vec<usize> = (0..many).filter(|&y| s[y][1] > 1e-12 && s[y][3] > 1e-12).collect();
+            let at = |y: usize| (s[y][0] / s[y][1], s[y][2] / s[y][3]);
+            let ends: Vec<(f32, f32)> = (0..many).map(|y| {
+                let k = known.partition_point(|k| *k < y);
+                match (known.get(k), k.checked_sub(1).map(|k| known[k])) {
+                    (Some(&b), _) if b == y => at(y),
+                    (Some(&b), Some(a)) => { let (t, a, b) = ((y - a) as f32 / (b - a) as f32, at(a), at(b)); (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t) }
+                    (Some(&k), None) | (None, Some(k)) => at(k),
+                    _ => (0.0, 0.0),
+                }
+            }).collect();
+            let mut sum = 0.0;
+            let full = (0..many).map(|y| { if s[y][1] > 1e-12 && s[y][3] > 1e-12 { sum += (ends[y].1 - ends[y].0).max(0.0) * FINE.0; } sum }).collect();
+            (ends, full)
+        }).collect();
+        let holds: Vec<f32> = held.iter().map(|h| *h.1.last().unwrap_or(&0.0) * size).collect();
+        let mut most = holds.clone();
+        most.sort_unstable_by(|a, b| b.total_cmp(a));
+        let most = most[..4].iter().sum::<f32>() / 4.0;
+        if most <= 1e-5 {
+            return None;
+        }
+
+        // What each cut can stand on.
+        let highest = high.1 + RISES;
+        let back = ribs.min(chest[0] + chest[2] * highest) - 0.03;
+        let fine = ((deep.1 + FORWARD - back) / FINE.1) as usize + 2;
+        let y = |k: usize| back + FINE.1 * k as f32;
+        // Where a cut stands once the breast is as wide as `wide`.
+        let there = |c: usize, wide: f32| inner + (x(c) - inner) * wide;
+        type Ground = (f32, Vec<f32>, Vec<f32>, f32);
+        let stand = |wide: f32| -> Vec<Ground> { (0..CUTS).map(|c| {
+            let (was, x) = (x(c), there(c, wide));
+            // One that does not carry it is in its way: nothing of it reaches up through that one, but behind and before it.
+            let bars: Vec<(V, f32, f32)> = arms.iter().flatten().filter(|a| a.1 < 1.0).map(|(arm, carries)| { let (at, r, past) = arm.at(x); (at, r + SKIN, 1.0 - (1.0 - carries) * (1.0 - ease(past / ENDS))) }).collect();
+            let roofs = (0..fine).map(|k| bars.iter().map(|(at, r, free)| {
+                let d = (y(k) - at[1]).abs();
+                at[0] + free * 0.3 + if d < *r { -(r * r - d * d).sqrt() } else { AROUND * (d - r) }
+            }).fold(9.0, f32::min)).collect();
+            let under = arms.map(|a| a.filter(|a| a.1 > 0.0).map(|(arm, carries)| { let (at, r, _) = arm.at(x); (at, r + SKIN, carries * (1.0 - ease(arm.at(was).2 / ENDS))) }));
+            let behind = under.iter().flatten().filter(|u| u.2 > 0.0).map(|u| u.0[1] - u.1).fold(9.0, f32::min);
+            let last = under.iter().flatten().map(|u| u.0[1]).fold(f32::MAX, f32::min);
+            let on = under.iter().flatten().map(|u| u.2).fold(0.0, f32::max);
+            // One that carries less here lies lower by that.
+            let top = |u: &(V, f32, f32)| u.0[0] + u.1 - (1.0 - u.2) * 0.25;
+            (on, (0..fine).map(|k| {
+                let e = under.each_ref().map(|u| u.as_ref().map_or(-9.0, |u| {
+                    let d = y(k) - u.0[1];
+                    top(u) - if d > 0.0 { HANGS * ((d * d + u.1 * u.1).sqrt() - u.1) } else { 0.3 * d.abs().min(u.0[1] - last) }
+                }));
+                // Both, one running over into the other.
+                let (hi, lo) = (e[0].max(e[1]), e[0].min(e[1]));
+                hi + 0.25 * (0.02 - (hi - lo)).max(0.0).powi(2) / 0.02
+            }).collect(), roofs, behind)
+        }).collect() };
+        // The cut as it lies if its front is `front` and the highest cut reaches up to `up`: how much it holds.
+        let shape = |(grounds, wide): (&[Ground], f32), c: usize, front: f32, up: f32, out: Option<&mut Vec<(f32, f32)>>| -> (f32, f32) {
+            let ground = &grounds[c].1;
+            let at = |v: f32| between(ground, (v - back) / FINE.1);
+            let base = at(ribs + 0.4 * (deep.1 - ribs));
+            let top = base + (up - base).max(0.02) * (holds[c] / most).clamp(0.02, 1.0).powf(0.3);
+            let begins = ribs.min(chest[0] + chest[1] * there(c, wide) + chest[2] * top).max(back);
+            let foot = at(front);
+            let tip = foot + TIP * (top - foot);
+            let mut all = 0.0;
+            let mut lies = out;
+            for k in 0..fine {
+                let v = y(k);
+                let u = ((v - begins) / (front - begins)).clamp(0.0, 1.0);
+                let rounds = ((v - front) / 0.045 + 1.0).clamp(0.0, 1.0);
+                let floor = if v < ribs { ground[k].max((v - chest[0] - chest[1] * there(c, wide)) / chest[2]) } else { ground[k] };
+                let floor = floor + (tip - floor) * (1.0 - (1.0 - rounds * rounds).sqrt());
+                let roof = (tip + (top - tip) * (1.0 - u.powi(ROUND)).max(0.0).sqrt()).min(grounds[c].2[k]).max(floor);
+                let inside = v >= begins && v <= front;
+                all += if inside { (roof - floor) * FINE.1 } else { 0.0 };
+                if let Some(l) = lies.as_deref_mut() {
+                    l.push((floor, if inside { roof } else { floor }));
+                }
+            }
+            (all, begins)
+        };
+        let half = |mut lo: f32, mut hi: f32, enough: &dyn Fn(f32) -> bool| {
+            for _ in 0..10 {
+                let m = 0.5 * (lo + hi);
+                if enough(m) { hi = m } else { lo = m }
+            }
+            hi
+        };
+        // Up first, then to the side, then forward. How wide it is changes what it stands on.
+        let aim = ribs + KEEPS * (deep.1 - ribs);
+        let (mut grounds, mut up, mut wide) = (stand(1.0), high.1, 1.0f32);
+        for _ in 0..3 {
+            let carried: Vec<usize> = (0..CUTS).filter(|&c| grounds[c].0 > 0.0 && holds[c] > 0.7 * most).collect();
+            if carried.is_empty() {
+                return None;
+            }
+            let need: f32 = carried.iter().map(|c| holds[*c]).sum();
+            let room = |up: f32| carried.iter().map(|&c| shape((&grounds, wide), c, aim, up, None).0).sum::<f32>();
+            up = half(high.1, highest, &|up| room(up) >= need);
+            wide = (need / room(up).max(1e-6)).clamp(1.0, WIDER);
+            grounds = stand(wide);
+        }
+        let behind = grounds.iter().map(|g| g.3).collect();
+        let cuts = (0..CUTS).map(|c| {
+            let (ends, full) = std::mem::take(&mut held[c]);
+            let (on, ground, ..) = &grounds[c];
+            if *on <= 0.0 || holds[c] <= 1e-6 {
+                return Cut { on: 0.0, own: 1.0, held: ends, goes: Vec::new(), lies: Vec::new(), ground: Vec::new() };
+            }
+            let want = holds[c] / wide;
+            let front = half(ribs + 0.02, deep.1 + FORWARD, &|front| shape((&grounds, wide), c, front, up, None).0 >= want);
+            let mut lies = Vec::with_capacity(fine);
+            let (all, begins) = shape((&grounds, wide), c, front, up, Some(&mut lies));
+            // Each column goes where as much is behind it as before.
+            let (mut k, mut sum) = (0, 0.0);
+            let goes = full.iter().map(|f| {
+                let want = f * size / holds[c] * all;
+                while k + 1 < fine {
+                    let here = (lies[k].1 - lies[k].0) * FINE.1;
+                    if sum + here >= want { break; }
+                    (sum, k) = (sum + here, k + 1);
+                }
+                let here = (lies[k].1 - lies[k].0) * FINE.1;
+                (y(k) + FINE.1 * if here > 1e-9 { ((want - sum) / here).clamp(0.0, 1.0) - 0.5 } else { 0.0 }).clamp(begins, front)
+            }).collect();
+            let lifted = (0..many).filter(|y| *y % 4 == 0).map(|k| between(ground, (ribs + FINE.0 * k as f32 - back) / FINE.1) - ends[k].0).fold(f32::MIN, f32::max);
+            Cut { on: *on, own: 1.0 - ease(lifted / LIFTED), held: ends, goes, lies, ground: ground.clone() }
+        }).collect();
+        Some(Lies { cuts, from, apart, ribs, high: high.1, back, inner, wide, behind })
+    }
+
+    /// Where a point goes, and how far the arms carry it.
+    fn to(&self, p: V) -> Option<(V, f32)> {
+        let c = ((p[2] - self.from) / self.apart).clamp(0.0, CUTS as f32 - 1.0);
+        let k = (c as usize).min(CUTS - 2);
+        let (mut goes, mut on) = ([0.0f32; 2], 0.0);
+        for (cut, share) in [(&self.cuts[k], 1.0 - (c - k as f32)), (&self.cuts[k + 1], c - k as f32)] {
+            if cut.on * share <= 0.0 {
+                continue;
+            }
+            let column = (p[1] - self.ribs) / FINE.0;
+            let (low, high) = between2(&cut.held, column);
+            let deep = between(&cut.goes, column);
+            let (floor, roof) = between2(&cut.lies, (deep - self.back) / FINE.1);
+            let up = floor + ((p[0] - low) / (high - low).max(0.008)).clamp(0.0, 1.0) * (roof - floor);
+            // Hardly lifted it only stands higher.
+            let stands = between(&cut.ground, (p[1] - self.back) / FINE.1) + (p[0] - low).max(0.0);
+            let w = share * cut.on;
+            goes[0] += w * (up + (stands - up) * cut.own);
+            goes[1] += w * (deep + (p[1] - deep) * cut.own);
+            on += w;
+        }
+        (on > 0.0).then(|| ([goes[0] / on, goes[1] / on, self.inner + (p[2] - self.inner) * self.wide], on))
+    }
+
+    /// Is this in front of the back of an arm?
+    fn past(&self, p: V) -> f32 {
+        ease((p[1] - between(&self.behind, (p[2] - self.from) / self.apart)) / 0.02)
     }
 }

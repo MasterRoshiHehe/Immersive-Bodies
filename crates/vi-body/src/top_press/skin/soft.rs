@@ -59,6 +59,8 @@ const UNSEEN: f32 = 0.00005;
 const FREES_S: f32 = 0.15;
 const AHEAD: f32 = 0.8;
 const MOST_AHEAD: f32 = 0.02;
+/// How soon a carried breast makes up for what presses its skin (1/s).
+const TAKEN: f32 = 3.0;
 /// Rounds of evening out what is shown, and the farthest a place goes in the mesh as made.
 const EVENS: usize = 3;
 const FARTHEST: f32 = 0.30;
@@ -90,7 +92,7 @@ pub(super) struct Body {
     bones: Vec<u32>,
     holds: Vec<[(u16, f32); 8]>,
     /// 0 on the ribs, 1 where the breast is thickest.
-    soft: Vec<f32>,
+    pub(super) soft: Vec<f32>,
     pub(super) left: Vec<bool>,
 }
 
@@ -98,13 +100,15 @@ impl Body {
     fn new(levels: &[Arc<Level>]) -> Option<Body> {
         let level = levels.iter().max_by_key(|l| l.places.len())?.clone();
         let mut bones = vec![RIBS];
-        let holds = level.holds.as_ref()?.iter().map(|h| h.map(|(name, share)| {
+        let mut number = |h: &super::super::sits::Hold| h.map(|(name, share)| {
             if share <= 0.0 {
                 return (0, 0.0);
             }
             let at = bones.iter().position(|b| *b == name).unwrap_or_else(|| { bones.push(name); bones.len() - 1 });
             (at as u16, share)
-        })).collect();
+        });
+        let holds = level.holds.as_ref()?.iter().map(&mut number).collect();
+        let around: Vec<(V, Vec<(u16, f32)>)> = levels.iter().find_map(|l| l.hang.as_ref()).into_iter().flatten().map(|(p, h)| (*p, number(h).into_iter().filter(|h| h.1 > 0.0).collect())).collect();
         let mut soft: Vec<f32> = level.held.iter().zip(&level.stays).map(|(h, stays)| ease(h.gives.max(h.swells)) * ease(stays / 0.02)).collect();
         level.even(&mut soft, 3, |_, v| v);
         let others = levels.iter().filter(|l| l.points != level.points).map(|l| {
@@ -127,7 +131,8 @@ impl Body {
         let left: Vec<bool> = level.places.iter().map(|p| p.0[0] < 0.0).collect();
         let holds: Vec<[(u16, f32); 8]> = holds;
         let swings: Vec<bool> = bones.iter().map(|b| SWINGING.map(crate::bones::joaat32).contains(b)).collect();
-        let flesh = Flesh::new(&level.places, &soft, &left, &holds, &swings);
+        let mut flesh = Flesh::new(&level.places, &soft, &left, &holds, &swings);
+        flesh.around = around;
         Some(Body { level, others, flesh, bones, holds, soft, left })
     }
 }
@@ -257,6 +262,11 @@ impl Tissue {
             let was = self.hands.get(part).copied().flatten().map(|w| w.0).filter(|w| long(sub(w[0], now[0])) < JUMP && long(sub(w[1], now[1])) < JUMP).unwrap_or(now);
             Some(Hand { was, now, r, part })
         }).collect();
+        if self.fat.carried() > 0.0 && self.way.len() == n {
+            // Slowly: while the arms are still on their way they press it for a moment only.
+            let taken = self.taken(body);
+            (0..2).for_each(|s| self.fat.taken[s] += (taken[s] - self.fat.taken[s]) * (1.0 - (-TAKEN * seconds).exp()));
+        }
         let way = self.fat.step(body, &look.bones, &parts, [&x, &self.held], &face, &self.free, look.amount, seconds, jumped);
         self.held.clone_from(&x);
         self.way = if way.is_empty() { vec![[0.0; 3]; n] } else { way };
@@ -458,6 +468,18 @@ impl Tissue {
         self.face = face;
         self.moves = deepest.max(out) > UNSEEN || fastest > 0.002 || self.fat.moves || !hands.is_empty();
         (deepest, out)
+    }
+
+    /// Six times how much larger each breast is by its flesh alone than with what presses its skin.
+    fn taken(&self, body: &Body) -> [f32; 2] {
+        let mut taken = [0.0; 2];
+        let flesh = |i: usize| add(self.held[i], self.way[i], 1.0);
+        let shown = |i: usize| add(add(add(flesh(i), self.u[i], 1.0), self.lies[i], 1.0), self.face[i], self.out[i] - self.caught[i]);
+        let six = |[a, b, c]: [V; 3]| dot(cross(a, b), c);
+        for f in body.level.faces.iter().map(|f| f.map(|i| i as usize)).filter(|f| f.iter().all(|i| *i < self.way.len())) {
+            taken[usize::from(body.left[f[0]])] += six(f.map(flesh)) - six(f.map(shown));
+        }
+        taken
     }
 
     /// The way of each place in the mesh as made.

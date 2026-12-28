@@ -259,7 +259,11 @@ impl Dresser {
         if worn.is_empty() {
             return None;
         }
-        let worn = data::look_of(&worn);
+        for p in worn.iter().filter(|p| p.item != 0 && want.has(p.item)) {
+            data::learn_slot(p.slot, p.item);
+        }
+        let raw = worn;
+        let worn = data::look_of(&raw);
         let stays = |i: u32| is_games_own(i) && !goes(i);
         if is_dressed(&worn, want, &is_games_own) {
             self.tries = 0;
@@ -281,6 +285,8 @@ impl Dresser {
         }
         if self.tries >= TRIES {
             self.given_up = true;
+            let all: Vec<_> = raw.iter().map(|p| format!("{:08x}:{:08x}", p.slot, p.item)).collect();
+            tracing::info!("vi_body [outfits]: not all of it goes on; on the ped: [{}]", all.join(", "));
             return Some(worn);
         }
         let steps = dress_steps(&worn, want, &stays);

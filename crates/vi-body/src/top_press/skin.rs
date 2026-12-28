@@ -1735,14 +1735,20 @@ mod tests {
             let middle = a.on.len() / 2;
             let clip: Option<Vec<Vec<V>>> = var("TOP_PRESS_POSES").map(|d| {
                 let spine = now.0[&crate::bones::joaat32("SKEL_Spine6")];
-                let v: Vec<f32> = std::fs::read(format!("{d}/armscrossed.hands")).unwrap()[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-                v.chunks_exact(2 * PER_SIDE * 3).map(|f| f.chunks_exact(3).map(|p| spine.point([p[0], p[1], p[2]])).collect()).collect()
+                let read = |name: &str| -> Vec<Vec<V>> {
+                    let v: Vec<f32> = std::fs::read(format!("{d}/{name}.hands")).unwrap()[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+                    v.chunks_exact(2 * PER_SIDE * 3).map(|f| f.chunks_exact(3).map(|p| spine.point([p[0], p[1], p[2]])).collect()).collect()
+                };
+                // From hanging arms into the pose over a quarter of a second.
+                let hangs = read("aback")[0].clone();
+                read("armscrossed").into_iter().enumerate().map(|(f, at)| hangs.iter().zip(at).map(|(a, b)| { let p: V = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * (f as f32 / 8.0).min(1.0)); p }).collect()).collect()
             });
             let (mut slowest, mut nipple) = (0.0f32, [-9.0f32; 2]); 
             let (mut nip_off, mut pressed, mut mean) = ([0.0f32; 4], 0.0f32, (0.0f32, 0.0f32));
             let made = fits(&mesh.points, &mesh.faces, &near.places.iter().map(|p| p.0).collect::<Vec<V>>(), &near);
             for (what, frames) in [("still", 5), ("swinging", 60), ("a finger on it", 40), ("arms crossed", if clip.is_some() { 60 } else { 0 })] {
-                let mut worst = [-9.0f32; 4];
+                // While the arms go into the pose a frame or two may show some of her skin, as ever.
+                let (mut worst, mut coming) = ([-9.0f32; 4], -9.0f32);
                 let mut goes = 0.0f32;
                 for f in 0..frames {
                     let mut now = now.clone();
@@ -1778,13 +1784,14 @@ mod tests {
                     pressed = raw.iter().zip(&way).map(|(a, b)| { let d = sub(*a, *b); dot(d, d).sqrt() * 1e3 }).fold(pressed, f32::max);
                     let words = sat.remove(0).1;
                     { let us = start.elapsed().as_secs_f32() * 1e6; slowest = slowest.max(us); mean = (mean.0 + us, mean.1 + 1.0); }
-                    if f % 5 != 4 { continue; }
+                    if f % 5 != 4 && !(what == "arms crossed" && f < 30) { continue; }
                     let moved: Vec<V> = near.places.iter().zip(&way).map(|(p, w)| std::array::from_fn(|k| p.0[k] + w[k])).collect();
                     let skin = posed(&now, near.holds.as_ref().unwrap(), &moved);
                     let shown = posed(&now, &holds, &along::tests::places(&words.points));
                     let is = fits(&shown, &mesh.faces, &skin, &near);
                     goes = way.iter().map(|w| dot(*w, *w).sqrt() * 1e3).fold(goes, f32::max);
-                    (0..4).for_each(|k| worst[k] = worst[k].max(is[k]));
+                    (1..4).for_each(|k| worst[k] = worst[k].max(is[k]));
+                    if what == "arms crossed" && f < 14 { coming = coming.max(is[0]); } else { worst[0] = worst[0].max(is[0]); }
                     if let Some(n) = &on_skin {
                         let nip_words = match sat.pop() { Some(s) => s.1, None => n.shaped(&way, &bent) };
                         let (holds, made) = nipples.map(|p| { let mut at = None; each_geometry(&[p], |_, _, model, g| if pointer(pointer(g + 8).unwrap() + 0x18) == Some(n.points) { let mut m = shape::Mesh::default(); super::super::geometry(g, None, &mut m).unwrap(); at = Some((sits::holds(g, &sits::names(model).unwrap(), m.points.len()).unwrap(), m.points)) }); at.unwrap() }).unwrap();
@@ -1804,6 +1811,7 @@ mod tests {
                 if frames > 0 {
                     println!("STUCK   {what}: skin through {:.1}, off it half {:.1} 98 % {:.1} most {:.1} mm, her skin goes up to {goes:.0} mm and is held under by up to {pressed:.1}, nipples off {nip_off:.1?} over it made {:.1} now {:.1}", worst[0], worst[1], worst[2], worst[3], nipple[0], nipple[1]); nip_off = [0.0; 4]; nipple[1] = -9.0; pressed = 0.0;
                     assert!(worst[0] < if what == "arms crossed" { 1.0 } else { 0.1 }, "{name}, {what}: her skin comes through by {:.1} mm", worst[0]);
+                    assert!(coming < 20.0, "{name}, {what}: her skin comes through by {coming:.1} mm on the way");
                     assert!(worst[2] < made[2] + 2.0 && worst[3] < made[3] + 1.0, "{name}, {what}: {:.1} mm off her skin", worst[3]);
                 }
             }
@@ -2124,7 +2132,15 @@ mod tests {
                     let deep = mine.iter().map(|&i| dot(shown[i], front)).fold(-9.0f32, f32::max) - mine.iter().map(|&i| dot(held[i], front)).fold(-9.0f32, f32::max);
                     if f > 40 && f < 18 + clip.len() {
                         let size = t.gone()[usize::from(side)] / whole[usize::from(side)];
-                        assert!(size.abs() < 0.1, "{name} {f}: each breast keeps its size, {size:.2}");
+                        assert!(size.abs() < 0.03, "{name} {f}: each breast keeps its size, {size:.2}");
+                        if name == "armscrossed" {
+                            // Round from her upper chest on, down to the arm: no dip behind a front that hangs in the air.
+                            let line: Vec<f32> = (0..7).map(|k| 0.02 * k as f32).map(|y| mine.iter().filter(|&&i| (dot(shown[i], front) - y).abs() < 0.01).map(|&i| dot(shown[i], up)).fold(-9.0f32, f32::max)).collect();
+                            let was = mine.iter().map(|&i| dot(held[i], up)).fold(-9.0f32, f32::max);
+                            assert!(line.windows(2).all(|w| w[1] < w[0] + 0.004), "{name} {f}: no dip on top, {line:.3?}");
+                            assert!(line[0] > was + 0.06, "{name} {f}: it fills her upper chest, {:.3} after {was:.3}", line[0]);
+                            assert!(deep < 0.035, "{name} {f}: its front stays near her, {deep:.3}");
+                        }
                         assert!(clip.len() != 121 || moved[moved.len() / 2] < 6.0, "{name} {f}: it lies still on arms that rest");
                     }
                     told += &format!(" | {} size {:+.0}% in it {} {parts:?} ({:.0} mm) wrapped {buried} cm ({:.0}) gap {:.0?} front low {:.0} tip {:+.0} moved {:.0}/{:.0}", if side { "L" } else { "R" }, t.gone()[usize::from(side)] / whole[usize::from(side)] * 100.0, within.len(), within.iter().map(|d| d.0).fold(0.0, f32::max) * 1e3, deepest * 1e3, gaps.get(gaps.len() / 2), front_low.min(0.999) * 1e3, deep * 1e3, moved[moved.len() / 2], moved[moved.len() * 99 / 100]);

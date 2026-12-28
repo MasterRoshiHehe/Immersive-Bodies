@@ -340,7 +340,23 @@ fn owned_at(inventory: usize) -> Option<HashSet<u32>> {
 
 /// Clothes, shoes, jewelry, bags and masks. Never the body, hair, make-up or tattoos.
 pub(super) fn is_clothes(slot: u32) -> bool {
-    FULL_NAKED_STRIP.contains(&slot) || is_mask_slot(slot)
+    FULL_NAKED_STRIP.contains(&slot) || is_mask_slot(slot) || more_slots().contains(&slot)
+}
+
+/// Slots that a piece the menu put on turned up in, beyond the known ones (user, 28 Dec 2026: towels preview, but do not
+/// stay on). Until the game is closed.
+static MORE_SLOTS_SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn more_slots() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    MORE_SLOTS_SEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What was asked for is on in a slot not counted as clothing: count it, or it is taken for refused.
+pub(super) fn learn_slot(slot: u32, item: u32) {
+    if !is_clothes(slot) {
+        more_slots().push(slot);
+        tracing::info!("vi_body [outfits]: {item:08x} is worn in slot {slot:08x}, counted as clothing from now");
+    }
 }
 
 pub(super) fn is_clothes_item(item: u32) -> bool {
@@ -511,6 +527,16 @@ pub(super) mod tests {
         let all = h.put(vec![0, 0, roots, 2]);
         assert!(Catalogue::read_at(all as usize, true, &WORDS).is_none(), "Jason has no list here");
         Catalogue::read_at(all as usize, false, &WORDS).unwrap()
+    }
+
+    #[test]
+    fn a_slot_that_the_menus_piece_turns_up_in_counts_as_clothing() {
+        const TOWEL_SLOT: u32 = 0x0000_7077;
+        assert!(!is_clothes(TOWEL_SLOT));
+        learn_slot(TOWEL_SLOT, 1);
+        learn_slot(TOWEL_SLOT, 1);
+        assert!(is_clothes(TOWEL_SLOT));
+        assert_eq!(more_slots().iter().filter(|&&s| s == TOWEL_SLOT).count(), 1);
     }
 
     #[test]
