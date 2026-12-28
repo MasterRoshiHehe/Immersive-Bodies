@@ -301,9 +301,11 @@ const KEEPS_BESIDE: f32 = 20.0;
 const OVER_EDGE: f32 = 0.018;
 const ROLL_SIZE: f32 = 1.6;
 const ROLL_MOST: f32 = 0.050;
-/// The roll is highest at this way from the edge, and gone this much further on.
-const ROLL_RISE: f32 = 0.012;
-const ROLL_GONE: f32 = 0.050;
+/// The roll is highest this many times its height from the edge, a round lip, but no closer than this; and it is gone
+/// this much further on.
+const ROLL_ROUND: f32 = 1.4;
+const ROLL_RISE: f32 = 0.010;
+const ROLL_GONE: f32 = 0.085;
 /// Cloth that stands higher than this over the skin as made has no edge that presses.
 const HIGH_EDGE: f32 = 0.009;
 /// Skin stays this far under cloth.
@@ -322,12 +324,13 @@ pub fn ease(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// The roll beside the cloth at this way from its edge, 0..1: round and steep at the edge, so that it does not cut
-/// through the cloth, then slowly down to the chest.
-pub fn rolls(edge: f32) -> f32 {
-    let up = 1.0 - (edge / ROLL_RISE).min(1.0);
-    let on = ((edge - ROLL_RISE) / ROLL_GONE).clamp(0.0, 1.0);
-    (1.0 - up * up).sqrt() * (1.0 - on * on).powi(2)
+/// A roll that is `high`, at this way from the edge of the cloth, 0..1: it comes up out of the edge in a round bow, then
+/// stays full and round up to the chest.
+pub fn rolls(edge: f32, high: f32) -> f32 {
+    let rise = (high * ROLL_ROUND).max(ROLL_RISE);
+    let up = 1.0 - (edge / rise).min(1.0);
+    let on = ((edge - rise) / ROLL_GONE).clamp(0.0, 1.0);
+    (1.0 - up * up) * (1.0 - on * on)
 }
 
 /// How deep a top presses away from its edges, and how much deeper at `edge` from one. Metres in the mesh as made.
@@ -358,7 +361,7 @@ pub struct Held {
 
 /// Past the known points the skin stops giving within this way.
 const FADE: f32 = 0.014;
-const FADE_OUT: f32 = 0.030;
+const FADE_OUT: f32 = 0.060;
 
 /// `None`: this place is not on a breast and never moves.
 pub fn held(p: V) -> Option<Held> {
@@ -439,10 +442,6 @@ impl Field {
         out
     }
 
-    pub fn tight(&self) -> f32 {
-        self.tight
-    }
-
     /// How much bare skin comes out: what the cloth presses away on each breast goes to the skin beside it, and where the
     /// cloth presses little, little comes out. `cells`: over [`patch`].
     pub fn swell(&mut self, cells: &[Cell]) {
@@ -459,7 +458,12 @@ impl Field {
     /// The way of any place on the skin. The 130 points are too far apart to show an edge, so a finer mesh gets the
     /// shape itself, with the swelling that was found for the breast it belongs to.
     pub fn at(&self, held: Held, cell: Cell) -> f32 {
-        self.level(held, cell) + if cell.height.is_none() { self.roll(held, cell) * rolls(cell.edge) } else { 0.0 }
+        self.level(held, cell) + if cell.height.is_none() {
+            let high = self.roll(held, cell);
+            high * rolls(cell.edge, high)
+        } else {
+            0.0
+        }
     }
 
     /// The same without the roll beside the cloth.
@@ -476,6 +480,12 @@ impl Field {
             None => edge * (-cell.edge / SPILL).exp(),
         };
         way * if way > 0.0 { held.swells } else { held.gives }
+    }
+
+    /// Skin under cloth that stands this high over the skin as made comes no higher than this. A top that presses nothing
+    /// lets it be as it was made.
+    pub fn under(&self, height: f32) -> f32 {
+        (height - BELOW).max(-MOST_IN / self.size) * ease(self.tight / 0.5)
     }
 
     /// How high a roll stands beside the cloth here. The tighter the top and the bigger the breast, the higher.

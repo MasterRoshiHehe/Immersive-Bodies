@@ -35,12 +35,8 @@ const CHECK_MS: u64 = 1_000;
 const RETRY_MS: u64 = 2_000;
 /// The renderer draws from its own copy, which for a mesh that was just loaded can be made after ours was shown.
 const AGAIN_MS: [u64; 3] = [1_000, 3_000, 8_000];
-/// A point slides to the edge of the cloth when it is within this share of the line it is on, for tops from about this
-/// tight on.
-const SLIDE: f32 = 0.75;
-const SLIDE_FROM: f32 = 0.5;
 /// The roll beside the cloth leans over it by this share of its height, within this way of the edge.
-const LEAN: f32 = 0.15;
+const LEAN: f32 = 0.10;
 const LEANS: f32 = 0.040;
 /// This much of the roll is not there where the skin faces sideways.
 const AT_THE_SIDE: f32 = 0.7;
@@ -117,12 +113,37 @@ fn normal(w: u32) -> V {
     unit([x, y, z])
 }
 
+/// The two axes across a normal from which the game counts the angle of its tangent (Duff et al. 2017).
+fn axes_of(n: V) -> [V; 2] {
+    let s = if n[2] >= 0.0 { 1.0 } else { -1.0 };
+    let q = -1.0 / (s + n[2]);
+    let b = n[0] * n[1] * q;
+    [[1.0 + s * n[0] * n[0] * q, s * b, -s * n[0]], [b, s + n[1] * n[1] * q, -n[1]]]
+}
+
+/// The way of the skin's picture that a normal's word holds beside the normal: bits 20 to 29, the angle in its axes. The
+/// fine relief of the skin is lit by it.
+fn tangent(w: u32) -> V {
+    let [x, y] = axes_of(normal(w));
+    let (sin, cos) = ((w >> 20 & 1023) as f32 / -1023.0 * std::f32::consts::TAU).sin_cos();
+    std::array::from_fn(|k| x[k] * cos + y[k] * sin)
+}
+
+/// The word with the normal `n`: its tangent stays as near to the old one as it can. The axes differ from normal to
+/// normal, so the angle has to be counted again, or the relief is lit from anywhere.
 fn pack_normal(old: u32, n: V) -> u32 {
+    // A few words lack the top bit that all others have, and mean something else.
+    if old >> 31 == 0 {
+        return old;
+    }
     let s = (n[0].abs() + n[1].abs() + n[2].abs()).max(1e-12);
     let [x, y, z] = n.map(|v| v / s);
     let (x, y) = if z < 0.0 { ((1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y)) } else { (x, y) };
     let f = |v: f32| ((v * 0.5 + 0.5) * 1023.0).round().clamp(0.0, 1023.0) as u32;
-    old & !0xF_FFFF | f(x) | f(y) << 10
+    let word = f(x) | f(y) << 10;
+    let (t, [a, b]) = (tangent(old), axes_of(normal(word)));
+    let turn = (dot(t, b).atan2(dot(t, a)) / -std::f32::consts::TAU).rem_euclid(1.0);
+    old & 0xC000_0000 | word | ((turn * 1023.0).round() as u32).min(1023) << 20
 }
 
 /// Tangents: three 10-bit numbers and a side.
@@ -300,69 +321,37 @@ impl Level {
         })
     }
 
+    /// Every place takes on some of what the places around it have, this many times over.
+    fn even(&self, of: &mut [f32], rounds: usize, limit: impl Fn(usize, f32) -> f32) {
+        let mut old = of.to_vec();
+        for _ in 0..rounds {
+            for (i, near) in self.neighbours.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+                let sum: f32 = near.iter().map(|&k| old[k as usize]).sum();
+                of[i] = limit(i, (old[i] + sum / near.len() as f32) * 0.5);
+            }
+            old.copy_from_slice(of);
+        }
+    }
+
     /// Which way each place goes for this field.
     fn ways(&self, field: &Field, cells: &[Cell]) -> Vec<V> {
-        let covered = |k: usize| cells[k].height.is_some();
-        let hold: Vec<f32> = self.held.iter().map(|h| h.gives.max(h.swells).min(0.25) * 4.0).collect();
-        // The edge of the cloth runs between the points of the mesh, and skin that dips in and comes up again there would
-        // be torn along its triangles. So of the two ends of each line under the edge, the nearer one slides along the
-        // skin to lie on the edge.
-        let mut on_edge = vec![false; cells.len()];
-        for (i, near) in self.neighbours.iter().enumerate() {
-            for &k in near.iter().filter(|&&k| covered(k as usize) != covered(i)) {
-                let k = k as usize;
-                let line = sub(self.places[i].0, self.places[k].0);
-                on_edge[i] |= cells[i].edge <= cells[k].edge && cells[i].edge < SLIDE * dot(line, line).sqrt();
-            }
-        }
-        let much = ease(field.tight() / SLIDE_FROM);
-        let mut slide: Vec<V> = (0..cells.len()).map(|i| if on_edge[i] { cells[i].to.map(|v| v * hold[i] * much) } else { [0.0; 3] }).collect();
-        // The points around them make room.
-        for _ in 0..3 {
-            let old = slide.clone();
-            for (i, near) in self.neighbours.iter().enumerate().filter(|(i, n)| !on_edge[*i] && !n.is_empty()) {
-                let sum = near.iter().fold([0.0; 3], |a: V, &k| std::array::from_fn(|c| a[c] + old[k as usize][c]));
-                slide[i] = sum.map(|v| v / near.len() as f32 * hold[i]);
-            }
-        }
-
-        let cell = |i: usize| if on_edge[i] { Cell { height: None, edge: 0.0, ..cells[i] } } else { cells[i] };
-        // Evens it out over about the same way in every mesh, but never across the edge of the cloth.
-        let even = |of: &mut Vec<f32>, rounds: usize, edge_too: bool| {
-            for _ in 0..rounds {
-                let old = of.clone();
-                for (i, near) in self.neighbours.iter().enumerate().filter(|(i, _)| edge_too || !on_edge[*i]) {
-                    let same = |k: usize| on_edge[k] || (covered(k) == covered(i) && !on_edge[i]) || (on_edge[i] && !covered(k));
-                    let (sum, n) = near.iter().map(|&k| k as usize).filter(|&k| same(k)).fold((0.0, 0.0), |a, k| (a.0 + old[k], a.1 + 1.0));
-                    if n > 0.0 {
-                        of[i] = (old[i] + sum / n) * 0.5;
-                    }
-                }
-            }
-        };
-        let mut way: Vec<f32> = (0..cells.len()).map(|i| field.level(self.held[i], cell(i))).collect();
-        even(&mut way, self.rounds, false);
-        // Only the height of the roll is evened out that far: its own round shape stays.
-        let mut roll: Vec<f32> = (0..cells.len()).map(|i| if covered(i) && !on_edge[i] { 0.0 } else { field.roll(self.held[i], cell(i)) * front(self.out[i]) }).collect();
-        even(&mut roll, self.rounds, true);
-        let mut over: Vec<V> = vec![[0.0; 3]; cells.len()];
-        for i in (0..cells.len()).filter(|&i| !covered(i) && !on_edge[i]) {
-            let (edge, up) = (cells[i].edge, roll[i] * rolls(cells[i].edge));
-            way[i] += up;
-            // It leans over the edge, the most where it is steep.
-            over[i] = cells[i].to.map(|v| v / edge.max(1e-4) * up * LEAN * (1.0 - ease(edge / LEANS)));
-        }
-        even(&mut way, self.rounds / 4, false);
-        // The way sideways too, or the lip over the edge folds.
-        for _ in 0..self.rounds / 4 {
-            let old = over.clone();
-            for (i, near) in self.neighbours.iter().enumerate().filter(|(i, n)| !covered(*i) && !on_edge[*i] && !n.is_empty()) {
-                let sum = near.iter().fold([0.0; 3], |a: V, &k| std::array::from_fn(|c| a[c] + old[k as usize][c]));
-                over[i] = std::array::from_fn(|c| (old[i][c] + sum[c] / near.len() as f32) * 0.5);
-            }
-        }
+        let n = cells.len();
+        let hold: Vec<f32> = self.held.iter().map(|h| (h.gives.max(h.swells) * 2.0).min(1.0)).collect();
+        // How high the roll is changes slowly along the edge.
+        let mut roll: Vec<f32> = (0..n).map(|i| field.roll(self.held[i], cells[i]) * front(self.out[i])).collect();
+        self.even(&mut roll, self.rounds * 2, |_, v| v);
+        let mut way: Vec<f32> = (0..n).map(|i| field.level(self.held[i], cells[i]) + if cells[i].height.is_none() { roll[i] * rolls(cells[i].edge, roll[i]) } else { 0.0 }).collect();
+        // The edge of the cloth runs between the points of the mesh, so what follows it point by point is jagged. The
+        // skin is evened out across the edge, and only has to stay under the cloth where there is cloth.
+        self.even(&mut way, self.rounds, |i, v| cells[i].height.map_or(v, |h| v.min(field.under(h))));
+        // It leans over the edge, the most where it is steep.
+        let mut over: [Vec<f32>; 3] = std::array::from_fn(|c| (0..n).map(|i| {
+            let edge = cells[i].edge;
+            if cells[i].height.is_some() { 0.0 } else { cells[i].to[c] / edge.max(1e-4) * way[i].max(0.0) * LEAN * (1.0 - ease(edge / LEANS)) }
+        }).collect());
+        over.iter_mut().for_each(|o| self.even(o, self.rounds, |_, v| v));
         // And it fades out where the skin has nothing to give.
-        (0..cells.len()).map(|i| std::array::from_fn(|k| slide[i][k] + (over[i][k] + self.out[i][k] * way[i]) * hold[i])).collect()
+        (0..n).map(|i| std::array::from_fn(|c| (over[c][i] + self.out[i][c] * way[i]) * hold[i])).collect()
     }
 
     /// The words of the moving part when every place has gone its way.
@@ -909,6 +898,9 @@ mod tests {
                 let text: String = l.places.iter().zip(&way).map(|((p, n), w)| format!("{} {} {} {} {} {} {} {} {}\n", p[0], p[1], p[2], n[0], n[1], n[2], w[0], w[1], w[2])).collect();
                 let faces: String = l.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < l.places.len())).map(|f| format!("f {} {} {}\n", f[0], f[1], f[2])).collect();
                 std::fs::write(format!("{to}/{}.txt", top.rsplit('/').next().unwrap()), text + &faces).unwrap();
+                let words = l.shaped(&way);
+                let text: String = l.spots.iter().flatten().map(|&s| format!("{} {} {}\n", l.first + s as usize, words.points[s as usize], words.normals[s as usize])).collect();
+                std::fs::write(format!("{to}/{}.words", top.rsplit('/').next().unwrap()), text).unwrap();
             }
 
             // The whole way: worn, eased in, told to ogc-cloth, and everything back when the top comes off.
@@ -961,6 +953,13 @@ mod tests {
         for n in [[0.0, 0.0, 1.0], [0.3, -0.8, -0.5], [-0.9, 0.1, -0.1]] {
             let n = unit(n);
             assert!(dot(normal(pack_normal(0x8000_0000, n)), n) > 0.9999);
+            // The tangent only tips over with the normal, wherever the axes jump to.
+            let old = pack_normal(0xC000_0000 | 700 << 20, unit([n[0] + 0.2, n[1], n[2] - 0.1]));
+            let (new, was) = (pack_normal(old, n), tangent(old));
+            let along = dot(was, n);
+            let want = unit(std::array::from_fn(|k| was[k] - n[k] * along));
+            assert!(dot(tangent(new), want) > 0.9998 && dot(tangent(new), n).abs() < 0.004 && new >> 30 == 3);
+            assert_eq!(pack_normal(0x1234_5678, n), 0x1234_5678, "a word of another kind stays");
             let t = pack_tangent(0x4000_0000 | 1023 | 511 << 10 | 511 << 20, n);
             let v: V = std::array::from_fn(|k| (t >> (10 * k) & 1023) as f32 / 1023.0 * 2.0 - 1.0);
             assert!(dot(v, n).abs() < 0.004 && t >> 30 == 1);
