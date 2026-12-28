@@ -3928,6 +3928,29 @@ pub struct WorkoutConfig {
     pub days: f32,
     /// Minutes of play for a full change, only used when `days` is 0.
     pub minutes: f32,
+    /// Strength trained before there were ten levels. Only used with ten levels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carry_over: Option<CarryOver>,
+}
+
+/// At `level` (1 to 10) the body has `muscle` (`0.0..=1.0`) of the muscular preset. Above it the rest comes in even
+/// steps up to level 10, below it goes evenly down to nothing at level 1.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CarryOver {
+    pub level: f32,
+    pub muscle: f32,
+}
+
+impl CarryOver {
+    fn is_usable(&self) -> bool {
+        self.level > 1.0 && self.level < 10.0 && (0.0..=1.0).contains(&self.muscle)
+    }
+
+    /// `share` is how far the strength is from level 1 (0) to level 10 (1).
+    pub fn apply(&self, share: f32) -> f32 {
+        let at = (self.level - 1.0) / 9.0;
+        if share <= at { self.muscle * share / at } else { self.muscle + (1.0 - self.muscle) * (share - at) / (1.0 - at) }
+    }
 }
 
 impl Default for WorkoutConfig {
@@ -3941,6 +3964,7 @@ impl Default for WorkoutConfig {
             default_breasts: 0.25,
             days: 14.0,
             minutes: 30.0,
+            carry_over: None,
         }
     }
 }
@@ -3960,6 +3984,7 @@ impl WorkoutConfig {
         } else {
             d.minutes
         };
+        self.carry_over = self.carry_over.filter(CarryOver::is_usable);
         self
     }
 }
@@ -4799,12 +4824,25 @@ mod tests {
     }
 
     #[test]
+    fn a_carry_over_that_makes_no_sense_is_left_out() {
+        let read = |t: &str| serde_json::from_str::<WorkoutConfig>(t).unwrap().sanitized().carry_over;
+        assert_eq!(read(r#"{"enabled":true}"#), None);
+        assert_eq!(read(r#"{"carry_over":{"level":1.0,"muscle":0.5}}"#), None);
+        assert_eq!(read(r#"{"carry_over":{"level":3.0,"muscle":1.5}}"#), None);
+        assert_eq!(read(r#"{"carry_over":{"level":3.0,"muscle":0.5}}"#), Some(CarryOver { level: 3.0, muscle: 0.5 }));
+    }
+
+    #[test]
     fn another_program_can_read_and_change_the_settings() {
         let root = std::env::temp_dir().join(format!("vi-phone-{}", std::process::id()));
         let store = BodyStore::new(root.clone());
         store.write_missing_settings().unwrap();
         assert!(store.physics_path().exists() && store.workout_path(CharacterSlot::Lucia).exists());
-        let cfg = WorkoutConfig { enabled: true, ..Default::default() };
+        let cfg = WorkoutConfig {
+            enabled: true,
+            carry_over: Some(CarryOver { level: 3.3333, muscle: 0.3111 }),
+            ..Default::default()
+        };
         store.save_workout(CharacterSlot::Lucia, &cfg).unwrap();
         store.write_missing_settings().unwrap();
         assert_eq!(store.reload_workout(CharacterSlot::Lucia), Some(cfg), "existing settings are kept");

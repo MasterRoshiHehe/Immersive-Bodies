@@ -686,6 +686,27 @@ pub fn save_and_assign_preset(slot: CharacterSlot, preset: &BodyPreset) -> Resul
     Ok(slug)
 }
 
+/// Writes `preset` into the user's own preset `slug`. What each character wears stays as it is.
+pub fn overwrite_custom_preset(slug: &str, preset: &BodyPreset) -> Result<(), String> {
+    if is_starter_slug(slug) {
+        return Err("built-in starter presets cannot be changed".to_owned());
+    }
+    let m = STATE.get().ok_or_else(|| "state not initialized".to_owned())?;
+    let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+    commit_preset(&mut st, PresetFile::Body(Some(preset)), Some(slug), slug, None, None)?;
+    drop(st);
+    bump_generation();
+    Ok(())
+}
+
+/// The name a new preset called `base` would get: with a number if it is taken.
+pub fn free_preset_name(base: &str) -> String {
+    let Some(m) = STATE.get() else { return base.to_owned() };
+    let st = m.lock().unwrap_or_else(|e| e.into_inner());
+    available_name(base, None, |key| is_starter_slug(key) || st.presets.contains_key(key))
+        .map_or_else(|_| base.to_owned(), |(name, _)| name)
+}
+
 /// Sanitizes a user-typed preset name (strips control chars and Scaleform markup tags `< > ~`,
 /// collapses whitespace, and caps length at 32 characters).
 pub fn sanitize_preset_name(raw: &str) -> String {
@@ -883,6 +904,16 @@ pub fn save_named_new_preset_and_assign(
     requested_name: &str,
     preset: &BodyPreset,
 ) -> Result<(String, String), String> {
+    save_named_new_preset(slot, requested_name, preset, true)
+}
+
+/// The same; `assign`: whether it also becomes the body `slot` wears.
+pub fn save_named_new_preset(
+    slot: CharacterSlot,
+    requested_name: &str,
+    preset: &BodyPreset,
+    assign: bool,
+) -> Result<(String, String), String> {
     let m = STATE.get().ok_or_else(|| "state not initialized".to_owned())?;
     let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -917,7 +948,7 @@ pub fn save_named_new_preset_and_assign(
     {
         to_save.description = format!("Custom body preset created in-game for {}.", slot.display_name());
     }
-    commit_preset(&mut st, PresetFile::Body(Some(&to_save)), None, &slug, Some(slot), None)?;
+    commit_preset(&mut st, PresetFile::Body(Some(&to_save)), None, &slug, assign.then_some(slot), None)?;
     drop(st);
     bump_generation();
     Ok((slug, new_name))

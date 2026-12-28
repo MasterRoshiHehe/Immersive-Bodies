@@ -6,6 +6,9 @@
 //!
 //! A row does here exactly what it does in the wardrobe (`step_row`, `reset_single_row`, `commit_current_draft`, ...).
 //! New here are the face shape rows, setting a value directly, choosing from a list, and undo.
+//!
+//! One difference: a body preset is opened here without being worn. What the lead wears, and which presets the workout
+//! body grows into, changes only through "Use as" (see [`Place`]), so every one of them can be edited.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -19,7 +22,7 @@ use crate::{face_mesh, obody_ui};
 
 /// The menu's tabs, and under each one its headings in order. A heading belongs to one tab.
 const TABS: &[(&str, &[&str])] = &[
-    ("Presets", &["Body Preset", "Face Preset", "Everything"]),
+    ("Presets", &["Body Preset", "Open One of Your Bodies", "Use This Preset as", "Face Preset", "Everything"]),
     ("Character", &["Character Swap", "Skin Colour"]),
     ("Body", &["Chest", "Waist", "Hips and Butt", "Legs", "Shoulders and Back", "Arms", "Anatomy", "Motion", "Limits"]),
     ("Skin", &["Skin Details", "Body Hair"]),
@@ -66,6 +69,101 @@ enum Act {
     ResetAll,
     ClearMakeup,
     RemoveHair,
+    // The menu's script knows some of these by number, so new ones go to the end.
+    OpenDefault,
+    OpenMuscular,
+    OpenFat,
+    OpenBoth,
+    UseDefault,
+    UseMuscular,
+    UseFat,
+    UseBoth,
+}
+
+/// A preset is one of the lead's bodies when it stands in one of these places: the body worn, and the three that the
+/// workout body grows into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    Default,
+    Muscular,
+    Fat,
+    Both,
+}
+
+impl Place {
+    const ALL: [Self; 4] = [Self::Default, Self::Muscular, Self::Fat, Self::Both];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Muscular => "Muscular",
+            Self::Fat => "Fat",
+            Self::Both => "Muscular + Fat",
+        }
+    }
+
+    fn open(self) -> Act {
+        [Act::OpenDefault, Act::OpenMuscular, Act::OpenFat, Act::OpenBoth][self as usize]
+    }
+
+    fn take(self) -> Act {
+        [Act::UseDefault, Act::UseMuscular, Act::UseFat, Act::UseBoth][self as usize]
+    }
+
+    fn of(kind: WardrobeRowKind) -> Option<Self> {
+        Some(match kind {
+            WardrobeRowKind::WorkoutMuscular => Self::Muscular,
+            WardrobeRowKind::WorkoutFat => Self::Fat,
+            WardrobeRowKind::WorkoutBoth => Self::Both,
+            _ => return None,
+        })
+    }
+
+    fn field(self, c: &mut WorkoutConfig) -> Option<&mut String> {
+        match self {
+            Self::Default => None,
+            Self::Muscular => Some(&mut c.muscular_preset),
+            Self::Fat => Some(&mut c.fat_preset),
+            Self::Both => Some(&mut c.muscular_fat_preset),
+        }
+    }
+
+    fn slug(self, slot: CharacterSlot) -> String {
+        let mut c = state::workout(workout_lead(slot));
+        self.field(&mut c).map_or_else(|| state::assigned_slug(slot), |s| s.clone())
+    }
+
+    fn put(self, slot: CharacterSlot, slug: &str) {
+        let lead = workout_lead(slot);
+        let mut c = state::workout(lead);
+        match self.field(&mut c) {
+            Some(at) => {
+                *at = slug.to_owned();
+                state::set_workout(lead, c);
+            }
+            None => state::assign_preset_slug(slot, slug.to_owned()),
+        }
+    }
+
+    /// The places a preset stands in. Stock is only ever worn: in the other places it means that there is none.
+    fn having(slot: CharacterSlot, slug: &str) -> Vec<Self> {
+        Self::ALL.into_iter().filter(|p| p.slug(slot) == slug && (*p == Self::Default || !slug.is_empty())).collect()
+    }
+
+    /// The name of the preset in this place.
+    fn shown(self, slot: CharacterSlot) -> String {
+        match (state::load_preset_by_slug(&self.slug(slot)), self) {
+            (Some(p), _) => p.name,
+            (None, Self::Default) => "Vanilla Stock".to_owned(),
+            (None, Self::Both) => "Mix of both".to_owned(),
+            (None, _) => "None".to_owned(),
+        }
+    }
+}
+
+/// `Default, Muscular`
+fn listed(places: &[Place]) -> String {
+    places.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -162,6 +260,14 @@ fn rows(slot: CharacterSlot) -> Vec<(Row, &'static str)> {
         (Act::NewBody, "Body Preset"),
         (Act::RenameBody, "Body Preset"),
         (Act::DeleteBody, "Body Preset"),
+        (Act::OpenDefault, "Open One of Your Bodies"),
+        (Act::OpenMuscular, "Open One of Your Bodies"),
+        (Act::OpenFat, "Open One of Your Bodies"),
+        (Act::OpenBoth, "Open One of Your Bodies"),
+        (Act::UseDefault, "Use This Preset as"),
+        (Act::UseMuscular, "Use This Preset as"),
+        (Act::UseFat, "Use This Preset as"),
+        (Act::UseBoth, "Use This Preset as"),
         (Act::SaveFace, "Face Preset"),
         (Act::NewFace, "Face Preset"),
         (Act::RenameFace, "Face Preset"),
@@ -313,7 +419,17 @@ fn choices(kind: WardrobeRowKind, slot: CharacterSlot, d: &BodyPreset) -> Option
         SESSION.lock().ok().and_then(|s| get(&s).clone()).unwrap_or_default()
     };
     Some(match kind {
-        W::PresetCycle => named(state::preset_list_for_slot(slot), &session(|s| &s.selected_slug)),
+        W::PresetCycle => {
+            let mut list = state::preset_list_for_slot(slot);
+            let places = Place::ALL.map(|p| (p, p.slug(slot)));
+            for (slug, name) in &mut list {
+                let in_use: Vec<_> = places.iter().filter(|(_, s)| !s.is_empty() && s == slug).map(|(p, _)| *p).collect();
+                if !in_use.is_empty() {
+                    let _ = write!(name, " ({})", listed(&in_use));
+                }
+            }
+            named(list, &session(|s| &s.selected_slug))
+        }
         W::FacePresetCycle => named(state::face_preset_list_for_slot(slot), &session(|s| &s.selected_face_slug)),
         W::Groom(cat) => {
             let (at, names) = hair_makeup::choices(cat);
@@ -323,10 +439,7 @@ fn choices(kind: WardrobeRowKind, slot: CharacterSlot, d: &BodyPreset) -> Option
         W::CharHair => char_mix::choices(slot, MixChannel::Hair),
         W::CharBody => char_mix::choices(slot, MixChannel::Body),
         W::WorkoutMuscular | W::WorkoutFat | W::WorkoutBoth => {
-            let lead = workout_lead(slot);
-            let mut c = state::workout(lead);
-            let now = workout_slug(kind, &mut c)?.clone();
-            named(state::preset_list_for_slot(lead), &now)
+            named(state::preset_list_for_slot(workout_lead(slot)), &Place::of(kind)?.slug(slot))
         }
         W::HeadEthnicity => all!(HeadEthnicity, x.head_ethnicity),
         W::BodySkinShade => all!(BodySkinShade, x.body_skin_shade),
@@ -349,13 +462,134 @@ fn choices(kind: WardrobeRowKind, slot: CharacterSlot, d: &BodyPreset) -> Option
     })
 }
 
-fn workout_slug(kind: WardrobeRowKind, c: &mut WorkoutConfig) -> Option<&mut String> {
-    match kind {
-        WardrobeRowKind::WorkoutMuscular => Some(&mut c.muscular_preset),
-        WardrobeRowKind::WorkoutFat => Some(&mut c.fat_preset),
-        WardrobeRowKind::WorkoutBoth => Some(&mut c.muscular_fat_preset),
-        _ => None,
+/// Puts a body preset on the character to look at and edit. The lead's own bodies stay what they are.
+fn open_preset(slot: CharacterSlot, slug: &str) {
+    let Some(mut draft) = draft_of(slot) else { return };
+    if slug.is_empty() {
+        draft.clear_body_to_stock();
+        draft.name = "Vanilla Stock".to_owned();
+    } else if let Some(p) = state::load_preset_by_slug(slug) {
+        draft.apply_body_only_from(&p);
+    } else {
+        return;
     }
+    if let Ok(mut s) = SESSION.lock() {
+        // An old preset with the face in it and no face preset yet: the face on now is kept, as in the wardrobe.
+        if s.selected_face_slug.as_deref().unwrap_or("").is_empty() && draft.has_any_face_data() {
+            s.modified_face_sliders = true;
+        }
+        s.selected_slug = Some(slug.to_owned());
+        s.modified_sliders = false;
+        s.dirty_session = s.modified_face_sliders;
+        s.pending_delete_slug = None;
+    }
+    sync_preset_cycle_idx(slot, slug);
+    state::set_ingame_draft(Some((slot, draft)));
+    body_details::update_desired_details();
+}
+
+/// A name for a changed preset that must not go into the file it came from.
+fn copy_name(slot: CharacterSlot, open: &str, name: &str, place: Option<Place>) -> String {
+    let what = match place {
+        None | Some(Place::Default) => "Custom",
+        Some(Place::Both) => "Muscular Fat",
+        Some(p) => p.name(),
+    };
+    let base = if open.is_empty() { slot.display_name() } else { name };
+    let base = ["Custom", "Muscular Fat", "Muscular", "Fat"].iter().find_map(|e| base.strip_suffix(e)?.strip_suffix(' ')).unwrap_or(base);
+    // The longest name a preset can have is 32. Whole words, if there is more than one.
+    let mut fits: String = base.chars().take(31 - what.len()).collect();
+    if fits.len() < base.len()
+        && let Some(at) = fits.rfind(' ')
+    {
+        fits.truncate(at);
+    }
+    state::free_preset_name(&format!("{} {what}", fits.trim()))
+}
+
+/// Where a changed body goes when it is saved, for `place` or for none.
+struct Target {
+    slug: String,
+    changed: bool,
+    /// The places the open preset stands in.
+    places: Vec<Place>,
+    /// `None`: into the open preset itself.
+    copy: Option<String>,
+}
+
+fn target(slot: CharacterSlot, d: &BodyPreset, place: Option<Place>) -> Target {
+    let (_, slug, changed) = Marks::take().preset;
+    let slug = slug.unwrap_or_default();
+    let places = Place::having(slot, &slug);
+    let changed = changed && !(slug.is_empty() && d.is_body_vanilla_passthrough());
+    // Used for one place, it must not change under another one.
+    let own = !state::is_starter_slug(&slug)
+        && state::load_preset_by_slug(&slug).is_some()
+        && place.is_none_or(|p| places.iter().all(|q| *q == p));
+    let copy = (!own).then(|| copy_name(slot, &slug, &d.name, place));
+    Target { slug, changed, places, copy }
+}
+
+/// Saves the open body preset if it was changed, and puts it in `place` if there is one. The answer is a line for the player.
+fn save_body(slot: CharacterSlot, place: Option<Place>) -> Result<String, String> {
+    let mut draft = draft_of(slot).ok_or("There is no body to save.")?;
+    let to = target(slot, &draft, place);
+    let (before, mut slug) = (draft.name.clone(), to.slug.clone());
+    let mut places = to.places.clone();
+    if to.changed {
+        match &to.copy {
+            None => state::overwrite_custom_preset(&slug, &body_only(slot, &draft))?,
+            Some(name) => {
+                (slug, draft.name) = state::save_named_new_preset(slot, name, &body_only(slot, &draft), false)?;
+                if place.is_none() {
+                    // The preset it came from can not be changed, so the copy stands in for it.
+                    places.iter().for_each(|p| p.put(slot, &slug));
+                } else {
+                    places.clear();
+                }
+            }
+        }
+        opened(slot, &slug);
+        tracing::info!("vi_body [race menu]: body saved as {slug:?}, for {place:?}");
+    }
+    if let Some(p) = place {
+        p.put(slot, &slug);
+        places = vec![p];
+    }
+    let name = draft.name.clone();
+    state::set_ingame_draft(Some((slot, draft)));
+    let mut said = match (to.changed, &to.copy) {
+        (false, _) => String::new(),
+        (true, None) => format!("Saved: {name}."),
+        (true, Some(_)) => format!("Saved as {name}. {before} stays as it was."),
+    };
+    if !places.is_empty() {
+        let who = if said.is_empty() { name.as_str() } else { "It" };
+        said = format!("{said} {who} is {}'s {} body now.", slot.display_name(), listed(&places)).trim_start().to_owned();
+        if places.iter().all(|p| *p != Place::Default) && !state::workout(workout_lead(slot)).enabled {
+            said.push_str(" Switch Workout Body on in the Workout tab to see it in the game.");
+        }
+    }
+    Ok(said)
+}
+
+/// Without the face: a body preset never changes that.
+fn body_only(slot: CharacterSlot, draft: &BodyPreset) -> BodyPreset {
+    let mut body = draft.clone();
+    body.clear_face_to_stock();
+    body.gender = if slot.is_male() { BodyGender::Male } else { BodyGender::Female };
+    body
+}
+
+/// The session's marks after `slug` was written.
+fn opened(slot: CharacterSlot, slug: &str) {
+    if let Ok(mut s) = SESSION.lock() {
+        s.selected_slug = Some(slug.to_owned());
+        s.modified_sliders = false;
+        s.dirty_session = s.modified_face_sliders;
+        s.pending_delete_slug = None;
+    }
+    sync_preset_cycle_idx(slot, slug);
 }
 
 fn choose(row: Row, to: usize, slot: CharacterSlot, now: u64) {
@@ -373,10 +607,15 @@ fn choose(row: Row, to: usize, slot: CharacterSlot, now: u64) {
         return;
     }
     match kind {
-        W::PresetCycle | W::FacePresetCycle => {
+        W::PresetCycle => {
+            if let Some((slug, _)) = state::preset_list_for_slot(slot).get(to) {
+                open_preset(slot, slug);
+            }
+        }
+        W::FacePresetCycle => {
             let before = (to + list.len() - 1) % list.len();
             if let Ok(mut s) = SESSION.lock() {
-                if kind == W::PresetCycle { s.preset_cycle_idx = before } else { s.face_preset_cycle_idx = before }
+                s.face_preset_cycle_idx = before;
             }
             step_row(i, 1.0, false, now);
         }
@@ -390,13 +629,10 @@ fn choose(row: Row, to: usize, slot: CharacterSlot, now: u64) {
             mark_face();
         }
         W::WorkoutMuscular | W::WorkoutFat | W::WorkoutBoth => {
-            let lead = workout_lead(slot);
-            let mut c = state::workout(lead);
-            if let (Some(slug), Some((new, _))) =
-                (workout_slug(kind, &mut c), state::preset_list_for_slot(lead).into_iter().nth(to))
+            if let (Some(place), Some((new, _))) =
+                (Place::of(kind), state::preset_list_for_slot(workout_lead(slot)).get(to))
             {
-                *slug = new;
-                state::set_workout(lead, c);
+                place.put(slot, new);
             }
         }
         // The body hair rows also set a mark in the draft, so they go there in steps, like the short lists.
@@ -456,6 +692,8 @@ impl Marks {
 struct Shot {
     draft: BodyPreset,
     marks: Marks,
+    /// The body preset that is worn; the one in `marks` is the one that is open.
+    worn: String,
     picks: HashMap<GroomCategory, (u32, u32)>,
     mix: (Option<String>, Option<String>, Option<String>),
     motion: BodyPhysicsConfig,
@@ -467,6 +705,7 @@ impl Shot {
         Some(Self {
             draft: draft_of(slot)?,
             marks: Marks::take(),
+            worn: state::assigned_slug(slot),
             picks: hair_makeup::picks(),
             mix: char_mix::persisted_mix_hex_strings(slot),
             motion: jiggle::config(),
@@ -479,8 +718,8 @@ impl Shot {
         let Some(is) = Self::take(slot) else { return };
         self.marks.put();
         state::set_ingame_draft(Some((slot, self.draft.clone())));
-        if self.marks.preset.1 != is.marks.preset.1 {
-            state::assign_preset_slug(slot, self.marks.preset.1.clone().unwrap_or_default());
+        if self.worn != is.worn {
+            state::assign_preset_slug(slot, self.worn.clone());
         }
         if self.marks.face.1 != is.marks.face.1 {
             state::assign_face_preset_slug(slot, self.marks.face.1.clone().unwrap_or_default());
@@ -668,8 +907,10 @@ impl Menu {
         }
         char_mix::end_session(self.slot);
         let marks = Marks::take();
-        if marks.preset.2 {
-            commit_current_draft(now, false);
+        if marks.preset.2
+            && let Err(e) = save_body(self.slot, None)
+        {
+            tracing::warn!("vi_body [race menu]: the body was not saved: {e}");
         }
         if marks.face.3 {
             commit_current_face_draft(now, false);
@@ -801,6 +1042,11 @@ impl Menu {
             // Big steps are for the long list of characters, small ones for the workout numbers.
             let swap = matches!(kind, WardrobeRowKind::CharFace | WardrobeRowKind::CharHair | WardrobeRowKind::CharBody);
             let other = if swap { size == 2 } else { size == 0 };
+            if kind == WardrobeRowKind::PresetCycle {
+                let Some((at, list)) = choices(kind, self.slot, &draft) else { return };
+                let to = (at as isize + dir as isize).rem_euclid(list.len() as isize) as usize;
+                return self.edit(row, now, |slot| choose(row, to, slot, now));
+            }
             self.edit(row, now, |_| step_row(i, dir, other, now));
         }
     }
@@ -849,6 +1095,7 @@ impl Menu {
                 select_row(i, now);
             }
         };
+        let mut said = None;
         match act {
             Act::ClearMakeup => {
                 self.edit(Row::Act(act), now, |_| press(WardrobeRowKind::ClearAllMakeup));
@@ -862,17 +1109,58 @@ impl Menu {
                 self.edit(Row::Act(act), now, |_| reset_to_stock(now));
                 return Some("Everything is back to the game's own. Undo brings it back.".to_owned());
             }
-            Act::SaveBody => commit_current_draft(now, false),
-            Act::NewBody => save_named_new_preset(name, now),
+            Act::OpenDefault | Act::OpenMuscular | Act::OpenFat | Act::OpenBoth => {
+                let place = Place::ALL.into_iter().find(|p| p.open() == act)?;
+                let slug = place.slug(slot);
+                if slug.is_empty() && place != Place::Default {
+                    return Some(format!("There is no {} preset yet. Open one above and use it as {}.", place.name(), place.name()));
+                }
+                self.edit(Row::Act(act), now, |slot| open_preset(slot, &slug));
+                return Some(format!("Open: {}, the {} body.", place.shown(slot), place.name()));
+            }
+            Act::SaveBody | Act::UseDefault | Act::UseMuscular | Act::UseFat | Act::UseBoth => {
+                let place = Place::ALL.into_iter().find(|p| p.take() == act);
+                let draft = draft_of(slot)?;
+                if place.is_none() && !target(slot, &draft, None).changed {
+                    return Some(format!("{} has no changes to save.", draft.name));
+                }
+                match save_body(slot, place) {
+                    Ok(text) => said = Some(text),
+                    Err(e) => return Some(format!("Not saved: {e}")),
+                }
+            }
+            Act::NewBody => {
+                let mut draft = draft_of(slot)?;
+                match state::save_named_new_preset(slot, name, &body_only(slot, &draft), false) {
+                    Ok((slug, name)) => {
+                        said = Some(format!("Saved: {name}. To wear it, use it as one of the four bodies below."));
+                        draft.name = name;
+                        state::set_ingame_draft(Some((slot, draft)));
+                        opened(slot, &slug);
+                    }
+                    Err(e) => return Some(format!("Not saved: {e}")),
+                }
+            }
             Act::RenameBody | Act::DeleteBody if !own_body => {
                 return Some("The presets that came with the mod stay as they are. Save a new one first.".to_owned());
             }
-            Act::RenameBody => apply_rename_custom_preset(&body, name, now),
+            Act::RenameBody => {
+                let worn = state::assigned_slug(slot);
+                apply_rename_custom_preset(&body, name, now);
+                if worn != body {
+                    state::assign_preset_slug(slot, worn);
+                }
+            }
             Act::DeleteBody => {
+                let places = listed(&Place::having(slot, &body));
                 if let Ok(mut s) = SESSION.lock() {
                     s.pending_delete_slug = Some(body);
                 }
                 delete_selected_custom_preset(now);
+                open_preset(slot, &state::assigned_slug(slot));
+                if !places.is_empty() {
+                    said = Some(format!("Preset deleted. {} has no {places} preset now.", slot.display_name()));
+                }
             }
             Act::SaveFace => commit_current_face_draft(now, false),
             Act::NewFace => save_named_new_face_preset(name, now),
@@ -894,10 +1182,14 @@ impl Menu {
         let is = Shot::take(self.slot)?;
         let (body, face) = names(&is);
         // From here on "discard" leaves the saved half alone. The other half still goes back to where it was.
-        if matches!(act, Act::SaveBody | Act::NewBody | Act::RenameBody | Act::DeleteBody) {
+        if !matches!(act, Act::SaveFace | Act::NewFace | Act::RenameFace | Act::DeleteFace) {
             self.saved.draft.apply_body_only_from(&is.draft);
             self.saved.draft.name = is.draft.name;
             self.saved.marks.preset = is.marks.preset;
+            self.saved.worn = is.worn;
+            let (at, now) = (&mut self.saved.workout, is.workout);
+            (at.muscular_preset, at.fat_preset, at.muscular_fat_preset) =
+                (now.muscular_preset, now.fat_preset, now.muscular_fat_preset);
         } else {
             let mut draft = is.draft;
             draft.apply_body_only_from(&self.saved.draft);
@@ -906,11 +1198,11 @@ impl Menu {
             self.saved.marks.face = is.marks.face;
             (self.saved.picks, self.saved.mix) = (is.picks, is.mix);
         }
-        Some(match act {
-            Act::SaveBody | Act::NewBody | Act::RenameBody => format!("Saved body preset: {body}"),
+        said.or_else(|| Some(match act {
+            Act::RenameBody => format!("Saved body preset: {body}"),
             Act::SaveFace | Act::NewFace | Act::RenameFace => format!("Saved face preset: {face}"),
             _ => "Preset deleted.".to_owned(),
-        })
+        }))
     }
 
     fn write_list(&self, row: Option<Row>) -> String {
@@ -946,13 +1238,20 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
         }
         Row::Act(a) => {
             let marks = Marks::take();
-            let body = || save_target_name(slot, marks.preset.1.as_deref(), &d.name);
+            let body = || {
+                let to = target(slot, d, None);
+                if to.changed { to.copy.unwrap_or_else(|| d.name.clone()) } else { "No changes".to_owned() }
+            };
             let face = || face_save_target_name(slot, marks.face.1.as_deref(), marks.face.2.as_deref());
             let (name, value) = match a {
                 Act::SaveBody => ("Save Body Preset", body()),
                 Act::NewBody => ("Save as New Body Preset", String::new()),
                 Act::RenameBody => ("Rename Body Preset", String::new()),
-                Act::DeleteBody => ("Delete Body Preset", String::new()),
+                Act::DeleteBody => {
+                    let slug = marks.preset.1.clone().unwrap_or_default();
+                    let own = !state::is_starter_slug(&slug);
+                    ("Delete Body Preset", if own { with_places(slot, &slug, &d.name) } else { String::new() })
+                }
                 Act::SaveFace => ("Save Face Preset", face()),
                 Act::NewFace => ("Save as New Face Preset", String::new()),
                 Act::RenameFace => ("Rename Face Preset", String::new()),
@@ -960,6 +1259,21 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
                 Act::ResetAll => ("Reset Everything", String::new()),
                 Act::ClearMakeup => ("Clear All Makeup", String::new()),
                 Act::RemoveHair => ("Remove All Body Hair", String::new()),
+                // The name says that changes are saved with it, the value what is in the place now.
+                _ => {
+                    let open = Place::ALL.into_iter().find(|p| p.open() == a);
+                    let Some(p) = open.or_else(|| Place::ALL.into_iter().find(|p| p.take() == a)) else {
+                        return Default::default();
+                    };
+                    let what = if open.is_some() {
+                        "Open "
+                    } else if target(slot, d, None).changed {
+                        "Save and Use as "
+                    } else {
+                        "Use as "
+                    };
+                    return (format!("{what}{}", p.name()), p.shown(slot));
+                }
             };
             return (name.to_owned(), value);
         }
@@ -984,7 +1298,19 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
             naming_display: None,
         }
     };
-    split_label(&format_row_label(kind, &view, d))
+    let (name, value) = split_label(&format_row_label(kind, &view, d));
+    if kind == WardrobeRowKind::PresetCycle {
+        return (format!("Open {name}"), value);
+    }
+    (name, value)
+}
+
+/// `Bombshell (Default, Fat)`
+fn with_places(slot: CharacterSlot, slug: &str, name: &str) -> String {
+    match listed(&Place::having(slot, slug)) {
+        places if places.is_empty() => name.to_owned(),
+        places => format!("{name} ({places})"),
+    }
 }
 
 /// `Lip Fullness: [====----] +10%` is a name and a value; the wardrobe's drawn bar and its hint are not needed here.
@@ -1035,6 +1361,9 @@ fn write_state(menu: Option<&Menu>, notice: &(u32, String)) -> String {
     put("face_changed", if is.marks.face.3 { "1" } else { "0" });
     put("undo", m.undo.last().map_or("", |(n, _)| n));
     put("redo", m.redo.last().map_or("", |(n, _)| n));
+    // The places of the open preset, and what is in each of the four now.
+    put("places", &listed(&Place::having(m.slot, is.marks.preset.1.as_deref().unwrap_or(""))));
+    put("bodies", &Place::ALL.map(|p| p.shown(m.slot).replace('|', " ")).join("|"));
     put("workout", if is.workout.enabled { "1" } else { "0" });
     put(
         "skin",
@@ -1254,6 +1583,7 @@ mod tests {
         for slot in LEADS {
             let gender = if slot.is_male() { BodyGender::Male } else { BodyGender::Female };
             state::set_ingame_draft(Some((slot, BodyPreset::stock("Test", gender))));
+            SESSION.lock().unwrap().active_slot = slot;
             let saved = Shot::take(slot).unwrap();
             let mut m = Menu {
                 slot,
@@ -1309,7 +1639,10 @@ mod tests {
             assert_eq!(said, format!("Saved face preset: {} Face", slot.display_name()));
             assert!(m.undo.is_empty());
             let said = m.run("act", &id("Save as New Body Preset"), &format!("{} Body", slot.display_name()), "", &mut list, 9_220).unwrap();
-            assert_eq!(said, format!("Saved body preset: {} Body", slot.display_name()));
+            assert!(said.starts_with(&format!("Saved: {} Body.", slot.display_name())), "{said}");
+            let mine = format!("{}_body", slot.display_name().to_lowercase());
+            assert_eq!(Marks::take().preset.1.as_deref(), Some(&*mine));
+            assert_eq!(state::assigned_slug(slot), "", "a new preset is not worn by itself");
             let mut files = Vec::new();
             let mut dirs = vec![root.clone()];
             while let Some(dir) = dirs.pop() {
@@ -1323,6 +1656,94 @@ mod tests {
             };
             assert!(read(&format!("{}_face.json", slot.display_name().to_lowercase())).contains("jaw_wm"));
             assert!(read(&format!("{}_body.json", slot.display_name().to_lowercase())).contains("tanlines"));
+
+            // The bodies of the lead: each can be opened, changed, and saved without touching another one.
+            let who = slot.display_name();
+            let lead = workout_lead(slot);
+            let starter = state::preset_list_for_slot(slot)
+                .into_iter()
+                .find(|(s, _)| !s.is_empty() && state::is_starter_slug(s))
+                .unwrap();
+            let clean_cfg = state::workout(lead);
+            state::set_workout(lead, WorkoutConfig { enabled: false, muscular_preset: starter.0.clone(), ..clean_cfg });
+            let act = |a: Act| Row::Act(a).id();
+            let calves = |v: &str, m: &mut Menu, list: &mut Option<String>| {
+                let slider = rows(slot).into_iter().map(|(r, _)| r).find(|r| matches!(r, Row::Studio(_, WardrobeRowKind::CalfBone))).unwrap();
+                m.run("set", &slider.id(), v, "", list, 30_000);
+            };
+            let calf = |slug: &str| state::load_preset_by_slug(slug).unwrap().bones.calf_bone_scale;
+            let (open, places) = (|| Marks::take().preset.1.unwrap(), || Place::ALL.map(|p| p.slug(slot)));
+
+            // As the default: nothing was changed, so nothing is written but the place.
+            m.run("tab", "0", "", "", &mut list, 10_000);
+            let said = m.run("act", &act(Act::UseDefault), "", "", &mut list, 10_000).unwrap();
+            assert_eq!(said, format!("{who} Body is {who}'s Default body now."));
+            assert!(line(&m, "Open Body Preset").contains(&format!("\t{who} Body\t")), "{}", line(&m, "Open Body Preset"));
+            assert!(line(&m, "Use as Default").contains(&format!("\t{who} Body\ta")));
+
+            // The default body, made stronger, for the muscular place: a copy, and the default stays.
+            calves("1.3", &mut m, &mut list);
+            assert!(line(&m, "Save and Use as Muscular").contains(&starter.1));
+            let was = calf(&mine);
+            let said = m.run("act", &act(Act::UseMuscular), "", "", &mut list, 31_000).unwrap();
+            assert!(said.starts_with(&format!("Saved as {who} Body Muscular. {who} Body stays as it was. It is {who}'s Muscular body now. Switch")), "{said}");
+            assert_eq!(places()[..2], [mine.clone(), format!("{mine}_muscular")]);
+            assert_eq!((calf(&mine), calf(&open())), (was, 1.3));
+
+            // It is open now. Saving goes into the same preset, also for the place it is in already.
+            calves("1.4", &mut m, &mut list);
+            assert_eq!(m.run("act", &id("Save Body Preset"), "", "", &mut list, 32_000).unwrap().split(" Switch").next().unwrap(),
+                format!("Saved: {who} Body Muscular. It is {who}'s Muscular body now."));
+            calves("1.5", &mut m, &mut list);
+            m.run("act", &act(Act::UseMuscular), "", "", &mut list, 33_000);
+            assert_eq!((calf(&open()), open()), (1.5, format!("{mine}_muscular")));
+            assert_eq!(places()[0], mine);
+
+            // Another one of the presets that came with the mod, in two places: a save makes a copy that takes both.
+            state::set_workout(lead, WorkoutConfig { enabled: true, fat_preset: starter.0.clone(), muscular_fat_preset: starter.0.clone(), ..state::workout(lead) });
+            m.run("list", &id("Open Body Preset"), "", "", &mut list, 34_000);
+            let presets = list.take().unwrap();
+            let entry = presets.lines().skip(1).find(|l| l.contains(&starter.1)).unwrap();
+            assert!(entry.ends_with(&format!("\t{} (Fat, Muscular + Fat)", starter.1)), "{entry}");
+            m.run("pick", &id("Open Body Preset"), entry.split('\t').next().unwrap(), "", &mut list, 34_000);
+            assert_eq!((open(), &places()[0]), (starter.0.clone(), &mine), "opening does not change what is worn");
+            assert_eq!(m.run("act", &id("Save Body Preset"), "", "", &mut list, 34_000).unwrap(), format!("{} has no changes to save.", starter.1));
+            m.run("undo", "", "", "", &mut list, 34_100);
+            m.run("act", &act(Act::OpenFat), "", "", &mut list, 34_200);
+            assert_eq!(open(), starter.0);
+            assert_eq!(m.run("undo", "", "", "", &mut list, 34_300).as_deref(), Some("Undone: Open Fat"));
+            assert_eq!(open(), format!("{mine}_muscular"));
+            m.run("act", &act(Act::OpenFat), "", "", &mut list, 34_400);
+            calves("1.2", &mut m, &mut list);
+            let said = m.run("act", &id("Save Body Preset"), "", "", &mut list, 35_000).unwrap();
+            assert!(said.ends_with(&format!("{} stays as it was. It is {who}'s Fat, Muscular + Fat body now.", starter.1)), "{said}");
+            let copy = open();
+            assert!(!state::is_starter_slug(&copy) && copy.ends_with("_custom"));
+            assert_eq!(places(), [mine.clone(), format!("{mine}_muscular"), copy.clone(), copy.clone()]);
+            // The two places part again: the change is for one of them.
+            calves("1.1", &mut m, &mut list);
+            m.run("act", &act(Act::UseBoth), "", "", &mut list, 36_000);
+            assert_eq!((places()[2].clone(), calf(&copy), calf(&places()[3])), (copy.clone(), 1.2, 1.1));
+
+            // Renamed and deleted, the places follow; what is worn stays.
+            m.run("act", &act(Act::OpenFat), "", "", &mut list, 37_000);
+            m.run("act", &id("Rename Body Preset"), &format!("{who} Soft"), "", &mut list, 37_100);
+            assert_eq!(places()[..3], [mine.clone(), format!("{mine}_muscular"), format!("{}_soft", who.to_lowercase())]);
+            let said = m.run("act", &id("Delete Body Preset"), "", "", &mut list, 37_200).unwrap();
+            assert_eq!(said, format!("Preset deleted. {who} has no Fat preset now."));
+            assert_eq!((open(), places()[2].as_str()), (mine.clone(), ""));
+            assert!(m.run("act", &act(Act::OpenFat), "", "", &mut list, 37_300).unwrap().starts_with("There is no Fat preset yet."));
+
+            // Going back leaves what was saved, and closing saves into the open preset only.
+            calves("1.6", &mut m, &mut list);
+            m.saved.restore(slot, &m.start, 38_000);
+            assert_eq!((draft_of(slot).unwrap().bones.calf_bone_scale, places()[0].clone()), (was, mine.clone()));
+            m.run("act", &act(Act::OpenMuscular), "", "", &mut list, 38_100);
+            calves("1.7", &mut m, &mut list);
+            save_body(slot, None).unwrap();
+            assert_eq!((calf(&mine), calf(&format!("{mine}_muscular"))), (was, 1.7));
+            assert_eq!(places()[0], mine);
+            calves("1.6", &mut m, &mut list);
             m.run("step", &jaw, "1", "1", &mut list, 20_000);
 
             if let Ok(dir) = std::env::var("RACEMENU_SAMPLES") {
@@ -1330,6 +1751,7 @@ mod tests {
                 let who = slot.display_name().to_lowercase();
                 write(format!("{who}-find.txt"), &found);
                 write(format!("{who}-list.txt"), &eyes);
+                write(format!("{who}-presets.txt"), &presets);
                 for t in 0..TABS.len() {
                     m.run("tab", &t.to_string(), "", "", &mut list, 9_300);
                     write(format!("{who}-{t}.txt"), &write_state(Some(&m), &(0, String::new())));

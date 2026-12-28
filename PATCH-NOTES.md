@@ -231,3 +231,16 @@ For the complete wardrobe changes, use [BBC Mods v0.7.62](https://github.com/fxc
 
 ## VICBBE v1.0.0
 - Initial release: native Safehouse Wardrobe `BODY STUDIO` tab, native `OUTFITS → Naked`, 7-preset female starter pack, and `VI-Body-Preset-Installer.exe`.
+
+## RaceMenu 0.2.0 and strength carry-over (2026-12-25, on 82320a0c)
+
+- `wardrobe_studio/race_menu.rs`: a body preset is opened without being worn. "Use as" puts it in one of the lead's four
+  places (`Place`: default, and the three presets of `WorkoutConfig`). `save_body` writes into the open preset, or into a
+  copy when that one came with the mod or also stands in another place.
+- `state.rs`: `overwrite_custom_preset`, `free_preset_name`, `save_named_new_preset` with `assign`.
+- `workout.rs`, `body-core/src/lib.rs`: `WorkoutConfig::carry_over`, by the CBBE thread.
+
+## A lead followed for the first time (2026-12-25, on 23dc293c)
+
+- `workout.rs`: with nothing saved for a lead yet, the body starts at the level already trained (`Growth::fresh`), once the
+  record is trusted, instead of growing there from the default body. Meant for Jason; Lucia has a saved body.

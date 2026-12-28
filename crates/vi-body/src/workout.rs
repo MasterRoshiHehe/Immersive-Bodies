@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use body_core::{WorkoutConfig, WorkoutProgress, WorkoutSave};
+use body_core::{CarryOver, WorkoutConfig, WorkoutProgress, WorkoutSave};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -156,7 +156,7 @@ impl Physique {
 
     /// `jacked` is the text More Jacked saved, `None` without that mod: then the game's level 4 is the full preset.
     /// Every finished workout counts, not only every third one that raises the level.
-    fn target(&self, jacked: Option<&str>, name: &str) -> WorkoutProgress {
+    fn target(&self, jacked: Option<&str>, name: &str, carry_over: Option<CarryOver>) -> WorkoutProgress {
         let top = TOP_LEVEL as f32;
         let done = (self.strength.level as f32 + self.strength.workouts as f32 / WORKOUTS_PER_LEVEL as f32).min(top);
         let muscle = match jacked {
@@ -164,6 +164,7 @@ impl Physique {
             Some(saved) if done >= top => (top + jacked_steps(saved, name)) / STEPS_TO_TEN,
             Some(_) => done / STEPS_TO_TEN,
         };
+        let muscle = carry_over.filter(|_| jacked.is_some()).map_or(muscle, |c| c.apply(muscle));
         WorkoutProgress { muscle, fat: self.weight as f32 / STEPS_TO_TEN, overweight: 0.0 }.sanitized()
     }
 }
@@ -309,6 +310,8 @@ struct Growth {
     goal: Option<WorkoutProgress>,
     /// The game's weight is as high as it goes.
     heaviest: bool,
+    /// Nothing was ever saved for this lead: the body starts where the training already is, instead of growing there.
+    fresh: bool,
     /// Until then the clock is ignored, and afterwards only taken over.
     settling: Option<u64>,
     /// A long jump of the clock, and when it happened.
@@ -397,6 +400,9 @@ impl Growth {
                 return Event::None;
             }
             self.settling = None;
+            if std::mem::take(&mut self.fresh) {
+                self.save.now = goal;
+            }
             let e = self.resync(clock);
             self.remember();
             return e;
@@ -459,7 +465,7 @@ fn with_growth<T>(f: impl FnOnce(&mut [Growth; 2]) -> T) -> T {
     f(all.get_or_insert_with(|| {
         WORKOUT_LEADS.map(|slot| {
             let save = state::load_workout_save(slot);
-            Growth { drawn: save.now, save, ..Growth::default() }
+            Growth { drawn: save.now, fresh: save == WorkoutSave::default(), save, ..Growth::default() }
         })
     }))
 }
@@ -597,7 +603,7 @@ pub(crate) fn start(image: usize) {
                     let finder = &mut finders[i];
                     let arena = Arena::current(image);
                     if let Some(p) = finder.poll(arena) {
-                        let g = p.target(jacked.as_deref(), if slot.is_male() { "jason" } else { "lucia" });
+                        let g = p.target(jacked.as_deref(), if slot.is_male() { "jason" } else { "lucia" }, cfg.carry_over);
                         goal = Some(g);
                         heaviest = p.weight == TOP_WEIGHT;
                         if seen[i] != Some(p) {
@@ -762,7 +768,7 @@ pub(crate) mod tests {
             weight_change: 0.0,
             strength: Skill { level, points: 0, workouts },
         }
-        .target(None, "lucia")
+        .target(None, "lucia", None)
     }
 
     #[test]
@@ -970,7 +976,7 @@ pub(crate) mod tests {
         let muscle = |level, workouts, jacked: &str| {
             let strength = Skill { level, points: 0, workouts };
             Physique { character: 0, body: 0, weight: 0, weight_points: 0, weight_change: 0.0, strength }
-                .target(Some(jacked), "lucia")
+                .target(Some(jacked), "lucia", None)
                 .muscle
         };
         let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-6, "{a} {b}");
@@ -979,6 +985,52 @@ pub(crate) mod tests {
         near(muscle(3, 0, ""), 3.0 / 9.0);
         near(muscle(3, 0, text), 5.5 / 9.0);
         near(muscle(4, 0, r#"{"level_lucia":10,"earned_lucia":10}"#), 1.0);
+    }
+
+    #[test]
+    fn a_lead_followed_for_the_first_time_starts_at_the_level_already_trained() {
+        // Level 3 of the game's 4 is level 3 of 10.
+        let goal = WorkoutProgress { muscle: 2.0 / 9.0, ..Default::default() };
+        let mut g = Growth { fresh: true, ..Default::default() };
+        g.set_goal(Some(goal), false, 0);
+        let cfg = WorkoutConfig::default();
+        g.step(&cfg, Some(START), SETTLE_MS - 1, 100);
+        assert_eq!(g.save.now, WorkoutProgress::default(), "the record is not trusted yet");
+        g.step(&cfg, Some(START), SETTLE_MS, 100);
+        assert_eq!(g.save.now, goal);
+        // Only once: from then on the body grows.
+        g.set_goal(Some(WorkoutProgress { muscle: 1.0, ..Default::default() }), false, SETTLE_MS);
+        g.settle(SETTLE_MS);
+        g.step(&cfg, Some(START), 2 * SETTLE_MS, 100);
+        assert_eq!(g.save.now, goal);
+    }
+
+    #[test]
+    fn strength_from_before_the_ten_levels_carries_over() {
+        let carry = CarryOver { level: 10.0 / 3.0, muscle: 2.8 / 9.0 };
+        let at = |level, workouts, jacked: Option<&str>| {
+            let strength = Skill { level, points: 0, workouts };
+            Physique { character: 0, body: 0, weight: 0, weight_points: 0, weight_change: 0.0, strength }
+                .target(jacked, "lucia", Some(carry))
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-6, "{a} {b}");
+        near(at(2, 1, Some("")).muscle, 2.8 / 9.0);
+        assert_eq!(at(2, 1, Some("")).fat, 0.0);
+        near(at(2, 1, None).muscle, 7.0 / 9.0);
+        near(at(0, 0, Some("")).muscle, 0.0);
+        let top = |n| format!(r#"{{"level_lucia":{n},"earned_lucia":{n}}}"#);
+        let mut all: Vec<f32> = (0..9).map(|n| at(n / 3, n % 3, Some("")).muscle).collect();
+        all.extend((4..=10).map(|n| at(3, 0, Some(&top(n))).muscle));
+        assert!(all.windows(2).all(|p| p[1] > p[0]), "{all:?}");
+        near(all[15], 1.0);
+        // She keeps the look she has: nothing fades while the record stays the same.
+        let goal = at(2, 1, Some(""));
+        let mut g = settled(goal, goal);
+        let mut ms = SETTLE_MS;
+        for _ in 0..5 {
+            live(&mut g, &mut ms, 16, 8);
+        }
+        assert_eq!(g.save.now, goal);
     }
 
     #[test]
