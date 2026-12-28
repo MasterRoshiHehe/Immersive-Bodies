@@ -3918,8 +3918,8 @@ pub struct BodyPhysicsConfig {
     pub swing_up_down: f32,
     pub swing_back_forth: f32,
     pub swing_left_right: f32,
-    /// How heavy the breasts feel when they bounce ([`Self::WEIGHT_RANGE`], 1 = as before). Heavier swings slower, lags
-    /// behind her body and hardly bounces back; lighter is quick and springy. The swing ranges stay the limit.
+    /// How heavy the breasts feel when they bounce ([`Self::WEIGHT_RANGE`], 1 = as before). Heavier swings as fast, drops
+    /// hard and rises less; lighter is quicker and smaller. The swing ranges stay the limit.
     pub breast_weight: f32,
 }
 

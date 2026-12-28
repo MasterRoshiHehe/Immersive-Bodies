@@ -96,6 +96,10 @@ const SWING: f32 = 0.3;
 const WALL_PULL: f32 = 4.0;
 const WALL_BRAKE: f32 = 4.0;
 const SWING_BIG: f32 = 0.3;
+/// Width (m) over which a heavy breast's harder hold above its place eases in.
+const WEIGHT_EASE: f32 = 0.03;
+/// Share of the spring's own pull that each step of weight past 1 adds above its place.
+const WEIGHT_LIFT: f32 = 0.25;
 /// Gravity in the skeleton's own space.
 const DOWN: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 };
 /// Of the three swing-range sliders and physics.json.
@@ -456,14 +460,13 @@ fn stiller((k, c): (f32, f32), still: f32) -> (f32, f32) {
     (k * f * f, c * f * (1.0 + 0.5 * still.clamp(0.0, 1.0)))
 }
 
-/// The same spring on a breast `weight` times as heavy: its pull per kilogram goes down by the weight, so it swings
-/// slower (by the square root). Heavy tissue also holds it more (damping up by the fourth root): it lags behind her body
-/// and hardly bounces back. Light: quick and springy (damping down with the speed).
+/// The spring of a breast `weight` times as heavy. Light: quicker and smaller (pull up by the weight, damping by its
+/// square root). Heavy: the same spring, never slower (a slow spring floats); what weight adds is in `Pull::weighed`.
 fn heavier((k, c): (f32, f32), weight: f32) -> (f32, f32) {
     if weight == 1.0 {
         return (k, c);
     }
-    (k / weight, if weight < 1.0 { c / weight.sqrt() } else { c * weight.powf(0.25) })
+    if weight < 1.0 { (k / weight, c / weight.sqrt()) } else { (k, c) }
 }
 
 fn spring(softness: f32, settling: f32, big: f32) -> (f32, f32) {
@@ -512,6 +515,9 @@ struct Pull {
     wall: f32,
     /// Pull the soft wall is measured by: the spring's own at 100% weight, so a heavy breast meets as firm a wall.
     wall_k: f32,
+    /// Weight past 1 (`heavier`), and up against gravity: above its place the breast is held this much harder.
+    heavy: f32,
+    up: Vec3,
     ways: Ways,
     /// Steps per `STEPS_PER_S` step: more for a light breast, whose quicker spring needs smaller ones.
     fine: f64,
@@ -528,7 +534,21 @@ impl Pull {
                 a.sub(e.scale(k / r * d.dot(*e) + c / r.sqrt() * v.dot(*e)))
             })
         };
+        let own = if self.heavy > 1.0 { own.add(self.weighed(d, v)) } else { own };
         own.add(walled(d, v, self.wall_k, c, self.wall))
+    }
+
+    /// What a heavy breast's weight adds: above its place gravity pulls it back down harder (it rises less and falls
+    /// faster), below it the tissue stops it sooner.
+    fn weighed(&self, d: Vec3, v: Vec3) -> Vec3 {
+        let (du, vu) = (d.dot(self.up), v.dot(self.up));
+        // Eased over `WEIGHT_EASE` around its place, so the change of hold is never a jolt.
+        let root = (du * du + WEIGHT_EASE * WEIGHT_EASE).sqrt();
+        // As the spring is along up and down (its range there).
+        let r = if self.ways.range == [1.0; 3] { 1.0 } else { self.ways.range[0].max(MIN_RANGE) };
+        let lift = self.k / r * (self.heavy - 1.0) * WEIGHT_LIFT * 0.5 * (du + root - WEIGHT_EASE);
+        let stop = self.c / r.sqrt() * (self.heavy.sqrt() - 1.0) * 0.5 * (1.0 - du / root) * vu;
+        self.up.scale(-(lift + stop))
     }
 
     /// A way with no range does not move at all: what the step put on it is taken off again.
@@ -1207,8 +1227,9 @@ impl Set {
             let ways = if i < 2 { Ways::of(p.points, swing_ranges) } else { Ways::SAME };
             let free = free * ways.widest();
             let fine = if i < 2 { (1.0 / weight as f64).max(1.0).ceil() } else { 1.0 };
-            let wall_k = if i < 2 { k * weight } else { k };
-            let pull = Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), wall_k, ways, fine };
+            let wall_k = if i < 2 { k * weight.min(1.0) } else { k };
+            let heavy = if i < 2 { weight.max(1.0) } else { 1.0 };
+            let pull = Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), wall_k, heavy, up: DOWN.scale(-1.0), ways, fine };
             // How far hands may push the shown skin in during this pose (`PUSH_SPEED`).
             let mut budget = PUSH_SPEED * dt as f32;
             match surface {
@@ -2615,6 +2636,42 @@ mod tests {
         (b, m, w, r)
     }
 
+    /// Floating: in a walk (60 poses a second, big breasts), for each highest point above rest the time back down to rest
+    /// over free fall's time for that height; the share of time spent above rest; travel up and down from rest (mm).
+    fn floating(cfg: &BodyPhysicsConfig) -> (f32, f32, f32, f32) {
+        let (mut f, mut set) = hfake();
+        let mut t = 1.0;
+        let mut z = Vec::new();
+        for n in 0..600 {
+            t += 1.0 / 60.0;
+            finger(&mut f, -1.5, 0.0);
+            let w = std::f32::consts::TAU * 1.8 * (n as f32 / 60.0);
+            f.locals[0] = [0.02 * (w * 0.5).sin(), 0.01 * w.cos(), 0.022 * w.sin()];
+            f.game_pose(0.0, true);
+            f.size(2, 2.5);
+            f.size(3, 2.5);
+            let rest = f.object(2);
+            unsafe { set.pose(f.at(), t, cfg, NONE) };
+            if n >= 120 {
+                z.push(f.object(2)[2] - rest[2]);
+            }
+        }
+        let mut ratios = Vec::new();
+        for n in 1..z.len() - 1 {
+            if z[n] > 0.002 && z[n] >= z[n - 1] && z[n] > z[n + 1] {
+                if let Some(m) = (n..z.len()).find(|&m| z[m] <= 0.0) {
+                    let down = (m - n) as f32 / 60.0;
+                    ratios.push(down / (2.0 * z[n] / 9.81).sqrt());
+                }
+            }
+        }
+        let ratio = if ratios.is_empty() { f32::NAN } else { ratios.iter().sum::<f32>() / ratios.len() as f32 };
+        let above = z.iter().filter(|d| **d > 0.0).count() as f32 / z.len() as f32;
+        let up = z.iter().fold(0.0f32, |m, d| m.max(*d));
+        let down = z.iter().fold(0.0f32, |m, d| m.max(-*d));
+        (ratio, above, up * 1000.0, down * 1000.0)
+    }
+
     /// Prints the same for several settings.
     #[test]
     #[ignore]
@@ -2710,21 +2767,21 @@ mod tests {
     }
 
     #[test]
-    fn heavy_breasts_swing_further_and_slower_and_hardly_bounce_back() {
+    fn heavy_breasts_drop_hard_and_rise_less_without_floating() {
         let base = after_a_drop(&still(), NONE);
         assert_eq!(base, after_a_drop(&BodyPhysicsConfig { breast_weight: 1.0, ..still() }, NONE));
         let at = |w: f32| drop_motion(&after_a_drop(&BodyPhysicsConfig { breast_weight: w, ..still() }, NONE));
-        // How far it comes back past its place after the first swing, as a share of that swing.
-        let back = |way: &[f32]| {
-            let (peak, cross, _) = drop_motion(way);
-            way[cross.min(way.len())..].iter().take_while(|d| d.signum() != way[0].signum()).fold(0.0f32, |m, d| m.max(d.abs())) / peak
-        };
-        let weighed = |w: f32| after_a_drop(&BodyPhysicsConfig { breast_weight: w, ..still() }, NONE);
         let (b, heavy, light) = (drop_motion(&base), at(4.0), at(0.25));
-        assert!(heavy.0 > b.0 * 1.2 && heavy.1 > b.1 && heavy.2 <= b.2 * 3 / 2, "heavy {heavy:?} against {b:?}");
-        assert!(back(&weighed(4.0)) < back(&base) * 0.5, "heavy bounces back {} against {}", back(&weighed(4.0)), back(&base));
+        // Never slower than at 100%: back past its place as soon, and still as soon.
+        assert!(heavy.1 <= b.1 && heavy.2 <= b.2, "heavy {heavy:?} against {b:?}");
         assert!(light.0 < b.0 * 0.8 && light.1 <= b.1 && light.2 < b.2, "light {light:?} against {b:?}");
-        // The lightest on the firmest hold (the quickest spring there is) stays calm, and the heaviest inside its limit.
+        // In a walk a heavy breast spends less time above its place and goes up less far than down.
+        let user = BodyPhysicsConfig { breast: 1.0, softness: 0.91, settling: 0.10, sag: 0.4, ..BodyPhysicsConfig::default() };
+        let (_, above_1, up_1, down_1) = floating(&user);
+        let (_, above_4, up_4, down_4) = floating(&BodyPhysicsConfig { breast_weight: 4.0, ..user });
+        assert!((up_1 - down_1).abs() < 2.0 && above_1 > 0.47, "100%: {above_1} {up_1} {down_1}");
+        assert!(above_4 < 0.45 && up_4 < down_4 * 0.9 && up_4 < up_1 * 0.75, "400%: {above_4} {up_4} {down_4}");
+        // The lightest on the firmest hold (the quickest spring there is) stays calm, the heaviest inside its limit.
         let quick = after_a_drop(&BodyPhysicsConfig { breast_weight: WEIGHT_RANGE.0, sag: -1.0, ..still() }, Room { support: 2.0, ..NONE });
         assert!(quick.iter().all(|d| d.is_finite() && d.abs() < 0.02), "{quick:?}");
         let most = (MAX_OFF * (1.0 + BIG_FURTHER)) * 2.0;
@@ -2752,7 +2809,8 @@ mod tests {
             let (bone, middle, follower, game) = walk_roughness(&user, 2.5);
             assert!(bone.1 < 1.0 && middle.1 < 1.0 && follower.1 < 1.0, "weight {w}: {bone:?} {middle:?} {follower:?} (game {game:?})");
             let (bone, middle, follower, _) = walk_roughness(&BodyPhysicsConfig { swing_up_down: 1.0, swing_back_forth: 1.0, swing_left_right: 1.0, ..user }, 2.5);
-            assert!(bone.1 < 1.0 && middle.1 < 1.0 && follower.1 < 1.0, "weight {w}, ranges 1: {bone:?} {middle:?} {follower:?}");
+            // A heavy breast's hard stop at Bounce 200 and Softness 100 shows up to 1.2 mm here (0.75 at 100%).
+            assert!(bone.1 < 1.2 && middle.1 < 1.2 && follower.1 < 1.2, "weight {w}, ranges 1: {bone:?} {middle:?} {follower:?}");
         }
     }
 
