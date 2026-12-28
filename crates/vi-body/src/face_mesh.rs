@@ -44,7 +44,7 @@ const RVA_WINDOWS: [usize; 3] = [0x09E1_DAC0, 0x09E1_DAC8, 0x09E1_DAD0];
 /// Not zero while the game changes who is played.
 const RVA_SWITCH_BUSY: usize = 0x0A95_15A0;
 
-const QUIET_MS: u64 = 8_000;
+pub(crate) const QUIET_MS: u64 = 8_000;
 const CHECK_MS: u64 = 1_000;
 /// Between two writes while a slider is held.
 const WRITE_MS: u64 = 60;
@@ -62,7 +62,7 @@ pub enum Status {
     NoRefresh,
 }
 
-fn read_words(at: usize, count: usize) -> Option<Vec<u64>> {
+pub(crate) fn read_words(at: usize, count: usize) -> Option<Vec<u64>> {
     let mut out = vec![0u64; count];
     let mut got = 0;
     let ok = is_valid_ptr(at)
@@ -72,7 +72,7 @@ fn read_words(at: usize, count: usize) -> Option<Vec<u64>> {
     (ok && got == count * 8).then_some(out)
 }
 
-fn write_words(at: usize, words: &[u64]) -> bool {
+pub(crate) fn write_words(at: usize, words: &[u64]) -> bool {
     let mut done = 0;
     let bytes = words.len() * 8;
     unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, words.as_ptr().cast(), bytes, &mut done) != 0 && done == bytes }
@@ -181,7 +181,7 @@ impl Trail {
     }
 }
 
-fn plain(v: usize) -> bool {
+pub(crate) fn plain(v: usize) -> bool {
     is_valid_ptr(v) && v & 7 == 0
 }
 
@@ -256,12 +256,12 @@ impl Worn {
     }
 }
 
-type Refresh = unsafe extern "system" fn(*const [u64; 3], usize, usize);
-type Note = unsafe extern "system" fn(*const [u64; 3]);
-type Pieces = unsafe extern "system" fn(usize, usize);
+pub(crate) type Refresh = unsafe extern "system" fn(*const [u64; 3], usize, usize);
+pub(crate) type Note = unsafe extern "system" fn(*const [u64; 3]);
+pub(crate) type Pieces = unsafe extern "system" fn(usize, usize);
 
 #[derive(Clone, Copy)]
-enum Renderer {
+pub(crate) enum Renderer {
     Whole(Refresh),
     Split(Note, Pieces),
 }
@@ -286,7 +286,7 @@ fn in_runner(at: usize, len: usize, code: bool) -> bool {
 }
 
 /// `Ok(None)`: not there yet, ask again later. `Err`: this runner does it in a way that is not understood.
-fn find_renderer(base: usize) -> Result<Option<Renderer>, &'static str> {
+pub(crate) fn find_renderer(base: usize) -> Result<Option<Renderer>, &'static str> {
     let Some(jump) = read_safe::<[u8; 5]>(base + RVA_FILL).filter(|j| j[0] == 0xE9) else { return Ok(None) };
     let by = i32::from_le_bytes([jump[1], jump[2], jump[3], jump[4]]);
     let mut hook = (base + RVA_FILL + 5).wrapping_add_signed(by as isize);
@@ -365,6 +365,11 @@ pub fn aim(target: Option<(usize, &FaceShape)>) {
     *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = target.map(|(ped, shape)| (ped, skin_values(shape)));
 }
 
+/// The game is changing who is played.
+pub(crate) fn switch_busy(base: usize) -> bool {
+    read_safe::<u8>(base + RVA_SWITCH_BUSY) != Some(0)
+}
+
 /// Script thread, every tick. `watch`: the editor is open, so the head is looked for even while all sliders are at
 /// their start.
 pub fn tick(now: u64, watch: bool) {
@@ -381,8 +386,7 @@ pub fn tick(now: u64, watch: bool) {
         return;
     }
     let s = guard.get_or_insert_default();
-    let busy = read_safe::<u8>(base + RVA_SWITCH_BUSY) != Some(0);
-    if s.quiet(now, ped.unwrap_or(0), busy) {
+    if s.quiet(now, ped.unwrap_or(0), switch_busy(base)) {
         return;
     }
     let Some(ped) = ped else { return };
@@ -545,7 +549,7 @@ impl State {
 }
 
 /// Tells the renderer that these bytes changed. `false`: its window is not there yet.
-fn show(renderer: Renderer, base: usize, at: usize, len: usize) -> bool {
+pub(crate) fn show(renderer: Renderer, base: usize, at: usize, len: usize) -> bool {
     let [Some(a), Some(size), Some(b)] = RVA_WINDOWS.map(|w| read_safe::<u64>(base + w)) else { return false };
     if size == 0 {
         return false;

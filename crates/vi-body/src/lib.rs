@@ -17,6 +17,7 @@ mod char_catalog;
 mod char_mix;
 mod char_people;
 mod chest_fit;
+mod cloth_marks;
 mod detour;
 mod face_bones;
 mod face_lips;
@@ -563,6 +564,7 @@ fn answer_clip_report(root: &std::path::Path, nonce: &str) {
     });
     let mut json = garment_fixes::report_json(nonce, slot, &pieces, &state::garment_refit(), workout);
     json["pose"] = player.and_then(rva::entity_skeleton).and_then(pose_dump::dump).unwrap_or(serde_json::Value::Null);
+    json["jacket_front"] = format!("{:?}", cloth_marks::status()).into();
     match garment_fixes::write_report(root, &json) {
         Ok(()) => tracing::info!("vi_body [clip report]: answered {nonce}: {:?}, {} pieces", slot.map(|s| s.display_name()), pieces.len()),
         Err(e) => tracing::warn!("vi_body [clip report]: could not write {}: {e}", garment_fixes::STATE_FILE),
@@ -650,6 +652,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
     obody_ui::tick(now);
     workout::tick(now);
     face_mesh::tick(now, wardrobe_studio::race_menu::is_open());
+    cloth_marks::tick(now);
     accessory_guard::tick(now);
 
     // 2b. Track Safehouse Wardrobe open/close transitions at 60 Hz on the script thread so
@@ -817,6 +820,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         let mut physics_skels: Vec<(usize, skin_room::Room)> = Vec::new();
         if player.is_none() {
             face_mesh::aim(None);
+            cloth_marks::aim(None);
         }
         let mut shaped_faces: Vec<(usize, body_core::face_shape::FaceShape)> = Vec::new();
         let mut live_keys: Vec<(usize, u32)> = Vec::with_capacity(live_peds.len());
@@ -913,7 +917,16 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             // Body physics: only the adult woman you play, and her stand-in in the wardrobe.
             if (is_player || is_preview) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
                 let slots: Vec<u32> = wardrobe_naked::worn_pieces(row.ped).iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
-                let room = skin_room::for_clothes(&slots, desired.as_ref(), &state::garment_refit());
+                let mut refit = state::garment_refit();
+                let mut room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
+                if is_player {
+                    cloth_marks::aim(Some((row.ped, room.layered)));
+                }
+                // The shape for two layers is only right where both hang on the bones.
+                if room.layered && !cloth_marks::on_bones() {
+                    refit.jacket_room = false;
+                    room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
+                }
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 
