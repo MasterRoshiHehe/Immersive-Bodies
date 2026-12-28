@@ -5,7 +5,8 @@
 //! [`clear`]) and read here every 0.5 s. An entry is a number, the support alone (`0.0..2.0`), or
 //! `{"support": 0.5, "tightness": 1.0, "set": 3, "gcbreasts": 1.2, "sag": 0.4}` with any of [`SLIDERS`]. A piece without a
 //! support holds nothing up, so that the breasts are those of her body with every top that the player has not changed.
-//! Without a tightness it gets a default by its kind ([`default_tightness`]). What she wears holds as much as its firmest
+//! Without a tightness it gets a default by its kind ([`default_tightness`]), and `"size": 0.8` is the same piece a size
+//! smaller, which presses more ([`Entry::tightness`]). What she wears holds as much as its firmest
 //! piece and presses as much as its tightest.
 //!
 //! A slider that is set takes the place of the one of her body while the piece is worn; the others stay hers. With two
@@ -27,6 +28,11 @@ use crate::wardrobe_naked::WornPiece;
 
 /// Of the slider and the file: 0 holds nothing, 1 holds the breasts fully up against their hang, 2 is a push-up.
 pub const SUPPORT_RANGE: (f32, f32) = (0.0, 2.0);
+/// Of the menu's Top Size: 1 fits as the piece was made, less is smaller.
+pub const TOP_SIZE_RANGE: (f32, f32) = (0.5, 1.3);
+/// How much tighter a piece gets, per size: at half its size a bra presses 2.5 times as much, at 1.3 nearly nothing.
+const TIGHTER: f32 = 3.0;
+const MOST_TIGHT: f32 = 2.5;
 pub const FILE: &str = "breast_support.json";
 const PRESETS_FILE: &str = "breast_presets.json";
 const POLL_MS: u64 = 500;
@@ -102,13 +108,25 @@ pub(crate) struct Entry {
     set: u32,
     /// The preset it was taken from or saved as.
     preset: Option<String>,
+    /// How big the piece is on her ([`TOP_SIZE_RANGE`]). It belongs to the piece and not to the shape of the breasts: no
+    /// preset has it, and [`clear`] leaves it.
+    size: Option<f32>,
     /// `tightness` (`top_press`), which the menu has no slider for, and what this version does not know.
     more: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Entry {
     fn is_empty(&self) -> bool {
+        self.size.is_none() && self.has_no_shape()
+    }
+
+    fn has_no_shape(&self) -> bool {
         self.support.is_none() && self.sliders.is_empty() && self.more.is_empty()
+    }
+
+    fn tightness(&self, by_kind: f32) -> f32 {
+        let made = self.more.get("tightness").and_then(|x| x.as_f64()).map_or(by_kind, |x| (x as f32).clamp(0.0, 2.0));
+        (made * (1.0 + (1.0 - self.size.unwrap_or(1.0)) * TIGHTER)).clamp(0.0, MOST_TIGHT)
     }
 
     fn is_same(&self, other: &Self) -> bool {
@@ -121,12 +139,13 @@ impl Entry {
         let Some(o) = v.as_object() else {
             return support(v).map(|x| Self { support: Some(x), ..Default::default() });
         };
-        let is_known = |k: &str| ["support", "set", "preset"].contains(&k) || SLIDERS.contains(&k);
+        let is_known = |k: &str| ["support", "size", "set", "preset"].contains(&k) || SLIDERS.contains(&k);
         Some(Self {
             support: o.get("support").and_then(support),
             sliders: SLIDERS.iter().filter_map(|&s| Some((s, number(o.get(s)?)?))).collect(),
             set: o.get("set").and_then(|n| n.as_u64()).map_or(0, |n| n.min(u64::from(u32::MAX / 2)) as u32),
             preset: o.get("preset").and_then(|n| n.as_str()).map(str::to_owned),
+            size: o.get("size").and_then(number).map(|x| x.clamp(TOP_SIZE_RANGE.0, TOP_SIZE_RANGE.1)),
             more: o.iter().filter(|(k, _)| !is_known(k)).map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
     }
@@ -135,12 +154,13 @@ impl Entry {
     fn to_json(&self) -> serde_json::Value {
         let number = |x: f32| serde_json::Value::from((f64::from(x) * 1000.0).round() / 1000.0);
         let support = self.support.map(number);
-        if self.sliders.is_empty() && self.more.is_empty() && self.preset.is_none() {
+        if self.sliders.is_empty() && self.more.is_empty() && self.preset.is_none() && self.size.is_none() {
             return support.unwrap_or_default();
         }
         let mut all = self.more.clone();
         all.extend(self.sliders.iter().map(|(k, &x)| ((*k).to_owned(), number(x))));
         all.extend(support.map(|x| ("support".to_owned(), x)));
+        all.extend(self.size.map(|x| ("size".to_owned(), number(x))));
         all.extend(self.preset.clone().map(|n| ("preset".to_owned(), n.into())));
         all.insert("set".to_owned(), self.set.into());
         all.into()
@@ -254,10 +274,28 @@ impl Runtime {
     }
 }
 
-/// The piece leaves her breasts as they are, but for what its kind holds up.
+/// The size of a piece ([`TOP_SIZE_RANGE`]), `None` for as it was made.
+pub(crate) fn set_top_size(piece: &WornPiece, to: Option<f32>) {
+    with_rt(|rt| {
+        let entry = entry_in(&rt.items, piece).cloned().unwrap_or_default();
+        rt.put(piece.item, Entry { size: to, ..entry });
+    });
+}
+
+pub(crate) fn top_size_of(piece: &WornPiece) -> f32 {
+    with_rt(|rt| entry_in(&rt.items, piece)?.size).unwrap_or(1.0)
+}
+
+/// The piece leaves her breasts as they are, but for what its kind holds up. It keeps its size.
 pub(crate) fn clear(item: u32) {
     with_rt(|rt| {
-        rt.items.retain(|k, _| k.0 != item);
+        rt.items.retain(|k, e| {
+            let size = e.size;
+            if k.0 == item {
+                *e = Entry { size, ..Default::default() };
+            }
+            !e.is_empty()
+        });
         rt.unsaved = true;
     });
 }
@@ -323,14 +361,14 @@ pub(crate) fn preset_of(piece: &WornPiece) -> Option<(String, bool)> {
 /// Saves what the piece has under the name. With `over`, in place of what the name has.
 pub(crate) fn save_preset(piece: &WornPiece, name: &str, over: bool) -> Result<(), &'static str> {
     with_presets(|rt, all| {
-        let Some(mut entry) = entry_in(&rt.items, piece).filter(|e| !e.is_empty()).cloned() else {
+        let Some(mut entry) = entry_in(&rt.items, piece).filter(|e| !e.has_no_shape()).cloned() else {
             return Err("There is nothing to save yet: move a slider first.");
         };
         if !over && all.keys().any(|n| n.to_lowercase() == name.to_lowercase()) {
             return Err("There is a preset with this name already.");
         }
         entry.preset = None;
-        all.insert(name.to_owned(), Entry { set: 0, ..entry.clone() });
+        all.insert(name.to_owned(), Entry { set: 0, size: None, ..entry.clone() });
         keep_presets(all);
         entry.preset = Some(name.to_owned());
         rt.put(piece.item, entry);
@@ -342,7 +380,8 @@ pub(crate) fn save_preset(piece: &WornPiece, name: &str, over: bool) -> Result<(
 pub(crate) fn wear_preset(item: u32, name: &str) {
     with_presets(|rt, all| {
         if let Some(entry) = all.get(name) {
-            rt.put(item, Entry { preset: Some(name.to_owned()), ..entry.clone() });
+            let size = rt.items.iter().filter(|(k, _)| k.0 == item).find_map(|(_, e)| e.size);
+            rt.put(item, Entry { preset: Some(name.to_owned()), size, ..entry.clone() });
         }
     });
 }
@@ -487,7 +526,10 @@ pub(crate) fn tightness(worn: &[WornPiece]) -> f32 {
 }
 
 fn tightness_in(items: &Items, worn: &[WornPiece]) -> f32 {
-    let of = |p: &WornPiece| entry_in(items, p).and_then(|e| e.more.get("tightness")?.as_f64()).map(|x| (x as f32).clamp(0.0, 2.0)).unwrap_or_else(|| default_tightness(p.slot, p.item));
+    let of = |p: &WornPiece| {
+        let by_kind = default_tightness(p.slot, p.item);
+        entry_in(items, p).map_or(by_kind, |e| e.tightness(by_kind))
+    };
     // The game puts its own bra under many tops and hides it: it only counts when nothing else is worn over the breasts.
     let most = |bra: bool| worn.iter().filter(|p| p.item != 0 && (p.item == GAME_BRA) == bra).map(of).fold(0.0, f32::max);
     let tops = most(false);
@@ -562,6 +604,9 @@ pub(crate) mod tests {
         assert_eq!(tightness(&[w(0xE011, 1, tee)]), 2.0);
         assert_eq!(tightness(&[w(0xE012, 1, jacket), w(0xE013, 1, tee), w(0xE014, 1, shoes)]), 0.7, "the tightest counts");
         assert_eq!((tightness(&[w(0xE012, 1, bra)]), tightness(&[w(0xE014, 1, shoes)]), tightness(&[])), (1.0, 0.0, 0.0));
+        let sized = |size: f32, slot| tightness_in(&BTreeMap::from([((7, None), Entry { size: Some(size), ..Default::default() })]), &[w(7, 1, slot)]);
+        assert_eq!([0.5, 1.0].map(|s| (sized(s, bra), sized(s, tee))), [(2.5, 1.75), (1.0, 0.7)], "smaller is tighter");
+        assert!(sized(1.3, bra) < 0.11 && sized(0.5, shoes) == 0.0);
         let mut big = BodyPreset::stock("Big", BodyGender::Female);
         assert_eq!((size(None), size(Some(&big))), (1.0, 1.0));
         big.set_morph("gcbreasts", 2.188);
@@ -623,7 +668,10 @@ pub(crate) mod tests {
         assert_eq!(Entry::from_json(&e.to_json()).unwrap(), e);
         let alone = Entry::from_json(&serde_json::json!({"tightness": 2})).unwrap();
         assert!(!alone.is_empty() && !alone.is_same(&e), "a value of a later version is worth keeping alone");
-        assert!(e.is_same(&Entry { set: 9, preset: None, ..e.clone() }));
+        assert!(e.is_same(&Entry { set: 9, preset: None, size: Some(0.8), ..e.clone() }));
+        let small = Entry::from_json(&serde_json::json!({"size": 0.1})).unwrap();
+        assert_eq!((small.size, small.is_empty(), small.has_no_shape()), (Some(0.5), false, true));
+        assert_eq!(Entry::from_json(&small.to_json()).unwrap(), small);
 
         let root = std::env::temp_dir().join(format!("vi_breast_presets_{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();

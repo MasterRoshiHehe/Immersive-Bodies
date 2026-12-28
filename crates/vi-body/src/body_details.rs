@@ -328,6 +328,28 @@ static LOG_SKINOV_TAN_BUDGET: [AtomicU32; 4] = [
     AtomicU32::new(6),
     AtomicU32::new(6),
 ];
+
+/// Dynamic tan on the head (`tan.rs`): the head gets one full-skin Mode 4 record (no mask, so any `Character Face`
+/// takes it) through the same carrier, layout slot and pack write as the swapped-face tint. Its strength copies the
+/// body's own tan record at the neck: the upper zone's dynamic tan record (zone 1 pack) with its opacity times the
+/// upper layer's mask brightness at the neck. f32 bits of that opacity, 0 = not seen yet.
+static HEAD_TAN_OP: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static LOG_HEAD_TAN_BUDGET: [AtomicU32; 4] = [AtomicU32::new(12), AtomicU32::new(12), AtomicU32::new(12), AtomicU32::new(12)];
+
+/// Brightness (0..1 of the mask texture) of the shown dynamic upper layer where the body meets the head,
+/// `None` while no dynamic face tan is wanted.
+fn head_tan_neck(slot: CharacterSlot) -> Option<f32> {
+    let d = crate::tan::dyn_for(slot)?;
+    d.face?;
+    let (h, _) = d.upper?;
+    let l = crate::tan_data::UPPER_LAYERS.iter().find(|l| l.layer == h)?;
+    Some(l.neck * crate::tan_data::FACE_NECK_RAW / 255.0)
+}
+
+#[inline]
+fn wants_head_tan(slot: CharacterSlot) -> bool {
+    head_tan_neck(slot).is_some()
+}
 static LOG_SKINOV_MODE5_BUDGET: [AtomicU32; 4] = [
     AtomicU32::new(8),
     AtomicU32::new(8),
@@ -1213,10 +1235,6 @@ fn collect_active_overlays_dyn(
         if let Some((lo, pct)) = d.lower.filter(|_| zone_filter == 0 || zone_filter == 2) {
             push(lo, pct);
         }
-        // Face and neck with the upper body, as the head oil goes in with the upper zone.
-        if let Some((face, pct)) = d.face.filter(|_| zone_filter == 0 || zone_filter == 1) {
-            push(face, pct);
-        }
     }
     let tan_pct = if dyn_tan.is_some() { 0 } else { (details.tanlines.clamp(0.0, 1.0) * 100.0).round() as i32 };
     if tan_pct > 0 {
@@ -1378,9 +1396,12 @@ fn append_swapped_face_carrier_overlays(
     if details.body_oil >= 0.005 {
         return;
     }
-    let Some(tint) = swapped_face_mode4_tint(slot) else {
+    let tint = swapped_face_mode4_tint(slot);
+    let head_tan = wants_head_tan(slot);
+    if tint.is_none() && !head_tan {
         return;
-    };
+    }
+    let apply_to_body = tint.is_some_and(|t| t.apply_to_body);
     let mut push_carrier = |h: u32| {
         if *extra_n < extra.len() && !extra[..*extra_n].iter().any(|&(x, _)| x == h) {
             extra[*extra_n] = (h, 1);
@@ -1389,11 +1410,11 @@ fn append_swapped_face_carrier_overlays(
     };
     if zone_filter == 0 || zone_filter == 1 {
         push_carrier(OV_OIL_HEAD);
-        if tint.apply_to_body {
+        if apply_to_body {
             push_carrier(OV_OIL_UPPER);
         }
     }
-    if tint.apply_to_body && (zone_filter == 0 || zone_filter == 2) {
+    if apply_to_body && (zone_filter == 0 || zone_filter == 2) {
         push_carrier(OV_OIL_LOWER);
     }
 }
@@ -1881,14 +1902,16 @@ unsafe extern "system" fn hook_calc_overlay_layout(builder: usize, hdr_out: *mut
     let Some(slot) = slot_from_idx(cur_idx) else {
         return total;
     };
-    let Some(tint) = swapped_face_mode4_tint(slot) else {
+    let tint = swapped_face_mode4_tint(slot);
+    let head_tan = wants_head_tan(slot);
+    if tint.is_none() && !head_tan {
         return total;
-    };
+    }
     if !is_valid_ptr(builder) || hdr_out.is_null() {
         return total;
     }
     let zone = unsafe { rd::<u8>(builder + 0xF3C) }.unwrap_or(u8::MAX);
-    if !tint.applies_to_zone(zone) {
+    if !(tint.is_some_and(|t| t.applies_to_zone(zone)) || (head_tan && zone == 0)) {
         return total;
     }
     let mut hdr = unsafe { std::ptr::read_unaligned(hdr_out) };
@@ -1933,9 +1956,13 @@ unsafe extern "system" fn hook_pack_mode4_overlays(
     let details = desired_details(slot);
     let want_tan = wants_tan(slot, details);
     let face_tint = swapped_face_mode4_tint(slot);
+    let head_neck = head_tan_neck(slot);
     if !want_tan && face_tint.is_none() {
         return;
     }
+    let pack_zone = unsafe { rd::<u8>(builder + 0xF3C) }.unwrap_or(u8::MAX);
+    // Strongest tan record of the upper zone = the dynamic one (the game's own light tan is 20%).
+    let mut upper_tan_op: Option<f32> = None;
 
     // Count packed Mode 4 entries using the exact validity predicate in `0x140AD13EB..0x140AD1409`.
     let count = unsafe { rd::<i32>(builder + 0x7C0) }.unwrap_or(0);
@@ -1986,6 +2013,12 @@ unsafe extern "system" fn hook_pack_mode4_overlays(
             };
 
             if let Some((kind, rep)) = replacement {
+                if kind == "tan" && pack_zone == 1 {
+                    let op = unsafe { (entry.add(0x10) as *const f32).read_unaligned() };
+                    if op.is_finite() && op > 0.0 && upper_tan_op.is_none_or(|o| op > o) {
+                        upper_tan_op = Some(op);
+                    }
+                }
                 unsafe {
                     (entry.add(0x04) as *mut f32).write_unaligned(rep[0]);
                     (entry.add(0x08) as *mut f32).write_unaligned(rep[1]);
@@ -2012,9 +2045,76 @@ unsafe extern "system" fn hook_pack_mode4_overlays(
         }
     }
 
+    if let (Some(op), Some(neck)) = (upper_tan_op, head_neck) {
+        let head_op = op * neck;
+        HEAD_TAN_OP[si].store(head_op.to_bits(), Ordering::Relaxed);
+        if LOG_HEAD_TAN_BUDGET[si].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            tracing::info!(
+                "vi_body [tan-head]: slot={} zone=1 upper tan op={op:.3} x neck {neck:.3} -> head op {head_op:.3}",
+                slot.display_name()
+            );
+        }
+    }
+
+    // Head: the dynamic tan as one full-skin record, folded into the swapped-face tint's record when there is one.
+    let head_tan = if pack_zone == 0 && head_neck.is_some() {
+        let op = f32::from_bits(HEAD_TAN_OP[si].load(Ordering::Relaxed));
+        if op > 0.0 {
+            let (_, base_chromo) = skin_base_chromo_for_slot(slot);
+            let d = tanline_delta_for_base(base_chromo);
+            Some([d[0] * op, d[1] * op, d[2] * op])
+        } else {
+            if LOG_HEAD_TAN_BUDGET[si].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                tracing::info!(
+                    "vi_body [tan-head]: slot={} zone=0 packed before the body's tan was seen: head untanned until the next skin refresh",
+                    slot.display_name()
+                );
+            }
+            None
+        }
+    } else {
+        None
+    };
+    if face_tint.is_none() {
+        if let Some(hd) = head_tan {
+            let packed_cnt = (offset_u16 >> 28) as usize;
+            let ok = packed_cnt == written + 1;
+            if ok {
+                let entry = unsafe { base_ptr.add(written * 32) };
+                unsafe {
+                    (entry.add(0x00) as *mut u32).write_unaligned(0);
+                    (entry.add(0x04) as *mut f32).write_unaligned(hd[0]);
+                    (entry.add(0x08) as *mut f32).write_unaligned(hd[1]);
+                    (entry.add(0x0C) as *mut f32).write_unaligned(hd[2]);
+                    (entry.add(0x10) as *mut f32).write_unaligned(1.0f32);
+                    (entry.add(0x14) as *mut f32).write_unaligned(1.0f32);
+                    (entry.add(0x18) as *mut u32).write_unaligned(0);
+                    (entry.add(0x1C) as *mut u32).write_unaligned(0);
+                }
+            }
+            if LOG_HEAD_TAN_BUDGET[si].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                tracing::info!(
+                    "vi_body [tan-head]: slot={} zone=0 written={written} packed={packed_cnt} {} delta=[{:+.3},{:+.3},{:+.3}]",
+                    slot.display_name(),
+                    if ok { "head tan record WRITTEN" } else { "no free record (carrier missing): NOT written" },
+                    hd[0],
+                    hd[1],
+                    hd[2]
+                );
+            }
+        }
+    }
+
     if let Some(tint) = face_tint {
-        let zone = unsafe { rd::<u8>(builder + 0xF3C) }.unwrap_or(u8::MAX);
+        let zone = pack_zone;
         let packed_cnt = (offset_u16 >> 28) as usize;
+        let tint = SwappedFaceTint {
+            delta: match head_tan.filter(|_| zone == 0) {
+                Some(hd) => [tint.delta[0] + hd[0], tint.delta[1] + hd[1], tint.delta[2] + hd[2]],
+                None => tint.delta,
+            },
+            ..tint
+        };
         if tint.applies_to_zone(zone) && packed_cnt == written + 1 {
             let entry = unsafe { base_ptr.add(written * 32) };
             unsafe {
@@ -2183,7 +2283,7 @@ unsafe extern "system" fn hook_pack_mode7_overlays(
         // When a swapped-face Mode 4 skin-tone tint injected a 1% Mode 7 carrier overlay so
         // `BuildZoneOverlayObject` would not early-exit on an empty zone, zero its roughness
         // opacity to `0.0f32` so skin gloss stays 100% untouched.
-        if swapped_face_mode4_tint(slot).is_some() && is_valid_ptr(builder) && !out_buf.is_null() {
+        if (swapped_face_mode4_tint(slot).is_some() || wants_head_tan(slot)) && is_valid_ptr(builder) && !out_buf.is_null() {
             let count = unsafe { rd::<i32>(builder + 0xC70) }.unwrap_or(0);
             if count == 1 {
                 let byte_off = (offset_packed >> 16) as usize;
@@ -4029,7 +4129,7 @@ unsafe extern "win64" fn hook_resolve_piece_assets(
     let hers = slot_from_idx(CURRENT_RESOLVE_SLOT.with(|c| c.get())) == Some(CharacterSlot::Lucia)
         && is_valid_ptr(piece_desc)
         && is_valid_ptr(out_resolved)
-        && unsafe { rd::<u32>(piece_desc + 0x50) }.is_some_and(|item| rva::LUCIA_BODYUPPERS.contains(&item));
+        && unsafe { rd::<u32>(piece_desc + 0x50) } == Some(rva::LUCIA_OWN_BODYUPPER);
     // `+0x10`: the drawable's name, looked up at `0x1427906AC`; the result goes to `out_resolved + 0`.
     let model = if hers { unsafe { rd::<u64>(piece_desc + 0x10) }.unwrap_or(0) } else { 0 };
     let Some(own) = crate::top_press::skin::own_model(model) else { return resolve() };
@@ -5134,6 +5234,27 @@ mod tests {
             apply_face_mix_appearance_override(manual, true, true, BodySkinShade::Light);
         assert_eq!(after_manual.head_ethnicity, HeadEthnicity::Default);
         assert_eq!(after_manual.effective_body_skin_shade(), Some(BodySkinShade::DeepEbony));
+    }
+
+    #[test]
+    fn dynamic_head_tan_matches_the_neck_and_gets_its_carrier() {
+        let full = crate::tan_data::UPPER_LAYERS.iter().position(|l| l.layer == 0xEB27_9B01).unwrap();
+        crate::tan::set_shown_for_test(crate::tan::pack(Some((full, 75)), None));
+        let neck = head_tan_neck(CharacterSlot::Lucia).unwrap();
+        assert!((neck - 147.0 / 255.0).abs() < 0.01, "{neck}");
+        assert!(head_tan_neck(CharacterSlot::Jason).is_none());
+        let mut extra = [(0u32, 0i32); 12];
+        let mut n = 0;
+        append_swapped_face_carrier_overlays(CharacterSlot::Lucia, BodyDetails::default(), 0, &mut extra, &mut n);
+        assert_eq!(&extra[..n], &[(OV_OIL_HEAD, 1)]);
+        // An upper shape bare at the neck: no head tan, no carrier.
+        let bare = crate::tan_data::UPPER_LAYERS.iter().position(|l| l.neck < 0.01).unwrap();
+        crate::tan::set_shown_for_test(crate::tan::pack(Some((bare, 60)), None));
+        assert!(head_tan_neck(CharacterSlot::Lucia).is_none());
+        let mut n = 0;
+        append_swapped_face_carrier_overlays(CharacterSlot::Lucia, BodyDetails::default(), 0, &mut extra, &mut n);
+        assert_eq!(n, 0);
+        crate::tan::set_shown_for_test(0);
     }
 
     #[test]

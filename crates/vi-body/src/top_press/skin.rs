@@ -276,13 +276,19 @@ impl Level {
     /// How far each place goes for this field.
     fn ways(&self, field: &Field, cells: &[Cell]) -> Vec<f32> {
         let mut way: Vec<f32> = self.held.iter().zip(cells).map(|(h, c)| field.at(*h, *c)).collect();
+        // Evens it out, but never across the edge of the cloth.
         for _ in 0..2 {
             let old = way.clone();
-            for (i, near) in self.neighbours.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
-                let mean = near.iter().map(|&k| old[k as usize]).sum::<f32>() / near.len() as f32;
-                way[i] = (old[i] * 0.65 + mean * 0.35) * self.held[i].gives.max(self.held[i].swells).min(0.25) * 4.0;
+            for (i, near) in self.neighbours.iter().enumerate() {
+                let covered = |k: usize| cells[k].height.is_some();
+                let (sum, n) = near.iter().map(|&k| k as usize).filter(|&k| covered(k) == covered(i)).fold((0.0, 0.0), |a, k| (a.0 + old[k], a.1 + 1.0));
+                if n > 0.0 {
+                    way[i] = (old[i] + sum / n) * 0.5;
+                }
             }
         }
+        // And it fades out where the skin has nothing to give.
+        way.iter_mut().zip(&self.held).for_each(|(w, h)| *w *= h.gives.max(h.swells).min(0.25) * 4.0);
         way
     }
 
@@ -781,7 +787,8 @@ mod tests {
         (0..8).for_each(|i| base[i] = 1);
         for top in tops.split(';') {
             let Some(cloth) = shape::look(&garment(&std::fs::read(top).unwrap())).1 else { println!("{top}: not over the breasts"); continue };
-            let mut field = Field::solve(&cloth.cells, 1.0, 2.1);
+            let tight = std::env::var("TOP_PRESS_TIGHT").ok().and_then(|t| t.parse().ok()).unwrap_or(1.0);
+            let mut field = Field::solve(&cloth.cells, tight, 2.1);
             let (start, cloth) = (std::time::Instant::now(), [cloth]);
             field.swell(&shape::cells_at(&cloth, shape::patch()));
             let levels = levels(&[own], &[]);
@@ -796,7 +803,7 @@ mod tests {
                 let words = l.shaped(&way);
                 let took = t.elapsed();
                 let (deep, out) = way.iter().fold((0.0f32, 0.0f32), |a, w| (a.0.min(*w), a.1.max(*w)));
-                assert!(way.iter().all(|w| w.is_finite()) && deep >= -0.013 && out <= 0.0115, "{deep} {out}");
+                assert!(way.iter().all(|w| w.is_finite()) && deep >= -0.013 && out <= 0.035, "{deep} {out}");
                 // What is in the words is what was asked for, and no normal turns over.
                 let dir = |w: &Words, i: usize| normal(w.normals[i]);
                 let same = l.shaped(&vec![0.0; way.len()]);

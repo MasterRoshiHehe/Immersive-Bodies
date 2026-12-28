@@ -19,6 +19,8 @@ pub(crate) struct TanLayer { pub(crate) layer: u32, pub(crate) item: &'static st
 /// The game's face tan layer with the fullest face (item BE8B1A6F, mask b522f4dc): mean 124 of 255 on the head,
 /// 130 at the neck (TEXCOORD_0), where the full body tan EB279B01 is 147.
 pub(crate) const FACE_LAYER: u32 = 0x2D69_6E78;
+/// FACE_LAYER's mask brightness at the neck (of 255): `neck` values are relative to it.
+pub(crate) const FACE_NECK_RAW: f32 = 130.0;
 
 pub(crate) const UPPER_LAYERS: &[TanLayer] = &[
     TanLayer { layer: 0x7D36BF2D, item: "02D65BCD", profile: [0.147, 0.030, 0.388, 0.016, 0.000, 0.178, 0.983, 0.648], edge: [0.000, 0.000], neck: 0.445 },

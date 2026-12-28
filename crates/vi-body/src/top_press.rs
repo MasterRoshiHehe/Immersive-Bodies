@@ -166,8 +166,8 @@ struct Found {
     skin: Vec<u64>,
     /// The meshes of hers alone, with what lies over each of their places.
     own: Vec<(Arc<skin::Level>, Vec<Cell>)>,
-    /// How many others show the same skin.
-    others: usize,
+    /// Others who show the same skin.
+    others: Vec<usize>,
     took_ms: f32,
 }
 
@@ -207,9 +207,9 @@ fn find(pieces: &[Piece], before: Option<&Found>, hers: &[usize], people: &[usiz
     out
 }
 
-/// How many of these people show the same skin mesh as she does.
-fn others_with(skin: &[u64], hers: &[usize], people: &[usize]) -> usize {
-    people.iter().filter(|&&p| !hers.contains(&p) && pieces(p).iter().flatten().any(|w| *w != 0 && skin.contains(w))).count()
+/// Which of these people show the same skin mesh as she does.
+fn others_with(skin: &[u64], hers: &[usize], people: &[usize]) -> Vec<usize> {
+    people.iter().copied().filter(|p| !hers.contains(p) && pieces(*p).iter().flatten().any(|w| *w != 0 && skin.contains(w))).collect()
 }
 
 #[derive(Default)]
@@ -259,7 +259,7 @@ pub(crate) fn tick(ped: usize, now: u64, tight: f32, size: f32, people: &[usize]
     let of = w.of;
     let press = w.press(tight, size);
     if let Some(f) = w.found.as_ref().filter(|_| read || of != w.of) {
-        let field = w.field.as_ref().filter(|_| f.others == 0);
+        let field = w.field.as_ref().filter(|_| f.others.is_empty());
         if read {
             skin::wear(ped, &w.worn, f.own.clone(), field, now);
         } else {
@@ -294,9 +294,14 @@ impl Watch {
                             found.cells.map_or(0, |c| c.iter().flatten().filter(|c| c.height.is_some()).count()),
                             found.took_ms,
                             found.own.len(),
-                            found.others,
-                            people.len().saturating_sub(1),
+                            found.others.len(),
+                            people.len(),
                         );
+                        if let Some(&other) = found.others.first() {
+                            let worn = crate::wardrobe_naked::worn_pieces(other);
+                            let trunks: Vec<_> = worn.iter().filter(|p| rva::LUCIA_BODYUPPERS.contains(&p.item)).map(|p| format!("{:08x}", p.item)).collect();
+                            tracing::warn!("vi_body [top press]: her skin stays as it is, someone else shows it too: body {trunks:?}, {} things worn", worn.len());
+                        }
                     }
                     let same = self.found.as_ref().is_some_and(|f| f.cells == found.cells);
                     if !same {
@@ -526,7 +531,7 @@ mod tests {
         assert!(w.job.is_none() && w.found.is_none(), "not while she changes");
         run(&mut w, 1_300, 1_500);
         let found = w.found.clone().expect("read");
-        assert_eq!((found.tops, found.unread, found.others), (1, 0, 1));
+        assert_eq!((found.tops, found.unread, found.others), (1, 0, vec![other]));
         assert_ne!(w.press(1.0, 1.8), Press::default());
         assert_eq!(w.press(0.0, 1.8), Press::default(), "switched off");
         run(&mut w, 2_800, 12_000);

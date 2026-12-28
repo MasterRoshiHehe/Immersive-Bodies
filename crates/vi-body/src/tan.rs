@@ -170,6 +170,11 @@ pub(crate) fn dyn_bits(slot: CharacterSlot) -> u64 {
     if slot == TAN_SLOT { SHOWN.load(Ordering::Acquire) } else { 0 }
 }
 
+#[cfg(test)]
+pub(crate) fn set_shown_for_test(v: u64) {
+    SHOWN.store(v, Ordering::Release);
+}
+
 /// The dynamic tan for `slot`, `None` when the preset's own tan style applies.
 pub(crate) fn dyn_for(slot: CharacterSlot) -> Option<DynTan> {
     unpack(dyn_bits(slot))
@@ -229,8 +234,8 @@ fn describe(s: &Saved, on: bool) -> String {
         Some((i, p)) => format!("{:#010x} ({}) {p}%", layers[i].layer, layers[i].item),
         None => "none".to_owned(),
     };
-    let face = s.shown_up.and_then(|(i, p)| face_for(i, p)).map_or("none".to_owned(), |(h, p)| format!("{h:#010x} {p}%"));
-    format!("upper {} lower {} face {face}", z(s.shown_up, UPPER_LAYERS), z(s.shown_lo, LOWER_LAYERS))
+    let head = if s.shown_up.and_then(|(i, p)| face_for(i, p)).is_some() { "matched to the neck" } else { "none" };
+    format!("upper {} lower {} head {head}", z(s.shown_up, UPPER_LAYERS), z(s.shown_lo, LOWER_LAYERS))
 }
 
 /// Reads tan.json and tan_state.json. Call at start, before peds spawn, so they are drawn right at once.

@@ -930,7 +930,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         }
 
         let mut ambient_logged = 0u32;
-        let people: Vec<usize> = live_peds.iter().map(|row| row.ped).collect();
+        // Everyone but herself: copies of her that the game keeps ready may share her skin.
+        let people: Vec<usize> = live_peds.iter().filter(|row| row.story_slot != Some(CharacterSlot::Lucia)).map(|row| row.ped).collect();
         for row in &live_peds {
             let key = (row.ped, row.handle);
             live_keys.push(key);

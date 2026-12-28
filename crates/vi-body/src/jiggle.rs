@@ -56,6 +56,14 @@ const DEEP_START: f32 = 0.03;
 const MAX_SKIN: usize = 64;
 /// The capsule ids of one hand (the left one; shifted by `PIECES.len()` for the right).
 const SIDE_MASK: u64 = (1 << PIECES.len()) - 1;
+/// The forearm of each side (piece 0).
+const FOREARMS: u64 = 1 | (1 << PIECES.len());
+/// Fastest a hand pushes the shown skin in (m/s). A hand pressing in slower is followed exactly; an arm that swings
+/// through faster goes into the skin for a moment instead of shoving the whole breast within one pose (a touch of one
+/// or two poses showed as the breast shrinking for a frame).
+const PUSH_SPEED: f32 = 0.15;
+/// Farthest a forearm pushes a breast or butt cheek (shown, m): it brushes past at her size, it does not press.
+const FOREARM_MOST: f32 = 0.015;
 /// Metres a hand piece may move in a frame and still only be looked at once in it.
 const SLOW_HAND: f32 = 0.01;
 /// Turn of a breast at the old full sag (1); extreme sag goes to 25 degrees, a push-up top 5 up (`sag_shape::Hold`).
@@ -292,6 +300,8 @@ struct Spring {
     sag: f32,
     /// Way that the worn top gives it, shown now (eases towards it), in the parent bone's axes.
     press: [f32; 3],
+    /// What the hands pushed the shown skin out by after the spring in the last pose (a second pass shows the same).
+    shown_push: Vec3,
 }
 
 /// The turn of one bone: what the game last wrote, and what we last put there. If the game did not write it since,
@@ -442,6 +452,7 @@ fn swing_touching(
     amount: f32,
     grip: f32,
     most: f32,
+    budget: &mut f32,
 ) -> u64 {
     if dt <= 0.0 {
         return 0;
@@ -458,6 +469,8 @@ fn swing_touching(
     // the last step: it cannot pass the skin. The rest is looked at in every step.
     let slow = |cap: &Capsule| cap.was[0].dist(cap.now[0]).max(cap.was[1].dist(cap.now[1])) < SLOW_HAND;
     let mut fast = s.touching;
+    // Where the spring was shown at the end of the last pose: holding the skin back there costs no push.
+    let start = s.x.sub(target).scale(amount);
     for cap in caps {
         if !slow(cap) {
             fast |= 1 << cap.id;
@@ -481,9 +494,26 @@ fn swing_touching(
             let shown = s.x.sub(target).scale(amount).add(lift);
             let Some((n, need, t)) = surface.touch(target, shown, cap.at(u), cap.r) else { continue };
             touched |= 1 << cap.id;
-            s.x = s.x.add(n.scale(need / amount));
-            // In spring terms: what is shown moves `amount` times as fast as the spring.
-            let hand = cap.speed(t, dt as f32).scale(1.0 / amount);
+            let free = (start.dot(n) - s.x.sub(target).scale(amount).dot(n)).max(0.0);
+            let push = need.min(free + *budget).min(forearm_room(cap.id, shown.sub(lift)));
+            *budget -= (push - free).max(0.0);
+            s.x = s.x.add(n.scale(push / amount));
+            if push < need {
+                // Held back (too fast, or a forearm at its limit): the hand goes in for now, without throwing the skin.
+                let back = s.v.dot(n);
+                if back < 0.0 {
+                    s.v = s.v.sub(n.scale(back));
+                }
+                continue;
+            }
+            // In spring terms: what is shown moves `amount` times as fast as the spring, and no faster in than a
+            // hand may push.
+            let mut hand = cap.speed(t, dt as f32).scale(1.0 / amount);
+            let fastest = PUSH_SPEED / amount;
+            let pushing = hand.dot(n);
+            if pushing > fastest {
+                hand = hand.sub(n.scale(pushing - fastest));
+            }
             let mut rel = s.v.sub(hand);
             let into = rel.dot(n);
             if into < 0.0 {
@@ -507,6 +537,11 @@ fn swing_touching(
         }
     }
     touched
+}
+
+/// How much further a hand piece may push skin that is shown `shown` away from its place: no limit but a forearm's.
+fn forearm_room(id: u8, shown: Vec3) -> f32 {
+    if FOREARMS & (1 << id) != 0 { (FOREARM_MOST - shown.len()).max(0.0) } else { f32::INFINITY }
 }
 
 fn finite(v: Vec3) -> bool {
@@ -626,6 +661,7 @@ impl Set {
                 turn: Turn::default(),
                 sag: 0.0,
                 press: [0.0; 3],
+                shown_push: Vec3::ZERO,
             })
         });
         if springs.iter().all(Option::is_none) {
@@ -1014,9 +1050,13 @@ impl Set {
                 _ => MAX_OFF,
             };
             let wall = SOFT_START * free / amount.max(1e-3);
+            // How far hands may push the shown skin in during this pose (`PUSH_SPEED`).
+            let mut budget = PUSH_SPEED * dt as f32;
             match surface {
                 Some(sf) if !near.is_empty() => {
-                    touched = swing_touching(s, target, lift, (k, c, wall), dt, sf, near, amount, cfg.hand_grip, most_touched);
+                    touched = swing_touching(
+                        s, target, lift, (k, c, wall), dt, sf, near, amount, cfg.hand_grip, most_touched, &mut budget,
+                    );
                 }
                 _ => swing(s, target, k, c, wall, dt),
             }
@@ -1027,14 +1067,28 @@ impl Set {
                 swung = swung.sub(fw.scale(swung.dot(fw) * BIG_LESS_FRONT * p.big));
             }
             let mut off = swung.add(lift);
-            // What is shown stays out of her hands too (bounce near 0, or a second pass in the same frame).
-            if let Some(sf) = surface {
-                for cap in near {
-                    if let Some((n, need, _)) = sf.touch(target, off, cap.now, cap.r) {
-                        off = off.add(n.scale(need));
-                        touched |= 1 << cap.id;
+            // What is shown stays out of her hands too (bounce near 0), as far as this pose's push allows. A second
+            // pass in the same frame shows what the first one did.
+            if again {
+                off = off.add(s.shown_push);
+            } else {
+                let before = off;
+                if let Some(sf) = surface {
+                    for cap in near {
+                        if let Some((n, need, _)) = sf.touch(target, off, cap.now, cap.r) {
+                            off = off.add(n.scale(need.min(forearm_room(cap.id, off.sub(lift)))));
+                            touched |= 1 << cap.id;
+                        }
                     }
                 }
+                // It grows from last pose's by no more than this pose's push allows; it goes back at once.
+                let full = off.sub(before);
+                let most = s.shown_push.len() + budget.max(0.0);
+                let len = full.len();
+                if len > most {
+                    off = before.add(full.scale(most / len));
+                }
+                s.shown_push = off.sub(before);
             }
             if again {
                 touched |= s.touching;
@@ -1963,7 +2017,8 @@ mod tests {
         let deepest = |cfg: BodyPhysicsConfig, room: Room| {
             let (mut f, mut set) = hfake();
             let rest = f.object(2);
-            let t = press(&mut f, &mut set, &cfg, room, 0.08, 20, 1.0);
+            // Pressed in over 2/3 s and held as long (a push grows at `PUSH_SPEED`).
+            let t = press(&mut f, &mut set, &cfg, room, 0.08, 40, 1.0);
             let held = dist(f.object(2), rest);
             // Let go at once: no catapult.
             finger(&mut f, -0.5, 0.0);
@@ -2401,6 +2456,52 @@ mod tests {
                 b.0, b.1, m.0, m.1, w.0, w.1, r.0, r.1
             );
         }
+    }
+
+    #[test]
+    fn a_hand_that_flicks_through_in_a_pose_or_two_hardly_moves_the_breast() {
+        // At the game's 30 poses a second: out, 4 cm into the breast for `poses`, out again.
+        let flick = |poses: u32| {
+            let (mut f, mut set) = hfake();
+            let cfg = still();
+            let rest = f.object(2);
+            let mut t = 1.0;
+            let mut peak = 0.0f32;
+            for n in 0..40 {
+                t += 1.0 / 30.0;
+                let inside = (10..10 + poses).contains(&n);
+                finger(&mut f, front() - FINGER_R + if inside { 0.04 } else { -0.03 }, 0.0);
+                f.game_pose(0.0, true);
+                unsafe { set.pose(f.at(), t, &cfg, NONE) };
+                peak = peak.max(dist(f.object(2), rest));
+            }
+            peak
+        };
+        let (one, two) = (flick(1), flick(2));
+        // It was 41 mm for both before pushes grew at `PUSH_SPEED`.
+        assert!(one < 0.011 && two < 0.014, "one pose {one}, two poses {two}");
+        // Held there, it is pushed out of the hand within two thirds of a second.
+        let held = flick(20);
+        assert!(held > 0.03, "{held}");
+    }
+
+    #[test]
+    fn a_forearm_brushes_the_breast_but_does_not_shove_it() {
+        let (mut f, mut set) = hfake();
+        let cfg = still();
+        let rest = f.object(2);
+        let mut t = 1.0;
+        for n in 0..90 {
+            t += DT;
+            finger(&mut f, -1.5, 0.0);
+            // The forearm across her chest, 4 cm into the breasts after half a second.
+            f.locals[9] = [-0.3, front() - 0.03 + 0.04 * (n as f32 / 30.0).min(1.0), 0.49];
+            f.locals[10] = [0.3, f.locals[9][1], 0.49];
+            f.game_pose(0.0, true);
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
+        }
+        let moved = dist(f.object(2), rest);
+        assert!(moved > 0.005 && moved <= FOREARM_MOST + 1e-4, "{moved}");
     }
 
     #[test]
