@@ -12,6 +12,7 @@
 
 mod along;
 mod fat;
+mod stuck;
 pub(crate) mod soft;
 
 use std::collections::{HashMap, VecDeque};
@@ -25,6 +26,7 @@ use crate::face_mesh::{self, QUIET_MS, Renderer, plain, read_words, switch_busy,
 use crate::rva;
 use crate::wardrobe_studio::read_safe;
 pub use along::{Along, find as along, goes_along};
+pub use stuck::{is_stuck, press_under};
 #[cfg(test)]
 pub use along::tests::looked_after as along_test;
 
@@ -1311,6 +1313,9 @@ impl State {
             self.check();
         }
         self.soft(now, base);
+        if self.soft.is_none() {
+            self.along.iter_mut().for_each(along::Rider::lets_go);
+        }
         let Some(renderer) = self.renderer.filter(|_| now >= self.next_write) else { return };
         let start = std::time::Instant::now();
         let (mut wrote, mut done) = (false, true);
@@ -1614,6 +1619,201 @@ mod tests {
             wrong += usize::from(size == 1.0 && (at(0.5) > 5.0 || at(0.9) > 17.0));
         }
         assert_eq!(wrong, 0);
+    }
+
+    /// With TOP_PRESS_BODY, TOP_PRESS_POSE and TOP_PRESS_STUCK (pasties as the game has them: `file;size word`, the middle, near and
+    /// far file of each in a row): they lie on her as made in her pose, while her breasts swing, under a finger and, with
+    /// TOP_PRESS_POSES, in crossed arms. No garment of TOP_PRESS_TOPS_RAW (the same, one file each) is taken for one.
+    #[test]
+    fn what_is_stuck_on_her_stays_on_her_moving_skin() {
+        use super::super::sits::{self, Now, Place, Rest};
+        use crate::hand_contact::{PER_SIDE, PER_SIDE_PIECES, PIECES};
+        use crate::rva::Vec3;
+        let var = |n: &str| std::env::var(n).ok();
+        let (Some(dir), Some(file), Some(list)) = (var("TOP_PRESS_BODY"), var("TOP_PRESS_POSE"), var("TOP_PRESS_STUCK")) else { return };
+        let (rest, now) = pose(&file);
+        let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
+        let levels = levels(&[own], &[]);
+        let near = levels.iter().max_by_key(|l| l.places.len()).unwrap().clone();
+        for line in var("TOP_PRESS_TOPS_RAW").map(|f| std::fs::read_to_string(f).unwrap()).unwrap_or_default().lines() {
+            let at = DRAWABLES.iter().map(|&w| raw(line)[w] as usize).find(|w| *w != 0).unwrap();
+            assert_eq!(is_stuck(&piece([at, 0, 0]), &levels), line.contains("tapepasties"), "{line}");
+        }
+        let stand = |now: &Now, rest: &Rest, names: &[u32]| -> Vec<Place> {
+            let one = |n: &u32| Some(now.0.get(n)?.after(&rest.0.get(n)?.inverse()?));
+            let ribs = one(&crate::bones::joaat32("SKEL_Spine3")).unwrap();
+            names.iter().map(|n| one(n).unwrap_or(ribs)).collect()
+        };
+        let posed = |now: &Now, holds: &[sits::Hold], at: &[V]| -> Vec<V> {
+            let names: Vec<u32> = holds.iter().flatten().filter(|h| h.1 > 0.0).map(|h| h.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            let bones = stand(now, &rest, &names);
+            holds.iter().zip(at).map(|(h, p)| {
+                let mut b = Place([[0.0; 3]; 4]);
+                h.iter().filter(|h| h.1 > 0.0).for_each(|h| b.add(&bones[names.binary_search(&h.0).unwrap()], h.1));
+                b.point(*p)
+            }).collect()
+        };
+        // How far her skin comes through the piece at most, and how far the piece is off her skin: at half and at 98 of 100 of
+        // its points, and at most (mm).
+        let fits = |piece: &[V], faces: &[[u32; 3]], skin: &[V], level: &Level| -> [f32; 4] {
+            let mut out = vec![[0.0f32; 3]; skin.len()];
+            for f in level.faces.iter().filter(|f| f.iter().all(|i| (*i as usize) < skin.len())) {
+                let n = face_normal(f.map(|i| skin[i as usize]));
+                f.iter().for_each(|&i| (0..3).for_each(|k| out[i as usize][k] += n[k]));
+            }
+            let mut through = -9.0f32;
+            for (p, n) in skin.iter().zip(&out) {
+                let n = unit(*n);
+                let over = faces.iter().filter_map(|f| {
+                    let c = f.map(|i| piece[i as usize]);
+                    if (0..3).any(|k| p[k] < c[0][k].min(c[1][k]).min(c[2][k]) - 0.02 || p[k] > c[0][k].max(c[1][k]).max(c[2][k]) + 0.02) { return None; }
+                    let face = unit(face_normal(c));
+                    let far = dot(sub(c[0], *p), face) / Some(dot(face, n)).filter(|s| *s > 0.3)?;
+                    let hit: V = std::array::from_fn(|k| p[k] + n[k] * far);
+                    let s = along::closest(c, hit);
+                    let off = sub(hit, std::array::from_fn(|k| (0..3).map(|i| c[i][k] * s[i]).sum()));
+                    (far.abs() < 0.02 && dot(off, off) < 1e-10).then_some(far)
+                }).max_by(f32::total_cmp);
+                through = through.max(over.map_or(-9.0, |far| -far * 1e3));
+            }
+            let mut off: Vec<f32> = piece.iter().map(|p| level.faces.iter().filter(|f| f.iter().all(|i| (*i as usize) < skin.len())).map(|f| {
+                let c = f.map(|i| skin[i as usize]);
+                let s = along::closest(c, *p);
+                let d = sub(*p, std::array::from_fn(|k| (0..3).map(|i| c[i][k] * s[i]).sum()));
+                dot(d, d).sqrt() * 1e3
+            }).fold(f32::MAX, f32::min)).collect();
+            off.sort_by(f32::total_cmp);
+            [through, off[off.len() / 2], off[(off.len() - 1) * 98 / 100], off[off.len() - 1]]
+        };
+        let nipples = var("TOP_PRESS_ALONG").map(|f| blocks(&std::fs::read(f).unwrap()));
+        let lines = std::fs::read_to_string(list).unwrap();
+        for three in lines.lines().collect::<Vec<_>>().chunks_exact(3) {
+            let name = three[0].split_once(';').unwrap().0.rsplit('/').next().unwrap().trim_end_matches(".zdd").to_string();
+            let of = |l: &str| DRAWABLES.iter().map(|&w| raw(l)[w] as usize).find(|w| *w != 0).unwrap();
+            let p = piece([of(three[0]), of(three[1]), of(three[2])]);
+            assert!(is_stuck(&p, &levels), "{name}");
+            let start = std::time::Instant::now();
+            let all = along(&p, &levels, &[], true);
+            println!("STUCK {name}: {} meshes, read in {:.0} ms", all.len(), start.elapsed().as_secs_f32() * 1e3);
+            assert!(all.len() >= 3 && all.iter().all(|a| a.stuck.is_some()));
+            let hangs = |a: &Along| {
+                let mut at = None;
+                each_geometry(&[p], |_, _, model, geometry| if at.is_none() && pointer(pointer(geometry + 8).unwrap() + 0x18) == Some(a.points) {
+                    let mut mesh = shape::Mesh::default();
+                    super::super::geometry(geometry, None, &mut mesh).unwrap();
+                    at = Some((sits::holds(geometry, &sits::names(model).unwrap(), mesh.points.len()).unwrap(), mesh));
+                });
+                at.unwrap()
+            };
+            let on_skin = {
+                let mut both: Vec<_> = nipples.iter().flat_map(|n| along(n, &levels, &[], false)).collect();
+                let skins = both.len();
+                both.extend(all.iter().cloned());
+                press_under(&mut both, &levels);
+                both.truncate(skins);
+                both.into_iter().find(|a| a.lies_on(&near))
+            };
+            // Every level of detail as she stands.
+            for a in &all {
+                let level = levels.iter().find(|l| a.lies_on(l)).unwrap();
+                let (holds, mesh) = hangs(a);
+                let stuck = a.stuck.as_ref().unwrap();
+                let still = vec![[0.0; 3]; level.places.len()];
+                let made: Vec<V> = level.places.iter().map(|p| p.0).collect();
+                let skin = posed(&now, level.holds.as_ref().unwrap(), &made);
+                let mut way = still.clone();
+                let words = stuck::sit(&[&(a.clone(), stand(&now, &rest, &stuck.bones))], &mut way, &[]).remove(0).1;
+                let skin_now = posed(&now, level.holds.as_ref().unwrap(), &made.iter().zip(&way).map(|(p, w)| std::array::from_fn(|k| p[k] + w[k])).collect::<Vec<V>>());
+                let (was, is) = (fits(&posed(&now, &holds, &mesh.points), &mesh.faces, &skin, level), fits(&posed(&now, &holds, &along::tests::places(&words.points)), &mesh.faces, &skin_now, level));
+                println!("STUCK   {:?} {} points: as made {:.1?}, before {was:.1?}, now {is:.1?}", level.kind, mesh.points.len(), fits(&mesh.points, &mesh.faces, &made, level));
+                assert!(is[0] < 0.1, "{name}: her skin comes through by {:.1} mm", is[0]);
+            }
+            let a = all.iter().find(|a| a.lies_on(&near)).unwrap();
+            let (holds, mesh) = hangs(a);
+            let fine: Vec<_> = levels.iter().filter(|l| l.places.len() > 500).cloned().collect();
+            let mut t = soft::Trial::new(&fine, Vec::new());
+            let middle = a.on.len() / 2;
+            let clip: Option<Vec<Vec<V>>> = var("TOP_PRESS_POSES").map(|d| {
+                let spine = now.0[&crate::bones::joaat32("SKEL_Spine6")];
+                let v: Vec<f32> = std::fs::read(format!("{d}/armscrossed.hands")).unwrap()[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+                v.chunks_exact(2 * PER_SIDE * 3).map(|f| f.chunks_exact(3).map(|p| spine.point([p[0], p[1], p[2]])).collect()).collect()
+            });
+            let (mut slowest, mut nipple) = (0.0f32, [-9.0f32; 2]); 
+            let (mut nip_off, mut pressed, mut mean) = ([0.0f32; 4], 0.0f32, (0.0f32, 0.0f32));
+            let made = fits(&mesh.points, &mesh.faces, &near.places.iter().map(|p| p.0).collect::<Vec<V>>(), &near);
+            for (what, frames) in [("still", 5), ("swinging", 60), ("a finger on it", 40), ("arms crossed", if clip.is_some() { 60 } else { 0 })] {
+                let mut worst = [-9.0f32; 4];
+                let mut goes = 0.0f32;
+                for f in 0..frames {
+                    let mut now = now.clone();
+                    if what == "swinging" {
+                        for tag in soft::SWINGING.map(crate::bones::joaat32) {
+                            now.0.get_mut(&tag).unwrap().0[3][2] += 0.03 * (f as f32 / 30.0 * 2.2 * std::f32::consts::TAU).sin();
+                        }
+                    }
+                    let bones = t.bones(&rest, &now);
+                    let mut hands = vec![None; 2 * PER_SIDE_PIECES];
+                    if what == "a finger on it" {
+                        let (x, n, ..) = t.at(a.on[middle].face[0] as usize);
+                        let far = 0.03 - 0.045 * (f as f32 / 12.0).min(1.0) + 0.009;
+                        let at = |by: f32| -> V { std::array::from_fn(|k| x[k] - t.at(a.on[middle].face[0] as usize).3[k] + n[k] * (far + by)) };
+                        hands[0] = Some(([at(0.0), at(0.05)], 0.009));
+                    }
+                    if let Some(clip) = clip.as_ref().filter(|_| what == "arms crossed") {
+                        let at = &clip[f.min(clip.len() - 1)];
+                        for side in 0..2 {
+                            let mine: [Option<Vec3>; PER_SIDE] = std::array::from_fn(|k| { let p = at[side * PER_SIDE + k]; Some(Vec3::new(p[0], p[1], p[2])) });
+                            for (k, p) in PIECES.iter().enumerate() {
+                                let (a, b) = (p.a.at(&mine).unwrap(), p.b.at(&mine).unwrap());
+                                hands[side * PER_SIDE_PIECES + k] = Some(([[a.x, a.y, a.z], [b.x, b.y, b.z]], p.r));
+                            }
+                        }
+                    }
+                    let (_, _, mut way) = t.frame(&bones, hands);
+                    let bent = near.bent(&way);
+                    let start = std::time::Instant::now();
+                    let on_her: Vec<_> = std::iter::once(a).chain(on_skin.iter().filter(|n| n.stuck.is_some())).map(|a| (a.clone(), stand(&now, &rest, &a.stuck.as_ref().unwrap().bones))).collect();
+                    let raw = way.clone();
+                    let mut sat = stuck::sit(&on_her.iter().collect::<Vec<_>>(), &mut way, &bent);
+                    pressed = raw.iter().zip(&way).map(|(a, b)| { let d = sub(*a, *b); dot(d, d).sqrt() * 1e3 }).fold(pressed, f32::max);
+                    let words = sat.remove(0).1;
+                    { let us = start.elapsed().as_secs_f32() * 1e6; slowest = slowest.max(us); mean = (mean.0 + us, mean.1 + 1.0); }
+                    if f % 5 != 4 { continue; }
+                    let moved: Vec<V> = near.places.iter().zip(&way).map(|(p, w)| std::array::from_fn(|k| p.0[k] + w[k])).collect();
+                    let skin = posed(&now, near.holds.as_ref().unwrap(), &moved);
+                    let shown = posed(&now, &holds, &along::tests::places(&words.points));
+                    let is = fits(&shown, &mesh.faces, &skin, &near);
+                    goes = way.iter().map(|w| dot(*w, *w).sqrt() * 1e3).fold(goes, f32::max);
+                    (0..4).for_each(|k| worst[k] = worst[k].max(is[k]));
+                    if let Some(n) = &on_skin {
+                        let nip_words = match sat.pop() { Some(s) => s.1, None => n.shaped(&way, &bent) };
+                        let (holds, made) = nipples.map(|p| { let mut at = None; each_geometry(&[p], |_, _, model, g| if pointer(pointer(g + 8).unwrap() + 0x18) == Some(n.points) { let mut m = shape::Mesh::default(); super::super::geometry(g, None, &mut m).unwrap(); at = Some((sits::holds(g, &sits::names(model).unwrap(), m.points.len()).unwrap(), m.points)) }); at.unwrap() }).unwrap();
+                        let over = |n: &[V], piece: &[V]| n.iter().filter_map(|p| mesh.faces.iter().filter_map(|f| {
+                            let c = f.map(|i| piece[i as usize]);
+                            let (s, face) = (along::closest(c, *p), unit(face_normal(c)));
+                            let off = sub(*p, std::array::from_fn(|k| (0..3).map(|i| c[i][k] * s[i]).sum()));
+                            let (up, all) = (dot(off, face), dot(off, off));
+                            (all < 2.5e-4 && all - up * up < 1e-9).then_some(up * 1e3)
+                        }).min_by(|a, b| a.abs().total_cmp(&b.abs()))).fold(-9.0f32, f32::max);
+                        let np = posed(&now, &holds, &along::tests::places(&nip_words.points));
+                        let q = fits(&np, &[], &skin, &near); (0..4).for_each(|k| nip_off[k] = nip_off[k].max(q[k]));
+                        nipple[0] = over(&made, &mesh.points);
+                        nipple[1] = nipple[1].max(over(&posed(&now, &holds, &along::tests::places(&nip_words.points)), &shown));
+                    }
+                }
+                if frames > 0 {
+                    println!("STUCK   {what}: skin through {:.1}, off it half {:.1} 98 % {:.1} most {:.1} mm, her skin goes up to {goes:.0} mm and is held under by up to {pressed:.1}, nipples off {nip_off:.1?} over it made {:.1} now {:.1}", worst[0], worst[1], worst[2], worst[3], nipple[0], nipple[1]); nip_off = [0.0; 4]; nipple[1] = -9.0; pressed = 0.0;
+                    assert!(worst[0] < if what == "arms crossed" { 1.0 } else { 0.1 }, "{name}, {what}: her skin comes through by {:.1} mm", worst[0]);
+                    assert!(worst[2] < made[2] + 2.0 && worst[3] < made[3] + 1.0, "{name}, {what}: {:.1} mm off her skin", worst[3]);
+                }
+            }
+            let stood: Vec<_> = all.iter().filter(|a| fine.iter().any(|l| a.lies_on(l))).map(|a| (a.clone(), stand(&now, &rest, &a.stuck.as_ref().unwrap().bones))).collect();
+            let rests = soft::Trial::at_rest(&fine, &t.bones(&rest, &now), &stood);
+            println!("STUCK   at rest: {rests:.4?}");
+            assert_eq!(rests.iter().map(|r| r.0).collect::<Vec<_>>(), [stood.len(), stood.len(), 0, 0]);
+            assert!(rests[0].1 == fine.len() && rests[1].1 == 0 && (rests[2].1 > 0) == (rests[0].2 > 0.0) && rests[2].2 == 0.0 && rests[3].1 == 0, "her skin is shown when it changes, and as it was after");
+            println!("STUCK   nipples over it: as made {:.1}, now {:.1} mm; {:.0} us, {slowest:.0} at most", nipple[0], nipple[1], mean.0 / mean.1);
+        }
     }
 
     /// How far the garments of a folder (TOP_PRESS_EASES) were made to lie off her skin below the nipples.
@@ -2157,7 +2357,7 @@ mod tests {
             };
             // TOP_PRESS_ALONG: the pieces of skin that lie on her, as they were in the game (tools/npblk.py).
             let skin = std::env::var("TOP_PRESS_ALONG").ok().map(|f| blocks(&std::fs::read(f).unwrap()));
-            let on_skin = skin.iter().flat_map(|p| along(p, &levels, &[])).collect::<Vec<_>>();
+            let on_skin = skin.iter().flat_map(|p| along(p, &levels, &[], false)).collect::<Vec<_>>();
             let worn: Vec<Piece> = [own].into_iter().chain(skin).collect();
             let read_already = found(&cloth);
             let mut read_already = Some(read_already);

@@ -256,14 +256,20 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
     let same_size = |b: &Found| match (&b.now, &body) { (Some(a), Some((b, _))) => a.same_size(b), (None, None) => true, _ => false };
     let ways = body.as_ref().map(|(now, rest)| Ways::new(now, rest, &[]));
     let skin = ways.as_ref().and_then(|w| { let middle = own.iter().find(|l| l.middle)?; Some(sits::Skin::new(middle, w)?.pressed(middle, &pressed)) });
+    let soft = crate::jiggle::config().soft_tissue > 0.0;
     for piece in pieces {
         if is_own_skin(piece) {
             out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0));
             continue;
         }
         // Skin that lies on hers goes along with it. Once it has, it no longer lies on it as made, and would be a top.
-        if skin::goes_along(piece, &along) {
-            out.along.extend(skin::along(piece, &own, &along));
+        if skin::goes_along(piece, &along, soft) {
+            out.along.extend(skin::along(piece, &own, &along, false));
+            continue;
+        }
+        // What is stuck on her holds nothing.
+        if soft && skin::is_stuck(piece, &own) {
+            out.along.extend(skin::along(piece, &own, &along, true));
             continue;
         }
         let Some((made, at)) = mesh_of(piece) else {
@@ -281,7 +287,7 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
         };
         let over = shape::look(&made);
         if over.1.is_none() {
-            out.along.extend(skin::along(piece, &own, &along));
+            out.along.extend(skin::along(piece, &own, &along, false));
         }
         match over {
             (Over::Skin, _) => out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0)),
@@ -313,6 +319,9 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
                 tops.push(sits.or_else(|| if lifted.is_empty() { None } else { shape::look(&whole()).1 }).unwrap_or(cloth));
             }
         }
+    }
+    if soft {
+        skin::press_under(&mut out.along, &own);
     }
     if out.shown.iter().any(|(_, size)| size.is_some_and(|s| s < 1.0)) {
         out.bare = bare::bare(&as_made, &in_size);
@@ -380,6 +389,8 @@ struct Watch {
     ped: usize,
     worn: Vec<Piece>,
     since: u64,
+    /// Was her soft tissue on? What is stuck on her is a top without it.
+    soft: bool,
     /// How often this outfit was read.
     reads: usize,
     job: Option<mpsc::Receiver<Found>>,
@@ -506,6 +517,10 @@ impl Watch {
         if worn != self.worn {
             (self.worn, self.since, self.reads, self.job) = (worn, now, 0, None);
             self.bare = bare::Regions::default();
+        }
+        let soft = crate::jiggle::config().soft_tissue > 0.0;
+        if soft != std::mem::replace(&mut self.soft, soft) {
+            (self.since, self.reads, self.job) = (now, 0, None);
         }
         if let Some(rx) = &self.job {
             match rx.try_recv() {

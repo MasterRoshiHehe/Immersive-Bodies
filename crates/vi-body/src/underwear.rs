@@ -68,10 +68,11 @@ const BIKINI_CUTS: [u32; 2] = [0xAD9D_1171, 0xE78D_82F5];
 /// One-pieces that go below an outer piece: swimsuits and bodysuits.
 const BELOW_OUTER: [u32; 2] = [SWIMSUITS, 0xF2A8_5059];
 /// The cropped tank top that the game puts on Lucia below an outer piece when nothing else is there.
-const GAME_TOP: u32 = 0x18CD_978D;
+pub(crate) const GAME_TOP: u32 = 0x18CD_978D;
 
 /// Underwear and the game's own base layer (its bra, undies and cropped top). These are the business of this module,
-/// Hide Underwear on or off, so the default clothes guard in `saved_look` leaves them where the game puts them.
+/// Hide Underwear on or off, so the default clothes guard in `saved_look` leaves them where the game puts them, but
+/// for a cropped top that a fill adds.
 pub(crate) fn is_base_layer(item: u32, slot: u32) -> bool {
     SLOTS.contains(&slot) || item == GAME_TOP || item == GAME_BRA || GAME_UNDIES.contains(&item)
 }

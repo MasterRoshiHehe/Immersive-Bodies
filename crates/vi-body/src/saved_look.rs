@@ -182,10 +182,11 @@ fn guards(on: bool, nested: bool, lead: bool, player: bool, in_wardrobe: bool) -
     on && !nested && lead && (player || in_wardrobe)
 }
 
-/// The game's default clothes that come out again: every piece of clothing, shoes and accessories included, but not
-/// underwear or the game's base layer.
+/// The game's default clothes that come out again: every piece of clothing, shoes and accessories included, and its
+/// cropped top, but not underwear. An outfit that holds the top already keeps it; only what a fill adds comes out (user,
+/// 27 Dec 2026: headphones from the item wheel put a top on her).
 fn is_default_clothes(item: u32, slot: u32) -> bool {
-    wardrobe_naked::FULL_NAKED_STRIP.contains(&slot) && !underwear::is_base_layer(item, slot)
+    wardrobe_naked::FULL_NAKED_STRIP.contains(&slot) && (item == underwear::GAME_TOP || !underwear::is_base_layer(item, slot))
 }
 
 /// The piece the game was asked to put on: `{item, variant}`, or nothing when it only fills the empty slots. The
@@ -523,7 +524,7 @@ mod tests {
         assert!(is_default_clothes(0x1234_5678, SHOES));
         assert!(is_default_clothes(0x1234_5678, TANK_TOPS), "another tank top");
         // Hide Underwear off: the game's underwear and base top are left to it, so she is never bare by this guard.
-        assert!(!is_default_clothes(0x18CD_978D, TANK_TOPS), "the game's cropped top");
+        assert!(is_default_clothes(0x18CD_978D, TANK_TOPS), "the game's cropped top fills an empty slot like any other");
         assert!(!is_default_clothes(0x4940_0CA6, 0xA997_270C), "the game's bra");
         assert!(!is_default_clothes(0x1234_5678, 0xA997_270C), "any bra");
         assert!(!is_default_clothes(0xAD9D_1171, 0x768B_C00A), "G-string");
