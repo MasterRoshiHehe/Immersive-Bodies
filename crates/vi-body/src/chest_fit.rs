@@ -6,6 +6,9 @@
 //! and size that lay the cloth over the skin, from the same sliders that shape the skin.
 //!
 //! Up to 100% nothing changes. From 100% to 130% the game's pose blends into this one.
+//!
+//! While a jacket is worn over a top, `layers` has the numbers: both hang on the same bones, and the top must stay
+//! behind the jacket.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use body_core::{BodyPreset, GarmentRefitConfig};
 
 use crate::bones::joaat32;
+
+mod layers;
 
 /// Breast slider past 100% over which the fit takes over from the game's rig.
 const RAMP: f32 = 0.30;
@@ -29,16 +34,26 @@ pub struct BonePose {
 }
 
 /// Place in metres, size and turn (rotation vector in radians) that 100% of a slider adds.
-type Step = ([f32; 3], [f32; 3], [f32; 3]);
+pub type Step = ([f32; 3], [f32; 3], [f32; 3]);
 
-struct ChestBone {
+struct ChestBone<const N: usize> {
     tag: u32,
     /// The same bone on her right, 0 for a bone on the middle line.
     mirror: u32,
     rest: ([f32; 3], [f32; 4]),
     /// In the order of `STEPS`.
-    per: [Step; STEPS.len()],
+    per: [Step; N],
 }
+
+/// What two layers over the chest add to the game's pose of a bone beside the chest. Steps as in `layers::CHEST`.
+struct Nudge {
+    tag: u32,
+    mirror: u32,
+    per: [Step; LAYER_STEPS],
+}
+
+/// `STEPS` and one that always counts in full.
+const LAYER_STEPS: usize = STEPS.len() + 1;
 
 /// Slider and the side of zero it counts for.
 const STEPS: [(&str, f32); 7] = [
@@ -58,7 +73,7 @@ pub const GROWTH: [&str; 3] = ["gcbreasts", "gcplasticbreasts", "gcweightchest"]
 /// 14 slider mixes, with 3 mm of room and more weight on places where the skin would show through. The skin is the one
 /// that `skin_room` leaves under clothes, and the cloth fills up to 24 mm more around the foremost point than at it:
 /// that makes the front round instead of pointed.
-const CHEST: [ChestBone; 19] = [
+const CHEST: [ChestBone<{ STEPS.len() }>; 19] = [
     ChestBone {
         tag: joaat32("GM_U01_C_Spine3_CF"),
         mirror: 0,
@@ -329,6 +344,8 @@ const CHEST: [ChestBone; 19] = [
 
 /// Number of clothing bones the fit places.
 pub const BONES: usize = 34;
+/// Number of bones beside the chest that move under two layers.
+pub const AROUND: usize = 15;
 
 fn mirrored(p: BonePose) -> BonePose {
     let ([x, y, z], [a, b, c, w]) = (p.place, p.turn);
@@ -378,21 +395,37 @@ pub fn share(is_male: bool, preset: &BodyPreset, refit: &GarmentRefitConfig) -> 
     (past / RAMP).clamp(0.0, 1.0)
 }
 
-/// Tag and pose of every clothing bone over the chest for this body.
-pub fn poses(preset: &BodyPreset) -> [(u32, BonePose); BONES] {
-    let amount = STEPS.map(|(id, side)| (preset.get_morph(id) * side).clamp(0.0, 3.0));
+/// Moves of one bone for these amounts of the steps: place, size and turn (rotation vector).
+fn moves(per: &[Step], amount: &[f32]) -> Step {
+    let mut out = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
+    for (a, (place, size, turn)) in amount.iter().zip(per) {
+        for i in 0..3 {
+            out.0[i] += a * place[i];
+            out.1[i] += a * size[i];
+            out.2[i] += a * turn[i];
+        }
+    }
+    out
+}
+
+fn amounts(preset: &BodyPreset) -> [f32; LAYER_STEPS] {
+    let mut out = [1.0; LAYER_STEPS];
+    for (o, (id, side)) in out.iter_mut().zip(STEPS) {
+        *o = (preset.get_morph(id) * side).clamp(0.0, 3.0);
+    }
+    out
+}
+
+fn fitted<const N: usize>(bones: &[ChestBone<N>], amount: &[f32]) -> [(u32, BonePose); BONES] {
     let mut out = [(0, BonePose { place: [0.0; 3], turn: [0.0, 0.0, 0.0, 1.0], size: [1.0; 3] }); BONES];
     let mut n = 0;
-    for b in &CHEST {
-        let (mut place, mut size, mut turn) = (b.rest.0, [1.0f32; 3], [0.0f32; 3]);
-        for (a, (t, s, r)) in amount.iter().zip(&b.per) {
-            for i in 0..3 {
-                place[i] += a * t[i];
-                size[i] += a * s[i];
-                turn[i] += a * r[i];
-            }
-        }
-        let pose = BonePose { place, turn: turned(turn, b.rest.1), size: size.map(|v| v.max(MIN_SCALE)) };
+    for b in bones {
+        let (place, size, turn) = moves(&b.per, amount);
+        let pose = BonePose {
+            place: std::array::from_fn(|i| b.rest.0[i] + place[i]),
+            turn: turned(turn, b.rest.1),
+            size: size.map(|v| (1.0 + v).max(MIN_SCALE)),
+        };
         out[n] = (b.tag, pose);
         n += 1;
         if b.mirror != 0 {
@@ -401,6 +434,37 @@ pub fn poses(preset: &BodyPreset) -> [(u32, BonePose); BONES] {
         }
     }
     out
+}
+
+/// Tag and pose of every clothing bone over the chest for this body. `layered`: a jacket over a top.
+pub fn poses(preset: &BodyPreset, layered: bool) -> [(u32, BonePose); BONES] {
+    let amount = amounts(preset);
+    if layered { fitted(&layers::CHEST, &amount) } else { fitted(&CHEST, &amount) }
+}
+
+/// Tag and move of the bones beside the chest while a jacket is worn over a top. `nudged` puts it on the game's pose.
+pub fn around(preset: &BodyPreset, share: f32) -> [(u32, Step); AROUND] {
+    let amount = amounts(preset).map(|v| v * share);
+    let mut out = [(0, ([0.0; 3], [0.0; 3], [0.0; 3])); AROUND];
+    let mut n = 0;
+    for b in &layers::AROUND {
+        let (place, size, [x, y, z]) = moves(&b.per, &amount);
+        out[n] = (b.tag, (place, size, [x, y, z]));
+        n += 1;
+        if b.mirror != 0 {
+            out[n] = (b.mirror, ([place[0], place[1], -place[2]], size, [-x, -y, z]));
+            n += 1;
+        }
+    }
+    out
+}
+
+pub fn nudged(game: BonePose, (place, size, turn): Step) -> BonePose {
+    BonePose {
+        place: std::array::from_fn(|i| game.place[i] + place[i]),
+        turn: turned(turn, game.turn),
+        size: std::array::from_fn(|i| game.size[i] * (1.0 + size[i]).max(MIN_SCALE)),
+    }
 }
 
 /// From the game's pose of a bone to the fitted one.
@@ -423,7 +487,7 @@ const WATCHED: u32 = joaat32("GM_U01_C_Spine4_LF");
 static WANT_SAMPLE: AtomicBool = AtomicBool::new(false);
 /// The game's pose and ours, or `None` for ours when the fit stayed away.
 static SAMPLE: Mutex<Option<(BonePose, Option<BonePose>)>> = Mutex::new(None);
-static LOGGED: Mutex<Option<[i32; STEPS.len()]>> = Mutex::new(None);
+static LOGGED: Mutex<Option<([i32; STEPS.len()], bool)>> = Mutex::new(None);
 
 /// Pose hook: keeps one sample when `log_once` asked for it.
 pub fn sample(tag: u32, game: BonePose, placed: Option<BonePose>) {
@@ -433,9 +497,10 @@ pub fn sample(tag: u32, game: BonePose, placed: Option<BonePose>) {
     }
 }
 
-/// Script thread: logs the sample for this body, once for each new mix of sliders.
-pub fn log_once(preset: &BodyPreset, share: f32) {
-    let key = STEPS.map(|(id, side)| (preset.get_morph(id) * side * 100.0) as i32);
+/// Script thread: logs the sample for this body, once for each new mix of sliders and change of layers.
+pub fn log_once(preset: &BodyPreset, share: f32, layered: bool) {
+    let sliders = STEPS.map(|(id, side)| (preset.get_morph(id) * side * 100.0) as i32);
+    let key = (sliders, layered);
     let Ok(mut logged) = LOGGED.lock() else { return };
     if *logged == Some(key) {
         return;
@@ -446,8 +511,8 @@ pub fn log_once(preset: &BodyPreset, share: f32) {
     };
     *logged = Some(key);
     match placed {
-        Some(p) => tracing::info!("vi_body [chest fit]: share={share:.2} sliders%={key:?} left front bone: game {game:?} -> placed {p:?}"),
-        None => tracing::info!("vi_body [chest fit]: left alone, the game has not moved the clothing bones here: {game:?} sliders%={key:?}"),
+        Some(p) => tracing::info!("vi_body [chest fit]: share={share:.2} jacket over top={layered} sliders%={sliders:?} left front bone: game {game:?} -> placed {p:?}"),
+        None => tracing::info!("vi_body [chest fit]: left alone, the game has not moved the clothing bones here: {game:?} sliders%={sliders:?}"),
     }
 }
 
@@ -485,7 +550,7 @@ mod tests {
 
     #[test]
     fn every_bone_once_and_the_same_left_and_right() {
-        let all = poses(&body(&[("gcbreasts", 2.2), ("gcbreastheight", 0.9), ("gcbreastspacing", -0.4)]));
+        let all = poses(&body(&[("gcbreasts", 2.2), ("gcbreastheight", 0.9), ("gcbreastspacing", -0.4)]), false);
         let mut tags: Vec<u32> = all.iter().map(|b| b.0).collect();
         tags.sort_unstable();
         tags.dedup();
@@ -503,8 +568,48 @@ mod tests {
     }
 
     #[test]
+    fn two_layers_have_their_own_shape_on_the_same_bones() {
+        let big = body(&[("gcbreasts", 2.2), ("gcbreastheight", 0.9)]);
+        let (one, two) = (poses(&big, false), poses(&big, true));
+        assert!(one.iter().zip(&two).all(|(a, b)| a.0 == b.0), "same bones, same order");
+        let find = |name: &str| two.iter().find(|b| b.0 == joaat32(name)).unwrap().1;
+        assert_eq!(mirrored(find("GM_U01_C_Spine4_LF")), find("GM_U01_C_Spine4_RF"));
+        let near = |a: &[f32], b: &[f32], by: f32| a.iter().zip(b).all(|(a, b)| (a - b).abs() < by);
+        // Numbers of the offline check.
+        for (name, place, turn, size) in [
+            ("GM_U01_C_Spine4_LF", [0.0304, 0.2225, 0.0866], [-0.0242, 0.0767, -0.2175, 0.9727], [1.2581, 1.9940, 1.2271]),
+            ("GM_U01_C_Spine3_CF", [-0.0346, 0.1334, 0.0000], [0.0000, 0.0000, 0.2742, 0.9617], [0.8469, 1.4783, 0.8237]),
+        ] {
+            let p = find(name);
+            assert!(near(&p.place, &place, 3e-4) && near(&p.turn, &turn, 4e-3) && near(&p.size, &size, 4e-3), "{name} {p:?}");
+        }
+        let moved = around(&big, 1.0);
+        let mut tags: Vec<u32> = moved.iter().map(|b| b.0).chain(two.iter().map(|b| b.0)).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(tags.len(), AROUND + BONES);
+        let (_, (place, size, turn)) = moved.iter().find(|b| b.0 == 0xA634_E6A0).unwrap();
+        assert!(near(place, &[0.0140, 0.0002, 0.0061], 3e-4) && near(size, &[-0.0265, 0.0009, -0.2447], 4e-3), "{place:?} {size:?}");
+        assert!(near(turn, &[0.0078, -0.1643, 0.0214], 4e-3), "{turn:?}");
+        // Whatever the sliders say, the bones beside the chest move a little only.
+        for (_, (place, size, turn)) in around(&body(&[("gcbreasts", 3.0), ("gcbreastheight", 1.5), ("gcweightchest", 1.5)]), 1.0) {
+            assert!(place.iter().all(|v| v.abs() < 0.06) && size.iter().chain(&turn).all(|v| v.abs() < 0.7), "{place:?} {size:?} {turn:?}");
+        }
+    }
+
+    #[test]
+    fn a_nudge_comes_on_top_of_the_games_pose() {
+        let game = BonePose { place: [0.1, 0.2, 0.3], turn: [0.0, 0.0, 0.0, 1.0], size: [1.0, 2.0, 1.0] };
+        assert_eq!(nudged(game, ([0.0; 3], [0.0; 3], [0.0; 3])), game);
+        let p = nudged(game, ([0.01, 0.0, -0.01], [0.0, 0.1, -0.9], [0.0, 0.0, std::f32::consts::FRAC_PI_2]));
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(near(&p.place, &[0.11, 0.2, 0.29]) && near(&p.size, &[1.0, 2.2, MIN_SCALE]) && near(&p.turn, &[0.0, 0.0, q, q]), "{p:?}");
+    }
+
+    #[test]
     fn knows_a_bone_the_game_has_moved() {
-        for (tag, p) in poses(&body(&[])) {
+        for (tag, p) in poses(&body(&[]), false) {
             assert!(!moved_by_the_game(tag, p.place, p.size));
             assert!(moved_by_the_game(tag, [p.place[0], p.place[1] + 0.004, p.place[2]], p.size));
             assert!(moved_by_the_game(tag, p.place, [1.0, 1.0, 1.2]));
@@ -515,7 +620,7 @@ mod tests {
 
     #[test]
     fn same_numbers_as_the_offline_check() {
-        let all = poses(&body(&[("gcbreasts", 2.2), ("gcbreastheight", 0.9)]));
+        let all = poses(&body(&[("gcbreasts", 2.2), ("gcbreastheight", 0.9)]), false);
         for (name, place, turn, size) in [
             ("GM_U01_C_Spine4_LF", [0.0352, 0.2516, 0.0881], [-0.0238, 0.0526, -0.1015, 0.9932], [1.7628, 2.1011, 1.6842]),
             ("GM_U01_C_Spine4_RF", [0.0352, 0.2516, -0.0881], [0.0238, -0.0526, -0.1015, 0.9932], [1.7628, 2.1011, 1.6842]),
@@ -529,9 +634,9 @@ mod tests {
 
     #[test]
     fn a_stock_body_rests_and_the_blend_goes_from_one_to_the_other() {
-        let (_, rest) = poses(&body(&[]))[1];
+        let (_, rest) = poses(&body(&[]), false)[1];
         assert_eq!((rest.place, rest.size), (CHEST[1].rest.0, [1.0; 3]));
-        let (_, fit) = poses(&body(&[("gcbreasts", 2.0)]))[1];
+        let (_, fit) = poses(&body(&[("gcbreasts", 2.0)]), false)[1];
         let close = |a: BonePose, b: BonePose| {
             let d = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(a, b)| (a - b).abs() < 1e-3);
             assert!(d(&a.place, &b.place) && d(&a.turn, &b.turn) && d(&a.size, &b.size), "{a:?} {b:?}");

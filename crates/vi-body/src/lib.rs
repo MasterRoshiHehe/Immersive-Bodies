@@ -1618,7 +1618,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             m.retain(|k, _| live_keys.contains(k));
         }
         state::retain_live_npc_overrides(&live_keys);
-        bones::refresh_tracked_skeletons(&bone_entries, &refit_cfg);
+        let layered: Vec<usize> = physics_skels.iter().filter(|(_, room)| room.layered).map(|(skel, _)| *skel).collect();
+        bones::refresh_tracked_skeletons(&bone_entries, &layered, &refit_cfg);
         jiggle::refresh(&physics_skels);
         face_bones::refresh(&shaped_faces);
         face_lips::refresh_tracked_faces(&face_entries);

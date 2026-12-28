@@ -317,6 +317,8 @@ struct TrackedSkel {
     chest_fit: [(i32, u32, chest_fit::BonePose); chest_fit::BONES],
     /// Room for the clothing bones that `chest_fit` has placed: the breast sliders are already in that place.
     chest_fit_push: f32,
+    /// Bones beside the chest that move while a jacket is worn over a top (index -1 = not on this skeleton, or no jacket).
+    chest_around: [(i32, chest_fit::Step); chest_fit::AROUND],
 }
 
 /// Smallest and largest breast bone scale that is applied.
@@ -472,8 +474,10 @@ pub fn needs_garment_refit_with(preset: &BodyPreset, refit: &GarmentRefitConfig,
 }
 
 /// Updates the active skeleton table from the script-thread scanner (called every ~150 ms or on preset change).
+/// `layered`: the skeletons that wear a jacket over a top.
 pub fn refresh_tracked_skeletons(
     entries: &[(usize, bool, BodyPreset, [f32; 6])],
+    layered: &[usize],
     refit: &GarmentRefitConfig,
 ) {
     let mut next: Vec<TrackedSkel> = Vec::with_capacity(entries.len().min(MAX_TRACKED_SKELS));
@@ -487,7 +491,10 @@ pub fn refresh_tracked_skeletons(
         if !is_valid_ptr(skel) || (bones.is_neutral() && !gm_active && chest_share <= 0.0) {
             continue;
         }
-        let mut chest_fit = chest_fit::poses(preset).map(|(tag, pose)| (-1i32, tag, pose));
+        let layered = chest_share > 0.0 && layered.contains(&skel);
+        let mut chest_fit = chest_fit::poses(preset, layered).map(|(tag, pose)| (-1i32, tag, pose));
+        let chest_around = chest_fit::around(preset, chest_share)
+            .map(|(tag, step)| (if layered { bone_index_from_tag(skel, tag).unwrap_or(-1) } else { -1 }, step));
         let mut chest_fit_push = gm[0];
         if chest_share > 0.0 {
             for (idx, tag, _) in &mut chest_fit {
@@ -498,7 +505,7 @@ pub fn refresh_tracked_skeletons(
                 within.set_morph(id, preset.get_morph(id).min(1.0));
             }
             chest_fit_push += (garment_zone_offsets_m_with(&within, refit, *extra)[0] - gm[0]) * chest_share;
-            chest_fit::log_once(preset, chest_share);
+            chest_fit::log_once(preset, chest_share, layered);
         }
         let mut penis_idx = [-1i32; 6];
         let mut scrotum_idx = [-1i32; 3];
@@ -630,6 +637,7 @@ pub fn refresh_tracked_skeletons(
             chest_share,
             chest_fit,
             chest_fit_push,
+            chest_around,
         });
     }
     let any = !next.is_empty();
@@ -1215,6 +1223,17 @@ unsafe fn apply_bones_to_skel(skel: usize, entry: &TrackedSkel) {
                         chest_fit::sample(*tag, game, Some(placed));
                         placed
                     },
+                );
+            }
+        }
+    }
+
+    if chest_fitted {
+        for (bidx, step) in &entry.chest_around {
+            unsafe {
+                set_gm_bone(
+                    pose_buf, obj_base, remap_base, total_bones, active_slots,
+                    part0_count, part0_parents, extra_parents, *bidx, |game| chest_fit::nudged(game, *step),
                 );
             }
         }

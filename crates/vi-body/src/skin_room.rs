@@ -10,6 +10,8 @@ use crate::chest_fit;
 
 /// Size of the breasts under a top, once `chest_fit` shapes that top.
 const BREASTS: f32 = 0.92;
+/// Size of the breasts under a jacket over a top. The top hangs partly on the breasts, so it keeps back from the jacket.
+const BREASTS_LAYERED: f32 = 0.75;
 /// Size of the butt under a skirt, shorts, trousers or a one-piece.
 const BUTT: f32 = 0.90;
 
@@ -29,17 +31,28 @@ const ONE_PIECES: [u32; 7] =
 pub struct Room {
     pub breasts: f32,
     pub butt: f32,
+    /// A jacket over a top: `chest_fit` has another shape for that, and the breasts swing less.
+    pub layered: bool,
 }
 
-pub const NONE: Room = Room { breasts: 1.0, butt: 1.0 };
+pub const NONE: Room = Room { breasts: 1.0, butt: 1.0, layered: false };
+
+/// Pieces over the chest, one for each slot.
+fn layers(slots: &[u32]) -> usize {
+    TOPS.iter().chain(&ONE_PIECES).filter(|s| slots.contains(s)).count()
+}
 
 /// Room for what is worn in these slots. Breasts within the game's own range fit the game's tops and stay as they are.
 pub fn for_clothes(slots: &[u32], preset: Option<&BodyPreset>, refit: &GarmentRefitConfig) -> Room {
     let Some(preset) = preset.filter(|_| refit.enabled && refit.skin_room) else { return NONE };
     let any = |list: &[u32]| slots.iter().any(|s| list.contains(s) || ONE_PIECES.contains(s));
+    let share = chest_fit::share(false, preset, refit);
+    let layered = refit.jacket_room && share > 0.0 && layers(slots) > 1;
+    let breasts = if layered { BREASTS_LAYERED } else { BREASTS };
     Room {
-        breasts: if any(&TOPS) { 1.0 - (1.0 - BREASTS) * chest_fit::share(false, preset, refit) } else { 1.0 },
+        breasts: if any(&TOPS) { 1.0 - (1.0 - breasts) * share } else { 1.0 },
         butt: if any(&BOTTOMS) { BUTT } else { 1.0 },
+        layered,
     }
 }
 
@@ -59,10 +72,24 @@ mod tests {
         let (on, big) = (GarmentRefitConfig::default(), body(2.2));
         let (shirt, skirt, dress, shoes) = (0xB717_4333, 0xA0E3_AB7F, 0xE067_789F, 0xD7C6_BADD);
         let at = |slots: &[u32]| for_clothes(slots, Some(&big), &on);
-        assert_eq!(at(&[shirt, shoes]), Room { breasts: BREASTS, butt: 1.0 });
-        assert_eq!(at(&[skirt]), Room { breasts: 1.0, butt: BUTT });
-        assert_eq!(at(&[dress]), Room { breasts: BREASTS, butt: BUTT });
+        assert_eq!(at(&[shirt, shoes]), Room { breasts: BREASTS, butt: 1.0, layered: false });
+        assert_eq!(at(&[skirt]), Room { breasts: 1.0, butt: BUTT, layered: false });
+        assert_eq!(at(&[dress]), Room { breasts: BREASTS, butt: BUTT, layered: false });
         assert_eq!((at(&[]), at(&[shoes])), (NONE, NONE));
+    }
+
+    #[test]
+    fn a_jacket_over_a_top_is_two_layers() {
+        let (on, big) = (GarmentRefitConfig::default(), body(2.2));
+        let (shirt, jacket, dress, shorts) = (0xB717_4333, 0xB82D_0DBA, 0xE067_789F, 0x9173_11A8);
+        let at = |slots: &[u32], b: &BodyPreset, c: &GarmentRefitConfig| for_clothes(slots, Some(b), c);
+        for worn in [[jacket, shirt, shorts], [shirt, shorts, jacket], [dress, jacket, shorts]] {
+            assert_eq!(at(&worn, &big, &on), Room { breasts: BREASTS_LAYERED, butt: BUTT, layered: true });
+        }
+        assert!(!at(&[jacket, shorts], &big, &on).layered && !at(&[shirt, shirt], &big, &on).layered);
+        assert_eq!(at(&[jacket, shirt], &body(1.0), &on), NONE, "the game's own range fits its own jackets");
+        let off = GarmentRefitConfig { jacket_room: false, ..on };
+        assert_eq!(at(&[jacket, shirt], &big, &off), Room { breasts: BREASTS, butt: 1.0, layered: false });
     }
 
     #[test]

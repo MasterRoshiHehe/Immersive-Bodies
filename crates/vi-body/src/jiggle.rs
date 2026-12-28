@@ -24,6 +24,8 @@ use crate::skin_room::Room;
 const MAX_OFF: f32 = 0.05;
 /// Largest swing of a butt that a skirt or trousers hold: their cloth takes about 60% of it.
 const MAX_OFF_COVERED: f32 = 0.03;
+/// Farthest swing of a breast under a jacket over a top: a jacket does not swing along.
+const MAX_OFF_LAYERED: f32 = 0.02;
 /// Further than this from its target and the spring starts from rest (teleport, cut).
 const RESET_DIST: f32 = 0.3;
 /// A pause or a loading screen: start from rest.
@@ -91,8 +93,10 @@ const FOLLOWERS: [(u32, usize, f32); 36] = [
 static CONFIG: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
-/// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), for each of `SKELS`.
-static ROOMS: [[AtomicU32; 2]; MAX_SETS] = [const { [const { AtomicU32::new(0x3F80_0000) }; 2] }; MAX_SETS];
+/// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits) and 1 for two layers over the chest,
+/// for each of `SKELS`.
+static ROOMS: [[AtomicU32; 3]; MAX_SETS] =
+    [const { [AtomicU32::new(0x3F80_0000), AtomicU32::new(0x3F80_0000), AtomicU32::new(0)] }; MAX_SETS];
 static SETS: [Mutex<Option<Set>>; MAX_SETS] = [const { Mutex::new(None) }; MAX_SETS];
 /// Pose passes and largest swing written (1/100 mm) since the last bind, for one line of proof in the log.
 static HITS: AtomicU32 = AtomicU32::new(0);
@@ -425,7 +429,11 @@ impl Set {
                 off = Vec3::ZERO;
             }
             let len = off.len();
-            let most = if i >= 2 && room.butt < 1.0 { MAX_OFF_COVERED } else { MAX_OFF };
+            let most = match i {
+                0 | 1 if room.layered => MAX_OFF_LAYERED,
+                2.. if room.butt < 1.0 => MAX_OFF_COVERED,
+                _ => MAX_OFF,
+            };
             if len > most {
                 off = off.scale(most / len);
             }
@@ -471,7 +479,7 @@ pub fn on_pose(skel: usize) {
     }
     let Some(i) = SKELS.iter().position(|s| s.load(Ordering::Acquire) == skel) else { return };
     let [breasts, butt] = [0, 1].map(|n| f32::from_bits(ROOMS[i][n].load(Ordering::Relaxed)));
-    let room = Room { breasts, butt };
+    let room = Room { breasts, butt, layered: ROOMS[i][2].load(Ordering::Relaxed) != 0 };
     let mut guard = SETS[i].lock().unwrap_or_else(|e| e.into_inner());
     let Some(set) = guard.as_mut() else { return };
     if let Some(largest) = unsafe { set.pose(skel, now_s(), &config(), room) } {
@@ -499,8 +507,10 @@ fn refresh_with(skels: &[(usize, Room)], index_of: impl Fn(usize, u32) -> Option
         let mine = SKELS.iter().position(|c| c.load(Ordering::Acquire) == skel);
         let Some(i) = mine.or_else(|| SKELS.iter().position(|c| c.load(Ordering::Acquire) == 0)) else { return };
         let [breasts, butt] = [(0, room.breasts), (1, room.butt)].map(|(n, v)| ROOMS[i][n].swap(v.to_bits(), Ordering::Relaxed) != v.to_bits());
-        if breasts || butt {
-            tracing::info!("vi_body [skin room]: skel={skel:#x} under its clothes breasts {:.0}%, butt {:.0}%", room.breasts * 100.0, room.butt * 100.0);
+        let layered = ROOMS[i][2].swap(room.layered.into(), Ordering::Relaxed) != u32::from(room.layered);
+        if breasts || butt || layered {
+            let jacket = if room.layered { ", jacket over a top" } else { "" };
+            tracing::info!("vi_body [skin room]: skel={skel:#x} under its clothes breasts {:.0}%, butt {:.0}%{jacket}", room.breasts * 100.0, room.butt * 100.0);
         }
         // Looked up outside the lock: the posing thread never waits for it. Bones of clothes can arrive late, so
         // the look-up is repeated and a fuller result replaces the old one.
@@ -847,7 +857,7 @@ mod tests {
             let slot = p.slot(bone as i32).unwrap();
             (p.local_s(slot).unwrap(), p.object(slot).unwrap().2)
         };
-        let room = Room { breasts: 0.92, butt: 0.90 };
+        let room = Room { breasts: 0.92, butt: 0.90, layered: false };
         // The game does not write the pose again in between: the size must not shrink more each time.
         for n in 0..50 {
             unsafe { set.pose(f.at(), 1.0 + f64::from(n) * DT, &cfg, room) }.unwrap();
@@ -877,7 +887,27 @@ mod tests {
             }
             most
         };
-        let (free, covered) = (peak(NONE), peak(Room { breasts: 1.0, butt: 0.9 }));
+        let (free, covered) = (peak(NONE), peak(Room { butt: 0.9, ..NONE }));
         assert!(free > MAX_OFF_COVERED + 0.005 && covered <= MAX_OFF_COVERED + 1e-5, "{free} {covered}");
+    }
+
+    #[test]
+    fn breasts_swing_less_far_under_a_jacket() {
+        let cfg = BodyPhysicsConfig { breast: 2.0, butt: 2.0, softness: 1.0, butt_softness: 1.0, ..Default::default() };
+        let peak = |room: Room, bone: usize| {
+            let mut f = Fake::new();
+            let mut set = f.set();
+            let mut most = 0.0f32;
+            for n in 0..90 {
+                f.game_pose(0.12 * (n as f32 * 0.35).sin(), true);
+                let rest = f.object(bone);
+                unsafe { set.pose(f.at(), 1.0 + f64::from(n) * DT, &cfg, room) };
+                most = most.max(dist(f.object(bone), rest));
+            }
+            most
+        };
+        let under = Room { layered: true, ..NONE };
+        assert!(peak(NONE, 2) > MAX_OFF_LAYERED + 0.005 && peak(under, 2) <= MAX_OFF_LAYERED + 1e-5);
+        assert_eq!(peak(NONE, 5), peak(under, 5), "the butt swings as before");
     }
 }

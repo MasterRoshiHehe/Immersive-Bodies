@@ -3840,6 +3840,8 @@ pub struct GarmentRefitConfig {
     pub chest_shape: bool,
     /// Keeps breasts and butt a little smaller while clothes cover them, so that no skin comes through (`false` = off).
     pub skin_room: bool,
+    /// Keeps a top behind the jacket worn over it when a breast slider is past 100%. Needs `chest_shape` and `skin_room`.
+    pub jacket_room: bool,
     /// Minimum skin-to-cloth clearance in millimeters (`0.0..=10.0`, default `2.5 mm`).
     pub clearance_mm: f32,
     /// Laplacian fabric smoothing iterations after anti-clip push-out (`0..=6`, default `3`).
@@ -3858,6 +3860,7 @@ impl Default for GarmentRefitConfig {
             enabled: true,
             chest_shape: true,
             skin_room: true,
+            jacket_room: true,
             clearance_mm: 2.5,
             smooth_iters: 3,
             chest_push: 0.0,
