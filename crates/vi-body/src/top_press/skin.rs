@@ -43,9 +43,8 @@ const AGAIN_MS: [u64; 3] = [1_000, 3_000, 8_000];
 /// The roll beside the cloth leans over it by this share of its height, within this way of the edge.
 const LEAN: f32 = 0.10;
 const LEANS: f32 = 0.040;
-/// This much of the roll is not there where the skin faces sideways.
-const AT_THE_SIDE: f32 = 0.7;
-const UNDERNEATH: f32 = 0.8;
+/// Over this way from the edge the skin takes on its own way out.
+const FLOWS: f32 = 0.020;
 /// Skin that can come out beside a cup can be pressed in there too, by this share.
 const SOFT_BESIDE: f32 = 0.6;
 /// How far the bulge is evened out.
@@ -61,6 +60,56 @@ pub type OnHer = (Arc<Level>, Vec<Cell>, Arc<Bends>);
 pub struct Bends {
     of: Vec<[V; 3]>,
     outs: Vec<V>,
+    /// The way in the mesh that takes each place to where the breasts meet, and where it is from there.
+    meets: Vec<V>,
+    asides: Vec<super::sits::Aside>,
+    /// The way each place faces as she stands. Empty as the others.
+    faces: Vec<V>,
+}
+
+/// Pressed together the breasts meet in the middle and stand against each other like a wall, from the chest to where they
+/// turn to the front. No place goes further for it than this, as shown, and under cloth no further than the cloth has room
+/// and this.
+const MEETS_MOST: f32 = 0.045;
+const MEETS_UNDER: f32 = 0.012;
+/// Bare skin goes the whole way from this far from the edge.
+const MEETS_FROM: f32 = 0.030;
+/// They touch: neither goes further over the middle than this. Skin that comes closer than this turns into the wall in a
+/// round way.
+const TOUCH: f32 = 0.0005;
+const TOUCH_ROUND: f32 = 0.010;
+
+/// Where skin goes that would stand this far on its own side of the middle, or on the other side: no further than the middle.
+fn touches(at: f32) -> f32 {
+    if at >= TOUCH_ROUND { at } else { (at + TOUCH_ROUND).max(0.0).powi(2) / (4.0 * TOUCH_ROUND) }
+}
+
+/// See [`Bends::faces`].
+fn faces_of(level: &Level, asides: &[super::sits::Aside]) -> Vec<V> {
+    let mut out = vec![[0.0f32; 3]; asides.len()];
+    for f in level.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < asides.len())) {
+        let n = face_normal(f.map(|i| asides[i as usize].at));
+        f.iter().for_each(|&i| out[i as usize] = std::array::from_fn(|k| out[i as usize][k] + n[k]));
+    }
+    // The faces of her mesh turn one way or the other, all of them alike.
+    let alike: f32 = out.iter().zip(&level.places).map(|(n, p)| dot(unit(*n), p.1)).sum();
+    let mut one: [Vec<f32>; 3] = std::array::from_fn(|k| out.iter().map(|n| unit(*n)[k] * alike.signum()).collect());
+    one.iter_mut().for_each(|v| level.even(v, level.rounds, |_, v| v));
+    (0..out.len()).map(|i| unit([one[0][i], one[1][i], one[2][i]])).collect()
+}
+
+/// See [`Bends::meets`].
+fn meets(level: &Level, cells: &[Cell], asides: &[super::sits::Aside], faces: &[V]) -> Vec<V> {
+    let mut way: Vec<f32> = asides.iter().zip(cells).enumerate().map(|(i, (a, c))| {
+        let at = level.places[i].0;
+        let off = (a.at[0] * at[0].signum()).max(0.0) + TOUCH_ROUND;
+        let under = MEETS_UNDER + c.height.map_or(0.0, |h| h.max(0.0));
+        let most = if c.height.is_some() { under } else { under + (MEETS_MOST - under).max(0.0) * ease(c.edge / MEETS_FROM) };
+        // Close by it goes all the way, further off ever less of it.
+        off.min(most * (1.0 - (-off * 1.5 / most).exp())) * shape::inner(at, faces[i])
+    }).collect();
+    level.even(&mut way, level.rounds, |_, v| v);
+    way.iter().zip(asides).enumerate().map(|(i, (w, a))| a.to.map(|v| -v * w * level.places[i].0[0].signum())).collect()
 }
 
 /// What lies over a mesh of hers: `cloth` as it sits on her, `lies` the same clothes where they are now.
@@ -72,7 +121,10 @@ pub fn on_her(level: Arc<Level>, cloth: &[shape::Cloth], lies: &[shape::Lies], w
         cells.iter_mut().zip(&under.0).for_each(|(c, u)| (c.cover, c.grows) = (u.0, u.1));
         outs = under.0.into_iter().map(|u| u.2).collect();
     }
-    (level, cells, Arc::new(Bends { of, outs }))
+    let asides = ways.and_then(|w| super::sits::asides(&level, w)).unwrap_or_default();
+    let faces = faces_of(&level, &asides);
+    let meets = meets(&level, &cells, &asides, &faces);
+    (level, cells, Arc::new(Bends { of, outs, meets, asides, faces }))
 }
 
 /// Which mesh her piece gets in place of `model`. `None`: leave it.
@@ -374,6 +426,8 @@ pub struct Level {
     /// of some centimetres would make a wrinkle of every bump of the skin.
     pub rounds: usize,
     out: Vec<V>,
+    /// The area of skin that goes with each place.
+    areas: Vec<f32>,
 }
 
 impl Level {
@@ -503,7 +557,9 @@ impl Level {
             neighbours,
             rounds,
             out,
+            areas: Vec::new(),
         };
+        level.areas = level.area_of_each();
         // How much the skin gives is known at 130 points only, and jumps between them.
         let mut gives: Vec<f32> = level.held.iter().map(|h| h.gives.max(h.swells * SOFT_BESIDE)).collect();
         let mut swells: Vec<f32> = level.held.iter().map(|h| h.swells).collect();
@@ -511,6 +567,15 @@ impl Level {
         level.even(&mut swells, level.rounds, |_, v| v);
         level.held.iter_mut().zip(gives.iter().zip(&swells)).for_each(|(h, (g, s))| (h.gives, h.swells) = (*g, *s));
         Some(level)
+    }
+
+    fn area_of_each(&self) -> Vec<f32> {
+        let mut out = vec![0.0; self.places.len()];
+        for f in self.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < self.places.len())) {
+            let n = face_normal(f.map(|i| self.places[i as usize].0));
+            f.iter().for_each(|&i| out[i as usize] += dot(n, n).sqrt() / 6.0);
+        }
+        out
     }
 
     /// The way each place goes when it goes out by one.
@@ -539,15 +604,20 @@ impl Level {
     fn ways(&self, field: &Field, cells: &[Cell], bends: &Bends) -> Vec<V> {
         let n = cells.len();
         let hold: Vec<f32> = self.held.iter().map(|h| (h.gives.max(h.swells) * 2.0).min(1.0)).collect();
+        let faces = |i: usize| bends.faces.get(i).copied().unwrap_or(self.out[i]);
         // How high the edge stands and how high the roll is changes slowly along the edge.
         let mut edge: Vec<f32> = cells.iter().map(|c| field.edge(*c)).collect();
         self.even(&mut edge, self.rounds * 2, |_, v| v);
-        let mut roll: Vec<f32> = (0..n).map(|i| field.roll(self.held[i], cells[i]) * front((self.places[i].0, self.out[i]))).collect();
+        let mut roll: Vec<f32> = (0..n).map(|i| field.roll((self.places[i].0, faces(i)), self.held[i], cells[i])).collect();
         self.even(&mut roll, self.rounds * 2, |_, v| v);
         let mut lower: Vec<f32> = cells.iter().map(|c| shape::lower(*c)).collect();
         self.even(&mut lower, self.rounds * 2, |_, v| v);
         let most = |i: usize, way: f32| cells[i].height.map_or(way, |h| way.min(field.under(cells[i], h, edge[i])));
-        let mut way: Vec<f32> = (0..n).map(|i| most(i, field.level(self.held[i], cells[i], edge[i], roll[i], lower[i]))).collect();
+        let mut way: Vec<f32> = (0..n).map(|i| {
+            let way = most(i, field.level(self.held[i], cells[i], edge[i], roll[i], lower[i]));
+            let (out, less) = field.spread((self.places[i].0, faces(i)), self.held[i], cells[i]);
+            way * (1.0 - less) + out
+        }).collect();
         // Deep under the cloth she is smooth, whatever the cloth does. Not near the edge: points at uneven ways from each
         // other would make folds of the lip there.
         let raw = way.clone();
@@ -569,11 +639,28 @@ impl Level {
         over.iter_mut().for_each(|o| self.even(o, self.rounds, |_, v| v));
         // And it fades out where the skin has nothing to give.
         (0..n).map(|i| {
-            let shown: V = std::array::from_fn(|c| over[c][i] + self.out[i][c] * way[i]);
+            // What goes in goes straight in, what comes out the way it has room, from the edge on more and more.
+            let free = if way[i] > 0.0 { ease(cells[i].edge / FLOWS) } else { 0.0 };
+            let flow = shape::flow(self.places[i].0, self.out[i], faces(i));
+            let go: V = std::array::from_fn(|c| self.out[i][c] + (flow[c] - self.out[i][c]) * free);
+            let shown: V = std::array::from_fn(|c| over[c][i] + go[c] * way[i]);
             let made: V = bends.of.get(i).map_or(shown, |b| std::array::from_fn(|c| b[0][c] * shown[0] + b[1][c] * shown[1] + b[2][c] * shown[2]));
             let back = wide.get(i).copied().unwrap_or(0.0);
-            std::array::from_fn(|c| (made[c] - bends.outs.get(i).map_or(0.0, |o| o[c] * back)) * hold[i])
+            let meets = bends.meets.get(i).map_or([0.0; 3], |m| m.map(|v| v * field.meets(self.held[i])));
+            let way: V = std::array::from_fn(|c| (made[c] + meets[c] - bends.outs.get(i).map_or(0.0, |o| o[c] * back)) * hold[i]);
+            // Neither goes into the other one.
+            let Some(a) = bends.asides.get(i) else { return way };
+            let side = self.places[i].0[0].signum();
+            let (was, now) = (a.at[0] * side + TOUCH, (a.at[0] + dot(a.by, way)) * side + TOUCH);
+            // Only what the top does counts: skin that was that close is left there.
+            let over = (touches(now) - now).max(0.0) - (touches(was) - was).max(0.0);
+            if over > 0.0 && way != [0.0; 3] { std::array::from_fn(|c| way[c] + a.to[c] * over * side) } else { way }
         }).collect()
+    }
+
+    /// What the cloth over each place says about where the breast goes.
+    pub fn spots_of<'a>(&'a self, cells: &'a [Cell], bends: &'a Bends) -> impl Iterator<Item = shape::Spot> + 'a {
+        self.areas.iter().enumerate().zip(cells).map(|((i, &area), &cell)| shape::Spot { at: self.places[i].0, out: self.out[i], faces: bends.faces.get(i).copied().unwrap_or(self.out[i]), held: self.held[i], area, cell, meets: bends.meets.get(i).map_or(0.0, |m| dot(*m, self.out[i])) })
     }
 
     /// How her skin bends when every place has gone its way.
@@ -887,13 +974,6 @@ pub fn tick(now: u64) {
     if let Some(s) = guard.as_mut().filter(|_| base != 0) {
         s.tick(now, base, switch_busy(base));
     }
-}
-
-/// There is less to press out at the side of a breast than in front: 1 where the skin faces forward, less to the side.
-/// Between the breasts there is no room at all: big ones touch. And skin that faces down lies on the ribs.
-fn front((at, out): (V, V)) -> f32 {
-    let inner = out[0] * at[0].signum() < 0.0;
-    (1.0 - if inner { 1.0 } else { AT_THE_SIDE } * ease((out[0].abs() - 0.3) / 0.45)) * (1.0 - UNDERNEATH * ease((-out[2] - 0.1) / 0.5))
 }
 
 impl State {
@@ -1305,9 +1385,12 @@ mod tests {
             let lies = lies(top);
             let on = |l: &Arc<Level>, cloth: &[shape::Cloth]| on_her(l.clone(), cloth, lies.as_deref().unwrap_or(&[]), ways.as_ref());
             let start = std::time::Instant::now();
-            field.swell(&shape::cells_at(&cloth, shape::patch()));
             let levels = levels(&[own], &[]);
             let read = start.elapsed();
+            let (_, over, bends) = on(levels.iter().find(|l| l.middle).unwrap(), &cloth);
+            let start = std::time::Instant::now();
+            field.swell(levels.iter().find(|l| l.middle).unwrap().spots_of(&over, &bends));
+            println!("{} SWELL {:?} {:.0} us", top.rsplit('/').next().unwrap(), field.swells(), start.elapsed().as_secs_f64() * 1e6);
             assert_eq!(levels.len(), 4, "every level of detail");
             assert_eq!(levels.iter().filter(|l| l.middle).count(), 1);
             let mut line = String::new();
@@ -1345,7 +1428,7 @@ mod tests {
                 let faces: String = l.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < l.places.len())).map(|f| format!("f {} {} {}\n", f[0], f[1], f[2])).collect();
                 std::fs::write(format!("{to}/{}.txt", top.rsplit('/').next().unwrap()), text + &faces).unwrap();
                 if std::env::var("TOP_PRESS_CELLS").is_ok() {
-                    let text: String = cells.iter().enumerate().map(|(i, c)| format!("{} {} {} {} {} {} {} {} {} {} {} {}\n", c.height.unwrap_or(9.0), c.edge, c.rim, c.hang, c.wide, field.edge(*c), field.roll(l.held[i], *c), l.held[i].gives, l.held[i].swells, front((l.places[i].0, l.out[i])), shape::lower(*c), c.cover.min(9.0))).collect();
+                    let text: String = cells.iter().enumerate().map(|(i, c)| format!("{} {} {} {} {} {} {} {} {} {} {} {}\n", c.height.unwrap_or(9.0), c.edge, c.rim, c.hang, c.wide, field.edge(*c), field.roll((l.places[i].0, l.out[i]), l.held[i], *c), l.held[i].gives, l.held[i].swells, 1.0, shape::lower(*c), c.cover.min(9.0))).collect();
                     std::fs::write(format!("{to}/{}.cells", top.rsplit('/').next().unwrap()), text).unwrap();
                 }
                 let words = l.shaped(&way, &l.bent(&way));
@@ -1405,6 +1488,18 @@ mod tests {
             for (l, (p, n)) in levels.iter().zip(&before) {
                 assert!(l.in_memory().as_ref() == Some(p) && read_u32(l.points + l.normals.at, l.own.len()).as_ref() == Some(n), "back as it was");
             }
+        }
+    }
+
+    #[test]
+    fn the_breasts_touch_and_do_not_go_into_each_other() {
+        assert_eq!(touches(0.03), 0.03);
+        assert!(touches(-0.02) == 0.0 && touches(-0.5) == 0.0);
+        let mut last = -1.0;
+        for i in -40..40 {
+            let at = touches(i as f32 * 0.0005);
+            assert!(at >= last && at >= 0.0 && at >= i as f32 * 0.0005 - 1e-7, "{i} {at}");
+            last = at;
         }
     }
 

@@ -487,7 +487,12 @@ impl Watch {
             self.press = cells.map_or(Press::default(), |(c, tight)| {
                 let (tight, size) = (tight as f32 / 40.0, of.1 as f32 / 40.0);
                 let mut field = Field::solve(&c, tight, size).alone(of.2);
-                field.swell(self.found.as_ref().map_or(&[], |f| &f.patch));
+                if let Some(found) = &self.found {
+                    match found.own.iter().find(|o| o.0.middle && o.0.places.len() == o.1.len()) {
+                        Some((level, cells, bends)) => field.swell(level.spots_of(cells, bends)),
+                        None => field.swell(shape::patch_spots(&found.patch)),
+                    }
+                }
                 self.field = Some(field);
                 let press = field.press(size);
                 let (deep, out) = field.way.iter().flatten().fold((0.0f32, 0.0f32), |a, d| (a.0.max(-d), a.1.max(*d)));
@@ -659,6 +664,46 @@ mod tests {
         assert_eq!(Field::solve(&c, 0.0, 1.8).press(1.8), Press::default());
     }
 
+    /// Where the breasts go under this top: how much goes in, and how much comes out above, at the sides, below.
+    fn moves(mesh: &Mesh, tight: f32) -> (f32, [f32; 3], f32) {
+        let cloth = shape::look(mesh).1.expect("cloth");
+        let mut field = Field::solve(&cloth.cells, tight, 2.0);
+        let cells = shape::cells_at(&[cloth], shape::patch());
+        field.swell(shape::patch_spots(&cells));
+        let (mut gone, mut out, mut aside) = (0.0, [0.0f32; 3], 0.0f32);
+        for s in shape::patch_spots(&cells) {
+            let way = field.at((s.at, s.out), s.held, s.cell) * s.area;
+            let (more, _) = field.spread((s.at, s.faces), s.held, s.cell);
+            aside = aside.max(more);
+            let to = if s.at[2] > 0.27 { 0 } else if s.at[2] > 0.23 { 1 } else { 2 };
+            if s.cell.height.is_some() { gone -= way } else { out[to] += way }
+        }
+        (gone, out, aside)
+    }
+
+    #[test]
+    fn what_a_top_presses_away_comes_out_where_it_leaves_room() {
+        let part = |low: f32, high: f32| {
+            let mut m = shell(0.0005, high);
+            m.faces.retain(|f| f.iter().all(|i| SKIN[*i as usize].0[2] > low));
+            m
+        };
+        // The lower half, the upper half, a band in the middle.
+        let (gone, [up, _, down], _) = moves(&part(0.0, 0.26), 2.5);
+        assert!(gone > 0.0 && up > down * 5.0, "up over a low top: {gone} {up} {down}");
+        let (_, [up, _, down], _) = moves(&part(0.24, 1.0), 2.5);
+        assert!(down > up * 2.0, "down under a high one: {up} {down}");
+        let (_, [up, _, down], _) = moves(&part(0.225, 0.275), 2.5);
+        assert!(up > 0.0 && down > 0.0 && up < down * 4.0 && down < up * 4.0, "both ways: {up} {down}");
+        // The less room, the higher; and the more is pressed away.
+        let sum = |m: &Mesh, tight: f32| { let (_, out, _) = moves(m, tight); out.iter().sum::<f32>() };
+        assert!(sum(&part(0.0, 0.26), 2.5) > sum(&part(0.0, 0.26), 1.0));
+        assert!(sum(&part(0.0, 0.26), 0.0).abs() < 1e-6);
+        // Nothing is bare: it goes to the sides under the cloth.
+        let (_, out, aside) = moves(&part(0.0, 1.0), 2.5);
+        assert!(aside > 0.001 && out.iter().sum::<f32>().abs() < 1e-5, "{aside} {out:?}");
+    }
+
     #[test]
     fn the_roll_goes_on_past_a_strap_and_a_turned_in_rim_is_no_cloth() {
         let (low, tight, size) = (shell(0.003, middle()), 2.0, 2.0);
@@ -672,9 +717,9 @@ mod tests {
             let cloth = shape::look(mesh).1.expect("cloth");
             let mut field = Field::solve(&cloth.cells, tight, size);
             let cloth = [cloth];
-            field.swell(&shape::cells_at(&cloth, shape::patch()));
+            field.swell(shape::patch_spots(&shape::cells_at(&cloth, shape::patch())));
             let cell = shape::cells_at(&cloth, &[*at])[0];
-            (field.at(shape::held(at.0).expect("her breast"), cell), cell.line)
+            (field.at(*at, shape::held(at.0).expect("her breast"), cell), cell.line)
         };
         let (plain, none) = way(&low);
         assert!(plain > 0.003 && none == 0.0, "{plain} {none}");

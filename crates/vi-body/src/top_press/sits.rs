@@ -352,6 +352,26 @@ pub fn bends(level: &Level, ways: &Ways) -> Option<Vec<[V; 3]>> {
     }).collect())
 }
 
+/// Where a place of her skin is as she stands, seen upright from her ribs with the middle at 0, which way in the mesh moves
+/// it to the side by one, and how far a way in the mesh takes it to the side.
+pub struct Aside {
+    pub at: V,
+    pub to: V,
+    pub by: V,
+}
+
+/// [`Aside`] for every place of a mesh.
+pub fn asides(level: &Level, ways: &Ways) -> Option<Vec<Aside>> {
+    let ribs = ways.0.get(&RIBS)?;
+    let upright = ribs.inverse()?;
+    level.holds.as_ref()?.iter().zip(&level.places).map(|(h, (p, _))| {
+        let own = ways.of(h)?;
+        let shown = |v: V| upright.way(own.way(v))[0];
+        let to = own.inverse()?.way(ribs.way([1.0, 0.0, 0.0]));
+        Some(Aside { at: upright.point(own.point(*p)), to, by: [shown([1.0, 0.0, 0.0]), shown([0.0, 1.0, 0.0]), shown([0.0, 0.0, 1.0])] })
+    }).collect()
+}
+
 /// A garment where it is now. `None` when its bones are not known.
 pub fn posed(mesh: &Mesh, ways: &Ways) -> Option<Vec<V>> {
     if mesh.holds.len() != mesh.points.len() {
