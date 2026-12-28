@@ -1,98 +1,25 @@
-name: Release VICBBE
+# Pushing a tag such as v1.2.3 packs the download and publishes it as a release.
+name: Release
 
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version without leading v (e.g. 1.0.0)"
-        required: true
-        default: "1.0.0"
+    tags: ['v*']
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: windows-latest
+  release:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable (MSVC)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Determine release version
-        id: ver
-        shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $v = "${{ inputs.version }}".TrimStart("v")
-          } else {
-            $v = "${{ github.ref_name }}".TrimStart("v")
-          }
-          echo "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          echo "tag=v$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
-      - name: Test & build vi_body.dll and VI-Body-Preset-Installer.exe
-        shell: pwsh
-        run: |
-          cargo test --workspace
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release -p vi-body -p preset-installer
-
-      - name: Package release archive
-        shell: pwsh
-        run: |
-          $v = "${{ steps.ver.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist, stage/mods/body_studio/presets | Out-Null
-          Copy-Item "target/release/vi_body.dll" "stage/mods/vi_body.dll"
-          Copy-Item "target/release/vi_body.dll" "dist/vi_body.dll"
-          Copy-Item "target/release/VI-Body-Preset-Installer.exe" "stage/VI-Body-Preset-Installer.exe"
-          Copy-Item "target/release/VI-Body-Preset-Installer.exe" "dist/VI-Body-Preset-Installer.exe"
-          Copy-Item "starter-presets/*.json" "stage/mods/body_studio/presets/"
-          Copy-Item "README.md" "stage/README.md"
-          Compress-Archive -Path "stage/*" -DestinationPath "dist/VICBBE-v$v.zip" -Force
-
-      - name: Publish GitHub Release
-        shell: pwsh
+      - uses: actions/checkout@v6
+      - name: Check that the tag matches release/VERSION
+        run: test "$GITHUB_REF_NAME" = "v$(cat release/VERSION)"
+      - name: Pack the download
+        run: bash release/pack.sh
+      - name: Publish the release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $ver = "${{ steps.ver.outputs.version }}"
-          $assets = @("dist/VICBBE-v$ver.zip", "dist/vi_body.dll", "dist/VI-Body-Preset-Installer.exe")
-          $notesFile = $null
-          if (Test-Path "PATCH-NOTES.md") {
-            # Post ONLY the latest release section (everything before the first `---` divider).
-            $latestLines = @()
-            foreach ($line in (Get-Content -Path "PATCH-NOTES.md" -Encoding UTF8)) {
-              if ($line.Trim() -eq "---" -and $latestLines.Count -gt 0) { break }
-              $latestLines += $line
-            }
-            $latestBody = ($latestLines -join "`n").Trim()
-            if ($latestBody.Length -gt 0) {
-              $latestBody += "`n`n*Full history: [PATCH-NOTES.md](https://github.com/fxceless/VICBBE/blob/main/PATCH-NOTES.md)*`n"
-              Set-Content -Path "dist/RELEASE-NOTES.md" -Value $latestBody -Encoding UTF8 -NoNewline
-              $notesFile = "dist/RELEASE-NOTES.md"
-            }
-          }
-          $exists = gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @assets --clobber
-            if ($notesFile) {
-              gh release edit $tag --notes-file $notesFile
-            }
-          } else {
-            if ($notesFile) {
-              gh release create $tag @assets `
-                --title "VICBBE $tag — Character Swap, Nine Body Studio Categories & Appearance Fixes" `
-                --notes-file $notesFile
-            } else {
-              gh release create $tag @assets `
-                --title "VICBBE $tag — Character Swap, Nine Body Studio Categories & Appearance Fixes" `
-                --notes "VICBBE $tag"
-            }
-          }
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$(cat release/TITLE)" --notes-file release/NOTES.md
