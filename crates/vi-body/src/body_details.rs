@@ -1121,11 +1121,31 @@ fn identify_slot_from_ped_var(ped_var: usize) -> Option<CharacterSlot> {
 
 /// Collects active `(preset_hash, opacity_0_to_100)` skin overlays for `details`.
 /// `zone_filter`: `0` = all zones (for GPU builder), `1` = Zone 1 upper only, `2` = Zone 2 lower only.
+#[cfg(test)]
 fn collect_active_overlays(
     details: BodyDetails,
     is_male: bool,
     zone_filter: u8,
     out: &mut [(u32, i32); 12],
+) -> usize {
+    collect_active_overlays_dyn(details, is_male, zone_filter, out, None)
+}
+
+/// True when this slot draws any tan: the dynamic tan when it is on (`tan.rs`), else the preset's tan style.
+fn wants_tan(slot: CharacterSlot, details: BodyDetails) -> bool {
+    match crate::tan::dyn_for(slot) {
+        Some(d) => d.upper.is_some() || d.lower.is_some(),
+        None => details.tanlines > 0.0 && !matches!(details.tanlines_style, TanlinesStyle::Off),
+    }
+}
+
+/// `dyn_tan`: the dynamic tan (`tan.rs`) replaces the preset's tan style while it is on.
+fn collect_active_overlays_dyn(
+    details: BodyDetails,
+    is_male: bool,
+    zone_filter: u8,
+    out: &mut [(u32, i32); 12],
+    dyn_tan: Option<crate::tan::DynTan>,
 ) -> usize {
     let mut n = 0usize;
     let mut push = |hash: u32, pct: i32| {
@@ -1186,7 +1206,15 @@ fn collect_active_overlays(
     }
 
     // 3. Tanlines & Sunburn (Zone 1 upper + Zone 2 lower, gender-matched).
-    let tan_pct = (details.tanlines.clamp(0.0, 1.0) * 100.0).round() as i32;
+    if let Some(d) = dyn_tan {
+        if let Some((up, pct)) = d.upper.filter(|_| zone_filter == 0 || zone_filter == 1) {
+            push(up, pct);
+        }
+        if let Some((lo, pct)) = d.lower.filter(|_| zone_filter == 0 || zone_filter == 2) {
+            push(lo, pct);
+        }
+    }
+    let tan_pct = if dyn_tan.is_some() { 0 } else { (details.tanlines.clamp(0.0, 1.0) * 100.0).round() as i32 };
     if tan_pct > 0 {
         let pair = if is_male {
             match details.tanlines_style {
@@ -1394,7 +1422,7 @@ unsafe extern "system" fn hook_stream_skin_ov_batch(
         let details = effective_appearance_details(slot, desired_details(slot));
         let shade = details.effective_body_skin_shade();
         let mut extra = [(0u32, 0i32); 12];
-        let mut extra_n = collect_active_overlays(details, slot.is_male(), zone, &mut extra);
+        let mut extra_n = collect_active_overlays_dyn(details, slot.is_male(), zone, &mut extra, crate::tan::dyn_for(slot));
         append_swapped_face_carrier_overlays(slot, details, zone, &mut extra, &mut extra_n);
         if zone == 1 && needs_mandy_native_areola_overlay(slot, shade) && extra_n < extra.len() {
             extra[extra_n] = (OV_AREOLA_FR1_NATIVE, 100);
@@ -1541,7 +1569,7 @@ unsafe extern "system" fn hook_collect_skin_overlays_alt(out_obj: usize, ped_var
                 }
             }
             let details = desired_details(slot);
-            if details.tanlines > 0.0 && !matches!(details.tanlines_style, TanlinesStyle::Off) {
+            if wants_tan(slot, details) {
                 if LOG_SKINOV_TONE_BUDGET[si]
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                     .is_ok()
@@ -1705,7 +1733,7 @@ unsafe extern "system" fn hook_build_skin_overlays(
         let details = effective_appearance_details(slot, desired_details(slot));
         let shade = details.effective_body_skin_shade();
         let mut extra = [(0u32, 0i32); 12];
-        let mut extra_n = collect_active_overlays(details, slot.is_male(), 0, &mut extra);
+        let mut extra_n = collect_active_overlays_dyn(details, slot.is_male(), 0, &mut extra, crate::tan::dyn_for(slot));
         append_swapped_face_carrier_overlays(slot, details, 0, &mut extra, &mut extra_n);
         if needs_mandy_native_areola_overlay(slot, shade) && extra_n < extra.len() {
             extra[extra_n] = (OV_AREOLA_FR1_NATIVE, 100);
@@ -1780,7 +1808,7 @@ unsafe extern "system" fn hook_build_skin_overlays_alt(
         let details = effective_appearance_details(slot, desired_details(slot));
         let shade = details.effective_body_skin_shade();
         let mut extra = [(0u32, 0i32); 12];
-        let mut extra_n = collect_active_overlays(details, slot.is_male(), 0, &mut extra);
+        let mut extra_n = collect_active_overlays_dyn(details, slot.is_male(), 0, &mut extra, crate::tan::dyn_for(slot));
         append_swapped_face_carrier_overlays(slot, details, 0, &mut extra, &mut extra_n);
         if needs_mandy_native_areola_overlay(slot, shade) && extra_n < extra.len() {
             extra[extra_n] = (OV_AREOLA_FR1_NATIVE, 100);
@@ -1899,7 +1927,7 @@ unsafe extern "system" fn hook_pack_mode4_overlays(
     }
 
     let details = desired_details(slot);
-    let want_tan = details.tanlines > 0.0 && !matches!(details.tanlines_style, TanlinesStyle::Off);
+    let want_tan = wants_tan(slot, details);
     let face_tint = swapped_face_mode4_tint(slot);
     if !want_tan && face_tint.is_none() {
         return;

@@ -34,6 +34,16 @@ const WEAKEST_LOOK: i32 = 40;
 const HEALTH_PER_LEVEL: i32 = 10;
 const HIGHEST_RANK: i32 = 1_000;
 
+// Sun on her skin, for the dynamic tan (`tan.rs`). Names and argument counts from Kerosene's natives.h.
+const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
+const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
+const GET_INTERIOR_FROM_ENTITY: u64 = 0xA89B_909E_4BE8_9767;
+const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
+const IS_PED_ON_ANY_BIKE: u64 = 0x94C7_4948_338D_2A83;
+const GET_RAIN_LEVEL: u64 = 0x3ECF_DDB4_6CE4_A0B3;
+/// Read every this many loops (the loop waits WAIT_MS).
+const SUN_EVERY: u32 = 2;
+
 const WAIT_MS: u32 = 500;
 
 struct ViceHook {
@@ -106,7 +116,19 @@ pub(crate) fn start() {
 extern "C" fn script() {
     let Some(vh) = VICEHOOK.get() else { return };
     let mut said = false;
+    let mut said_sun = false;
+    let mut n: u32 = 0;
     loop {
+        n = n.wrapping_add(1);
+        if n % SUN_EVERY == 0 && crate::tan::wants_sample() {
+            if let Some(s) = vh.sun_sample() {
+                if !said_sun {
+                    said_sun = true;
+                    tracing::info!("vi_body [tan]: the sun can be read ({s:?})");
+                }
+                crate::tan::set_sample(s);
+            }
+        }
         if unsafe { (vh.exists)(CLOCK_SECONDS) } {
             // An int: only the lower half of the result counts.
             let t = i64::from(vh.int(CLOCK_SECONDS, &[]));
@@ -154,6 +176,37 @@ impl ViceHook {
 
     fn int(&self, id: u64, args: &[u64]) -> i32 {
         self.invoke(id, args)[0] as i32
+    }
+
+    /// Where the played character is now, for the dynamic tan. `None` when a function is missing.
+    fn sun_sample(&self) -> Option<crate::sun_exposure::SunSample> {
+        let needed = [CLOCK_SECONDS, GET_CLOCK_HOURS, GET_CLOCK_MINUTES, PLAYER_PED, GET_INTERIOR_FROM_ENTITY,
+            IS_PED_IN_ANY_VEHICLE, IS_PED_ON_ANY_BIKE, GET_RAIN_LEVEL];
+        if needed.iter().any(|&id| !unsafe { (self.exists)(id) }) {
+            return None;
+        }
+        let ped = self.invoke(PLAYER_PED, &[]);
+        if ped == [0; 2] {
+            return None;
+        }
+        let clock = i64::from(self.int(CLOCK_SECONDS, &[]));
+        let hours = self.int(GET_CLOCK_HOURS, &[]);
+        let minutes = self.int(GET_CLOCK_MINUTES, &[]);
+        if clock <= 0 || !(0..24).contains(&hours) || !(0..60).contains(&minutes) {
+            return None;
+        }
+        let interior = self.int(GET_INTERIOR_FROM_ENTITY, &[ped[0], ped[1]]);
+        let in_vehicle = self.int(IS_PED_IN_ANY_VEHICLE, &[ped[0], ped[1], 0, 0, 0]) as u8 != 0;
+        let on_bike = in_vehicle && self.int(IS_PED_ON_ANY_BIKE, &[ped[0], ped[1]]) as u8 != 0;
+        let rain = f32::from_bits(self.invoke(GET_RAIN_LEVEL, &[])[0] as u32);
+        Some(crate::sun_exposure::SunSample {
+            clock,
+            hour: hours as f32 + minutes as f32 / 60.0,
+            outside: interior == 0,
+            in_vehicle,
+            on_bike,
+            rain: if rain.is_finite() { rain.clamp(0.0, 1.0) } else { 0.0 },
+        })
     }
 
     /// Runs on the script thread, where the game's scripts change the record too, and without a wait in between.

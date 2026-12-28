@@ -46,6 +46,10 @@ mod wardrobe_studio;
 mod workout;
 mod game_script;
 mod garment_fixes;
+mod sun_exposure;
+mod tan;
+mod tan_data;
+mod tan_select;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -301,6 +305,8 @@ struct AppliedPedState {
     persist_mods_initial_synced: bool,
     in_native_shower: bool,
     reload_settled_logged: bool,
+    /// Dynamic tan shown on this ped (`tan::dyn_bits`), u64::MAX before first sight.
+    dyn_tan_bits: u64,
 }
 
 impl AppliedPedState {
@@ -875,6 +881,18 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             }
         }
 
+        // Dynamic tan (off unless mods/body_studio/tan.json says so): the played lead only, never in the
+        // wardrobe, a shop or the first seconds after loading, when what she wears is not hers yet.
+        if let (Some(pp), Some(pslot)) = (player, player_slot) {
+            if tan::due(now) {
+                // Bare skin counts: worn Naked, only body pieces are listed and nothing covers her.
+                let settled = !in_wardrobe && !shop_menu_active && !underwear::just_loaded(now);
+                let pieces = if settled { wardrobe_naked::worn_pieces(pp) } else { Vec::new() };
+                let slots: Vec<u32> = pieces.iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
+                tan::tick(now, pslot, (settled && !pieces.is_empty()).then_some(slots.as_slice()));
+            }
+        }
+
         let mut ambient_logged = 0u32;
         for row in &live_peds {
             let key = (row.ped, row.handle);
@@ -923,6 +941,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 persist_mods_initial_synced: false,
                 in_native_shower: false,
                 reload_settled_logged: false,
+                dyn_tan_bits: u64::MAX,
             });
             let mut next = prev_st;
 
@@ -1022,6 +1041,12 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     hair_changed,
                     app_changed,
                 } = evaluate_ped_composer_delta(&mut next, want_tier, want_details, in_wardrobe);
+                // Dynamic tan (tan.rs) is drawn by the same skin overlay hooks: a change needs the same refresh.
+                let want_dyn_tan = if eligible { tan::dyn_bits(slot) } else { 0 };
+                if next.dyn_tan_bits == u64::MAX {
+                    next.dyn_tan_bits = want_dyn_tan;
+                }
+                let skin_changed = skin_changed || next.dyn_tan_bits != want_dyn_tan;
 
                 if hair_changed {
                     next.hair_retry_count = 0;
@@ -1477,6 +1502,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             if live_edit_needed {
                                 next.tier = want_tier;
                                 next.details_bits = want_bits;
+                                next.dyn_tan_bits = want_dyn_tan;
                                 next.facepaint_bits = want_fp_bits;
                                 next.appearance_bits = want_app_bits;
                             }
@@ -1511,6 +1537,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         Ok(wardrobe_naked::BodyDetailsSync::UpToDate) => {
                             if live_edit_needed && !need_skin_refresh && !need_app_refresh && !skintone_changed && !bodyhair_persist {
                                 next.details_bits = want_bits;
+                                next.dyn_tan_bits = want_dyn_tan;
                                 next.facepaint_bits = want_fp_bits;
                                 next.appearance_bits = want_app_bits;
                             }
@@ -1526,6 +1553,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                                     next.tier = want_tier;
                                 }
                                 next.details_bits = want_bits;
+                                next.dyn_tan_bits = want_dyn_tan;
                                 next.facepaint_bits = want_fp_bits;
                                 next.appearance_bits = want_app_bits;
                             }
@@ -1634,6 +1662,7 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
         rva::BASE.store(base, Ordering::Release);
         rva::TLS_INDEX.store(tls_index, Ordering::Release);
         let root = state::init();
+        tan::init(&root);
         hair_makeup::init_persistent_body_mods();
         char_mix::init_persistent_char_mix();
         let has_sdk = sdk::init();
@@ -1713,6 +1742,7 @@ mod tests {
             persist_mods_initial_synced: false,
             in_native_shower: false,
             reload_settled_logged: false,
+            dyn_tan_bits: u64::MAX,
         }
     }
 
