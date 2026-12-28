@@ -17,7 +17,7 @@
 //! Nothing here submits a request. The ped scan and the preview merge ask for steps and send them with their own.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use body_core::{CharacterSlot, HiddenUnderwear, UnderwearConfig, UnderwearPiece};
 
@@ -94,6 +94,10 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// The player was seen dressed. Losing everything after that is the game's shower; wearing nothing but hidden underwear
 /// is the player's own choice.
 static SEEN_DRESSED: AtomicBool = AtomicBool::new(false);
+/// When the player's saved outfit was last put on; 0 never.
+static LOADED_MS: AtomicU64 = AtomicU64::new(0);
+/// Until then the ped can still wear the game's default clothes it was made with.
+const LOAD_SETTLES_MS: u64 = 3_000;
 
 fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -601,10 +605,27 @@ pub(crate) fn note_player_look(slot: CharacterSlot, worn: &[WornPiece]) {
 /// Tells a shower (the game took everything off) from a lead who wears nothing over the hidden underwear.
 pub(crate) fn bare_by_choice(slot: CharacterSlot, worn: &[WornPiece]) -> bool {
     if clothes::has_any_garment_piece(worn) {
+        if just_loaded(crate::now_ms()) {
+            return false;
+        }
         SEEN_DRESSED.store(true, Ordering::Release);
         return false;
     }
     is_hidden(slot) && !SEEN_DRESSED.load(Ordering::Acquire)
+}
+
+/// The saved outfit is being put on the player: the clothes seen before it say nothing.
+pub(crate) fn note_loaded() {
+    LOADED_MS.store(crate::now_ms().max(1), Ordering::Release);
+    start_over();
+}
+
+pub(crate) fn just_loaded(now: u64) -> bool {
+    settling(LOADED_MS.load(Ordering::Acquire), now)
+}
+
+fn settling(loaded: u64, now: u64) -> bool {
+    loaded != 0 && now.saturating_sub(loaded) < LOAD_SETTLES_MS
 }
 
 /// The wardrobe is open or a new player ped is there: what is worn next is where the lead starts from.
@@ -632,6 +653,14 @@ mod tests {
         if let Some(i) = only_new(c, before, after) {
             note(&mut c.picked, i);
         }
+    }
+
+    #[test]
+    fn clothes_seen_right_after_loading_do_not_count() {
+        assert!(!settling(0, 100));
+        assert!(settling(5_000, 5_000));
+        assert!(settling(5_000, 7_999));
+        assert!(!settling(5_000, 8_000));
     }
 
     #[test]

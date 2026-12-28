@@ -187,6 +187,12 @@ pub(crate) fn without_new_clothes(base: usize, id: u32, f: impl FnOnce()) -> Opt
     })
 }
 
+/// The clothes in a request that is still being built. None if it can't be read.
+pub(crate) fn clothes_in_request(base: usize, id: u32) -> Option<Vec<u32>> {
+    let now = locked(base, || snapshot(base, id, None))?;
+    Some(new_clothes(&[], &now, hair_makeup::item_def_slot_pub))
+}
+
 fn new_clothes(before: &[Pair], after: &[Pair], slot: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
     after
         .iter()

@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use body_core::CharacterSlot;
 
-use crate::live_preview::{SERVICE, locked, script_site, without_new_clothes};
-use crate::{detour, rva, state, wardrobe_naked};
+use crate::live_preview::{SERVICE, clothes_in_request, locked, script_site, without_new_clothes};
+use crate::wardrobe_naked::WornPiece;
+use crate::{detour, rva, state, wardrobe_naked, wardrobe_studio};
 
 const FILL: usize = 0x0277_2770;
 const FILL_CALL: usize = 0x0277_23f1;
@@ -105,6 +106,81 @@ extern "win64" fn fill_request(id: u32, owner: u32) {
     }
     let taken = without_new_clothes(rva::base(), id, || original(id, owner));
     tracing::info!("vi_body [saved look]: the game added {taken:08x?} to the saved outfit, taken out again");
+}
+
+/// Other places that copy what the player wears, change one small thing (headphones, a vest, an
+/// item in the hand) and then ask for default clothes, and the one scripts use for that alone.
+const FILL_CALLS: [usize; 5] = [0x01cf_4885, 0x0384_fc53, 0x0385_01db, 0x04ae_c9f6, 0x03eb_39c2];
+static FILL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static FILL_LOGS: AtomicU32 = AtomicU32::new(0);
+
+// `fill` answers 0 to go on with the game's code, which then sees its own return address
+// (Outfitters reads it), or 0x100 plus the game's answer when it has called that itself.
+unsafe extern "C" {
+    fn vi_fill_shim();
+}
+std::arch::global_asm!(
+    ".p2align 4",
+    ".globl vi_fill_shim",
+    "vi_fill_shim:",
+    "push rcx",
+    "push rdx",
+    "push r8",
+    "push r9",
+    "sub rsp, 0x38",
+    "lea rax, [rsp + 0x58]",
+    "mov [rsp + 0x20], rax",
+    "call {fill}",
+    "add rsp, 0x38",
+    "pop r9",
+    "pop r8",
+    "pop rdx",
+    "pop rcx",
+    "test eax, eax",
+    "jnz 2f",
+    "jmp qword ptr [rip + {original}]",
+    "2:",
+    "movzx eax, al",
+    "ret",
+    fill = sym fill,
+    original = sym FILL_ORIGINAL,
+);
+
+type Fill = extern "win64" fn(u32, usize, usize, usize, usize, usize) -> u8;
+
+/// `entry` is the stack at the call: return address, 4 shadow slots, arguments 5 and 6.
+extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const usize) -> u32 {
+    if !state::is_enabled()
+        || wardrobe_studio::in_wardrobe()
+        || rva::local_player_ped() != Some(ped)
+        || !matches!(rva::identify_ped(ped), Some(CharacterSlot::Lucia | CharacterSlot::Jason))
+    {
+        return 0;
+    }
+    let base = rva::base();
+    let Some(asked) = clothes_in_request(base, id) else { return 0 };
+    if !keeps_all_clothes(&wardrobe_naked::worn_pieces(ped), &asked) {
+        return 0;
+    }
+    let (ret, e, f) = unsafe { (*entry, *entry.add(5), *entry.add(6)) };
+    let original: Fill = unsafe { std::mem::transmute(FILL_ORIGINAL.load(Ordering::Acquire)) };
+    let mut answer = 0;
+    let taken = without_new_clothes(base, id, || answer = original(id, ped, a, b, e, f));
+    if taken.as_ref().is_none_or(|t| !t.is_empty()) && FILL_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+        let from = ret.wrapping_sub(base);
+        tracing::info!("vi_body [saved look]: {from:#x} added {taken:08x?} to what the player wears, taken out again");
+    }
+    0x100 | u32::from(answer)
+}
+
+/// Nothing the player wears is taken off by this request, so there is no gap to fill. When the game
+/// takes something off (a disguise, a diving suit), its default clothes are right.
+fn keeps_all_clothes(worn: &[WornPiece], asked: &[u32]) -> bool {
+    !worn.is_empty()
+        && worn
+            .iter()
+            .filter(|p| p.item != 0 && wardrobe_naked::FULL_NAKED_STRIP.contains(&p.slot))
+            .all(|p| asked.contains(&p.item))
 }
 
 /// Lists the items of an outfit for the game's scripts; false when it holds none.
@@ -204,6 +280,14 @@ pub(crate) fn install(base: usize) {
             &REQUEST_ORIGINAL,
         )
     };
+    for at in FILL_CALLS {
+        let result = unsafe {
+            detour::redirect_call(base + at, base + FILL, vi_fill_shim as *const () as usize, &FILL_ORIGINAL)
+        };
+        if let Err(e) = result {
+            tracing::warn!("vi_body [saved look]: default clothes from {at:#x} stay possible: {e}");
+        }
+    }
     if let Err(e) = result {
         tracing::warn!("vi_body [saved look]: default clothes may show for a moment after loading: {e}");
     }
@@ -233,6 +317,28 @@ mod tests {
         // Whatever ebp holds here, it is not one of the two leads.
         assert_eq!(shim(1, 2, 3, 4, 5, 6), 654_321);
         ORIGINAL.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn a_fill_without_the_player_goes_on_with_all_arguments() {
+        extern "win64" fn game(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+            a + 10 * b + 100 * c + 1_000 * d + 10_000 * e + 100_000 * f
+        }
+        FILL_ORIGINAL.store(game as *const () as usize, Ordering::Release);
+        let shim: extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(vi_fill_shim as *const ()) };
+        assert_eq!(shim(1, 2, 3, 4, 5, 6), 654_321);
+        FILL_ORIGINAL.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn default_clothes_are_only_refused_when_nothing_comes_off() {
+        let piece = |item, slot| WornPiece { item, variant: 1, slot };
+        let (hair, hoodie) = (piece(1, 0x864B_03AE), piece(2, 0x70D4_BE6A));
+        assert!(keeps_all_clothes(&[hair], &[]), "bare, and stays so");
+        assert!(keeps_all_clothes(&[hair, hoodie], &[2, 5]));
+        assert!(!keeps_all_clothes(&[hair, hoodie], &[5]), "the hoodie comes off");
+        assert!(!keeps_all_clothes(&[], &[]), "the ped can't be read");
     }
 
     #[test]

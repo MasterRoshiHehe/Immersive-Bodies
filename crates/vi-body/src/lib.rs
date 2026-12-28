@@ -1177,6 +1177,9 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             begin_shower_outfit_guard(slot);
                         } else if just_exited_shower {
                             arm_post_shower_outfit_restore(slot, now);
+                        } else if is_player && underwear::just_loaded(now) {
+                            // The default clothes a new ped is made with are not the player's.
+                            reset_shower_outfit_guard(true);
                         } else if is_player
                             && !in_wardrobe
                             && !wardrobe_exiting

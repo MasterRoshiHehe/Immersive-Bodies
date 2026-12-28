@@ -126,6 +126,9 @@ pub(crate) fn trace_apply(ped: usize, id: u32, ret: usize) {
     if ped != player && (loading || model_key(ped) != Some(model)) {
         return;
     }
+    if loading {
+        crate::underwear::note_loaded();
+    }
     let site = if loading { None } else { script_site() };
     tracing::info!(
         "vi_body [appearance]: pre-apply {slot:?} exiting={exiting} req={id:#x} player={} caller={caller:x?} site={site:x?}",
