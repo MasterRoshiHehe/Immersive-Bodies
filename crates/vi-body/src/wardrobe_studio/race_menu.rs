@@ -10,6 +10,7 @@
 //! One difference: a body preset is opened here without being worn. What the lead wears, and which presets the workout
 //! body grows into, changes only through "Use as" (see [`Place`]), so every one of them can be edited.
 
+use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,10 +112,13 @@ enum Act {
     ObodyPad,
     ObodyRange,
     ObodyClear,
+    ObodyUse,
+    ObodyUseAll,
+    ObodyUseNone,
 }
 
 const OBODY: &str = "Bodies on Adult Women";
-const POOL: &str = "Random Bodies May Use";
+const POOL: &str = "Which Presets Random Bodies Use";
 const RANGES: [&str; 8] = ["6 m", "8 m", "10 m", "12 m", "14 m", "16 m", "18 m", "20 m"];
 
 /// The choices of an OBody setting that is a list, and the one that is set.
@@ -156,21 +160,23 @@ fn obody_toggle(act: Act) {
     });
 }
 
-/// The presets a random body can be: `(slug, name)`.
-fn pool() -> Vec<(String, String)> {
-    let mut list = state::preset_list_for_gender(false);
-    list.retain(|(slug, _)| !slug.is_empty() && state::load_preset_by_slug(slug).is_some_and(|p| !p.is_vanilla_passthrough()));
-    list
+/// The presets a random body can be, by slug. There are hundreds with imported ones: never one row for each.
+fn pool() -> Vec<String> {
+    state::preset_list_for_gender(false).into_iter().map(|(slug, _)| slug).filter(|s| !s.is_empty()).collect()
 }
 
-fn pool_toggle(at: usize) {
-    let Some((slug, _)) = pool().into_iter().nth(at) else { return };
+fn left_out() -> HashSet<String> {
+    state::obody_config().auto_distribute_blacklist.iter().map(|s| s.to_ascii_lowercase()).collect()
+}
+
+/// Lets the random bodies use this preset, or no longer.
+fn pool_toggle(slug: &str) {
     state::update_obody_config(|c| {
         let out = &mut c.auto_distribute_blacklist;
         let had = out.len();
-        out.retain(|s| !s.eq_ignore_ascii_case(&slug));
+        out.retain(|s| !s.eq_ignore_ascii_case(slug));
         if out.len() == had {
-            out.push(slug.clone());
+            out.push(slug.to_owned());
         }
     });
 }
@@ -304,8 +310,6 @@ enum Row {
     Studio(usize, WardrobeRowKind),
     Face(usize),
     Act(Act),
-    /// One preset in the list of what a random body may be.
-    Pool(usize),
 }
 
 impl Row {
@@ -314,7 +318,6 @@ impl Row {
             Row::Studio(i, _) => format!("s{i}"),
             Row::Face(i) => format!("f{i}"),
             Row::Act(a) => format!("a{}", a as u8),
-            Row::Pool(i) => format!("q{i}"),
         }
     }
 
@@ -433,11 +436,13 @@ fn rows(slot: CharacterSlot) -> Vec<(Row, &'static str)> {
         (Act::ObodyKey, OBODY),
         (Act::ObodyPad, OBODY),
         (Act::ObodyRange, OBODY),
+        (Act::ObodyUse, POOL),
+        (Act::ObodyUseAll, POOL),
+        (Act::ObodyUseNone, POOL),
     ];
     // The physics are Lucia's, as their sliders.
     let acts = acts.into_iter().filter(|(a, _)| a.physics().is_none() || !slot.is_male());
     let mut all: Vec<_> = studio.chain(face).chain(acts.map(|(a, h)| (Row::Act(a), h))).collect();
-    all.extend((0..pool().len()).map(|i| (Row::Pool(i), POOL)));
     let order: HashMap<&str, usize> = TABS.iter().flat_map(|(_, h)| h.iter().copied()).zip(0..).collect();
     all.sort_by_key(|(_, h)| order.get(h).copied().unwrap_or(usize::MAX));
     all
@@ -547,7 +552,7 @@ fn number(row: Row, d: &mut BodyPreset) -> Option<Number> {
             let base = motion(k, &mut BodyPhysicsConfig::default()).map(|(v, ..)| *v)?;
             motion(k, &mut jiggle::config()).map(|(v, min, max)| Number { value: *v, min, max, base })
         }
-        Row::Act(_) | Row::Pool(_) => None,
+        Row::Act(_) => None,
     }
 }
 
@@ -575,7 +580,7 @@ fn put_number(row: Row, d: &mut BodyPreset, v: f32) {
                 _ => {}
             }
         }
-        Row::Act(_) | Row::Pool(_) => {}
+        Row::Act(_) => {}
     }
 }
 
@@ -1465,8 +1470,12 @@ impl Menu {
         }
         // The OBody settings are not of a body, so they are not part of undo.
         match row {
-            Some(Row::Pool(i)) if matches!(verb, "step" | "act") => {
-                pool_toggle(i);
+            Some(Row::Act(Act::ObodyUse)) if matches!(verb, "step" | "act") => {
+                let open = Marks::take().preset.1.unwrap_or_default();
+                if self.slot.is_male() || !pool().contains(&open) {
+                    return Some("Open a woman's body preset first, under Body Preset.".to_owned());
+                }
+                pool_toggle(&open);
                 return None;
             }
             Some(Row::Act(a)) if a.is_obody_switch() => {
@@ -1551,7 +1560,7 @@ impl Menu {
                 match row {
                     Row::Studio(i, _) => self.edit(row, now, |_| reset_single_row(i, now)),
                     Row::Face(_) => self.set(row, 0.0, now),
-                    Row::Act(_) | Row::Pool(_) => {}
+                    Row::Act(_) => {}
                 }
             }
             "undo" => {
@@ -1772,7 +1781,16 @@ impl Menu {
                 state::update_obody_config(|c| c.npc_model_assignments.clear());
                 return Some("The saved NPC bodies are cleared.".to_owned());
             }
-            Act::ObodyRandom | Act::ObodyWindow | Act::ObodyHold | Act::ObodyKey | Act::ObodyPad | Act::ObodyRange => return None,
+            Act::ObodyUseAll => {
+                state::update_obody_config(|c| c.auto_distribute_blacklist.clear());
+                return Some("Random bodies may use every preset.".to_owned());
+            }
+            Act::ObodyUseNone => {
+                let all = pool();
+                state::update_obody_config(|c| c.auto_distribute_blacklist = all.clone());
+                return Some("Random bodies use none. Open the ones you want and switch them on.".to_owned());
+            }
+            Act::ObodyUse | Act::ObodyRandom | Act::ObodyWindow | Act::ObodyHold | Act::ObodyKey | Act::ObodyPad | Act::ObodyRange => return None,
             Act::HerBare => {
                 let Some(her) = self.her() else { return Some(NOBODY.to_owned()) };
                 return Self::undress(her.ped, her.handle, her.story_slot, &her.display_name, now).unwrap_or_else(Some);
@@ -2005,12 +2023,19 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
             let n = state::obody_config().npc_model_assignments.len();
             return ("Clear Saved NPC Bodies".to_owned(), format!("{n} saved"));
         }
-        Row::Pool(i) => {
-            let out = state::obody_config().auto_distribute_blacklist;
-            return pool().into_iter().nth(i).map_or_else(Default::default, |(slug, name)| {
-                let on = !out.iter().any(|s| s.eq_ignore_ascii_case(&slug));
-                (name, if on { "ON" } else { "OFF" }.to_owned())
-            });
+        Row::Act(Act::ObodyUse) => {
+            let open = Marks::take().preset.1.unwrap_or_default();
+            let on = !left_out().contains(&open.to_ascii_lowercase());
+            return match state::load_preset_by_slug(&open).filter(|_| !slot.is_male() && !open.is_empty()) {
+                Some(p) => (format!("Random May Use {}", p.name), if on { "ON" } else { "OFF" }.to_owned()),
+                None => ("Random May Use (open a preset first)".to_owned(), "OFF".to_owned()),
+            };
+        }
+        Row::Act(a @ (Act::ObodyUseAll | Act::ObodyUseNone)) => {
+            let (all, out) = (pool(), left_out());
+            let used = all.iter().filter(|s| !out.contains(&s.to_ascii_lowercase())).count();
+            let name = if a == Act::ObodyUseAll { "Use Every Preset" } else { "Use No Preset" };
+            return (name.to_owned(), format!("{used} of {} used", all.len()));
         }
         Row::Act(a) => {
             let marks = Marks::take();
@@ -2209,7 +2234,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
         let n = number(row, &mut draft);
         let kind = match row {
             Row::Act(Act::HerBody | Act::BreastPhysics | Act::ButtPhysics | Act::ObodyKey | Act::ObodyPad | Act::ObodyRange) => 'o',
-            Row::Pool(_) => 't',
+            Row::Act(Act::ObodyUse) => 't',
             Row::Act(a) if a.is_switch() => 't',
             Row::Act(_) => 'a',
             _ if n.is_some() => 'n',
@@ -2243,7 +2268,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
         if matches!(row, Row::Act(Act::NewBody | Act::RenameBody | Act::NewFace | Act::RenameFace | Act::NewBreastPhysics | Act::NewButtPhysics)) {
             flags.push('g');
         }
-        if matches!(row, Row::Act(Act::DeleteBody | Act::DeleteFace | Act::ResetAll | Act::DeleteBreastPhysics | Act::DeleteButtPhysics | Act::ObodyClear)) {
+        if matches!(row, Row::Act(Act::DeleteBody | Act::DeleteFace | Act::ResetAll | Act::DeleteBreastPhysics | Act::DeleteButtPhysics | Act::ObodyClear | Act::ObodyUseAll | Act::ObodyUseNone)) {
             flags.push('q');
         }
         let _ = write!(
@@ -2452,18 +2477,23 @@ mod tests {
         assert!(list.as_ref().unwrap().contains("7\t20 m"));
         m.run("pick", &range, "7", "", &mut list, 4);
         assert_eq!(state::obody_config().max_target_dist_m, 20.0);
-        let pool_rows = rows(slot).into_iter().filter(|(r, _)| matches!(r, Row::Pool(_))).count();
-        assert_eq!(pool_rows, pool().len());
-        println!("presets a random body may be: {pool_rows}");
-        if pool_rows > 0 {
-            let draft = draft_of(slot).unwrap();
-            assert_eq!(label(Row::Pool(0), slot, &draft).1, "ON");
-            m.run("step", &Row::Pool(0).id(), "1", "1", &mut list, 5);
-            assert_eq!(label(Row::Pool(0), slot, &draft).1, "OFF");
-            assert_eq!(state::obody_config().auto_distribute_blacklist.len(), 1);
-            m.run("step", &Row::Pool(0).id(), "1", "1", &mut list, 6);
-            assert!(state::obody_config().auto_distribute_blacklist.is_empty());
+        for n in 0..700 {
+            state::save_named_new_preset(slot, &format!("3BA Imported Body Number {n:03}"), &BodyPreset::stock("x", BodyGender::Female), false).unwrap();
         }
+        let n = pool().len();
+        assert!(n >= 700);
+        let all = Row::Act(Act::ObodyUseNone).id();
+        m.run("act", &all, "", "", &mut list, 5);
+        assert_eq!(state::obody_config().auto_distribute_blacklist.len(), n);
+        let started = std::time::Instant::now();
+        for tab in 0..TABS.len() {
+            m.tab = tab;
+            let text = write_state(Some(&m), None, false, &(0, String::new()));
+            println!("tab {tab}: {} bytes", text.len());
+        }
+        println!("all tabs of {n} presets written in {:?}", started.elapsed());
+        m.run("act", &Row::Act(Act::ObodyUseAll).id(), "", "", &mut list, 6);
+        assert!(state::obody_config().auto_distribute_blacklist.is_empty());
         assert!(m.undo.is_empty());
     }
 

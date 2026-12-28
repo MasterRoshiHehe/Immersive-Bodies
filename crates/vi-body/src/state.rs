@@ -1383,12 +1383,14 @@ pub fn pick_auto_distribute_slug(
     presets: &BTreeMap<String, BodyPreset>,
     blacklist: &[String],
 ) -> Option<String> {
+    // Hundreds of presets may be left out: looked up, not searched one by one for each.
+    let out: std::collections::HashSet<String> = blacklist.iter().map(|b| b.to_ascii_lowercase()).collect();
     let eligible: Vec<&String> = presets
         .iter()
         .filter(|(slug, p)| {
             p.is_compatible_with_gender(false)
                 && !p.is_vanilla_passthrough()
-                && !blacklist.iter().any(|b| b.eq_ignore_ascii_case(slug))
+                && (out.is_empty() || !out.contains(&slug.to_ascii_lowercase()))
         })
         .map(|(slug, _)| slug)
         .collect();
