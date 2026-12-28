@@ -526,29 +526,29 @@ fn log_player_non_body_pieces(stage: &'static str, ped: usize, slot: CharacterSl
     );
 }
 
+/// Worn pieces for a clip report, body parts included. `labels` looks up shop names (script thread only).
+fn report_pieces(worn: &[wardrobe_naked::WornPiece], labels: bool) -> Vec<garment_fixes::ReportPiece> {
+    worn.iter()
+        .filter(|p| p.item != 0)
+        .map(|p| {
+            let body_slot = wardrobe_naked::is_body_slot(p.slot);
+            garment_fixes::ReportPiece {
+                slot: p.slot,
+                item: p.item,
+                variant: p.variant,
+                body_slot,
+                label: if body_slot || !labels { None } else { hair_makeup::lookup_shop_meta_label(p.item) },
+            }
+        })
+        .collect()
+}
+
 /// Answers clip-report.asi: what the player wears and how the body is shown (clip_report_state.json).
 /// Script thread only (worn pieces, shop labels).
 fn answer_clip_report(root: &std::path::Path, nonce: &str) {
     let player = rva::local_player_ped();
     let slot = player.and_then(rva::identify_ped);
-    let pieces: Vec<garment_fixes::ReportPiece> = player
-        .map(|pp| {
-            wardrobe_naked::worn_pieces(pp)
-                .into_iter()
-                .filter(|p| p.item != 0)
-                .map(|p| {
-                    let body_slot = wardrobe_naked::is_body_slot(p.slot);
-                    garment_fixes::ReportPiece {
-                        slot: p.slot,
-                        item: p.item,
-                        variant: p.variant,
-                        body_slot,
-                        label: if body_slot { None } else { hair_makeup::lookup_shop_meta_label(p.item) },
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let pieces = player.map(|pp| report_pieces(&wardrobe_naked::worn_pieces(pp), true)).unwrap_or_default();
     let workout = slot.map(|s| {
         serde_json::json!({ "settings": state::workout(s), "progress": state::workout_progress(s), "summary": state::workout_summary(s) })
     });
@@ -846,16 +846,22 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         // Per-piece fixes: what the player and the wardrobe stand-in wear now. Nobody else.
         {
             let mut worn_lists: Vec<(usize, CharacterSlot, bool, Vec<(u32, u32)>)> = Vec::new();
+            let mut stand_in = None;
             for row in &live_peds {
                 let is_player = player == Some(row.ped);
                 let is_preview = morphs::is_shop_preview(
                     shop_menu_active, player_slot, player_model, row.story_slot, row.model_key,
                 );
                 if let (true, Some(slot)) = (is_player || is_preview, row.story_slot) {
-                    let worn = wardrobe_naked::worn_pieces(row.ped).into_iter().map(|p| (p.item, p.variant)).collect();
+                    let pieces = wardrobe_naked::worn_pieces(row.ped);
+                    if !is_player && stand_in.is_none() {
+                        stand_in = Some((slot, report_pieces(&pieces, false)));
+                    }
+                    let worn = pieces.into_iter().map(|p| (p.item, p.variant)).collect();
                     worn_lists.push((row.ped, slot, is_player, worn));
                 }
             }
+            garment_fixes::remember_stand_in(stand_in);
             let fix_peds: Vec<garment_fixes::FixPed<'_>> = worn_lists
                 .iter()
                 .map(|(ped, slot, is_player, worn)| garment_fixes::FixPed { ped: *ped, slot: *slot, is_player: *is_player, worn })

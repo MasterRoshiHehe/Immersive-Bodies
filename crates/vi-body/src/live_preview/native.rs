@@ -6,7 +6,7 @@ use wardrobe_studio::read_safe as read;
 
 const FINALIZE: usize = 0x0277_43b0;
 const SHOP: u32 = 0x08d1_7348;
-const SERVICE: u32 = 0x17ca_1d94;
+pub(crate) const SERVICE: u32 = 0x17ca_1d94;
 const LUCIA: u32 = 0xd058_819f;
 const JASON: u32 = 0x072b_3ff4;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -47,7 +47,7 @@ fn menu_origin(kind: Builder, module: u32, ip: u32) -> Option<Origin> {
     }
 }
 
-fn script_site() -> Option<(u32, u32)> {
+pub(crate) fn script_site() -> Option<(u32, u32)> {
     let idx = wardrobe_studio::title_tls_index();
     if idx == u32::MAX {
         return None;

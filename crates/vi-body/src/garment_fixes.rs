@@ -226,6 +226,8 @@ struct Runtime {
     last_nonce: String,
     /// What the player was shown last, for reports.
     last_player: Option<(CharacterSlot, BodyPreset, [f32; 6])>,
+    /// What the character shown in the wardrobe or shop wears, which is not what the player has on.
+    stand_in: Option<(CharacterSlot, Vec<ReportPiece>)>,
 }
 
 static RT: Mutex<Option<Runtime>> = Mutex::new(None);
@@ -374,12 +376,18 @@ pub fn remember_player(slot: CharacterSlot, preset: Option<&BodyPreset>, push: [
 // ---------- clip reports ----------
 
 /// A piece as the report shows it.
+#[derive(Clone)]
 pub struct ReportPiece {
     pub slot: u32,
     pub item: u32,
     pub variant: u32,
     pub body_slot: bool,
     pub label: Option<String>,
+}
+
+/// Keeps what the stand-in in the wardrobe or shop wears for the next clip report; `None` when there is none.
+pub fn remember_stand_in(shown: Option<(CharacterSlot, Vec<ReportPiece>)>) {
+    with_rt(|rt| rt.stand_in = shown);
 }
 
 /// The nonce of a new request, if clip_report_request.json changed and holds one not answered yet.
@@ -406,6 +414,21 @@ pub fn new_request(root: &Path) -> Option<String> {
 
 fn hex(v: u32) -> String {
     format!("0x{v:08X}")
+}
+
+fn pieces_json(pieces: &[ReportPiece]) -> Vec<serde_json::Value> {
+    pieces
+        .iter()
+        .map(|p| {
+            let mut o = serde_json::json!({
+                "slot": hex(p.slot), "item": hex(p.item), "variant": hex(p.variant), "body_slot": p.body_slot,
+            });
+            if let Some(l) = &p.label {
+                o["label"] = serde_json::json!(l);
+            }
+            o
+        })
+        .collect()
 }
 
 /// Builds clip_report_state.json.
@@ -449,24 +472,17 @@ pub fn report_json(
         ),
         None => (serde_json::Value::Null, serde_json::Value::Null),
     };
-    let worn: Vec<serde_json::Value> = pieces
-        .iter()
-        .map(|p| {
-            let mut o = serde_json::json!({
-                "slot": hex(p.slot), "item": hex(p.item), "variant": hex(p.variant), "body_slot": p.body_slot,
-            });
-            if let Some(l) = &p.label {
-                o["label"] = serde_json::json!(l);
-            }
-            o
-        })
-        .collect();
+    let stand_in = with_rt(|rt| rt.stand_in.clone())
+        .map(|(s, pieces)| serde_json::json!({ "lead": s.id(), "worn": pieces_json(&pieces) }));
     serde_json::json!({
         "schema_version": 1,
         "nonce": nonce,
         "lead": slot.map(|s| s.id()),
-        "worn": worn,
+        "worn": pieces_json(pieces),
+        "stand_in": stand_in,
         "shown_body": preset_json,
+        "preset": shown.as_ref().and_then(|p| serde_json::to_value(p).ok()),
+        "physics": crate::jiggle::config(),
         "garment_offsets_mm": offsets,
         "garment_refit": refit,
         "piece_fixes_on": fixes_on,
@@ -609,7 +625,22 @@ mod tests {
         assert_eq!(j["worn"][0]["item"], "0x0000AAAA");
         assert_eq!(j["worn"][0]["label"], "Tank");
         assert!(j["shown_body"]["morphs"]["gcbreasts"].is_number());
-        let text = serde_json::to_string(&j).unwrap();
-        assert!(text.contains("\"nonce\":\"77-3\""), "clip-report.asi looks for this exact text");
+        assert!(j["preset"]["bones"]["breast_bone_scale"].is_number(), "the whole preset is in it");
+        assert!(j["physics"]["breast"].is_number());
+        assert!(j["stand_in"].is_null());
+        // In the wardrobe the picture shows the stand-in, who wears something else than the player.
+        let shown = ReportPiece { slot: 0x22, item: 0xBBBB, variant: 0, body_slot: false, label: None };
+        remember_stand_in(Some((CharacterSlot::Lucia, vec![shown])));
+        let j = report_json("77-4", Some(CharacterSlot::Lucia), &pieces, &refit, None);
+        assert_eq!(j["worn"][0]["item"], "0x0000AAAA");
+        assert_eq!(j["stand_in"]["worn"][0]["item"], "0x0000BBBB");
+        assert_eq!(j["stand_in"]["lead"], "lucia");
+        // clip-report.asi reads the file itself, so check it as it is written.
+        let dir = std::env::temp_dir().join("vi_body-clip-report-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_report(&dir, &j).unwrap();
+        let text = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert!(text.contains("\n  \"nonce\": \"77-4\","), "{text}");
+        remember_stand_in(None);
     }
 }

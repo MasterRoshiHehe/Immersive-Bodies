@@ -69,6 +69,8 @@ struct State {
     look_ms: u64,
     /// The clothes logged last, per lead and for player and preview.
     logged: [Vec<u32>; 4],
+    /// Mask and hair last seen, by the same index as `logged`.
+    logged_mask: [Option<String>; 4],
     log_lines: u32,
 }
 
@@ -81,6 +83,7 @@ impl State {
             from_menu: false,
             look_ms: 0,
             logged: Default::default(),
+            logged_mask: Default::default(),
             log_lines: 0,
         }
     }
@@ -401,7 +404,15 @@ impl State {
         let clothes: Vec<_> =
             worn.iter().filter(|p| p.item != 0 && clothes::FULL_NAKED_STRIP.contains(&p.slot)).collect();
         let items: Vec<u32> = clothes.iter().map(|p| p.item).collect();
-        let last = &mut self.logged[usize::from(slot == CharacterSlot::Jason) * 2 + usize::from(is_player)];
+        let at = usize::from(slot == CharacterSlot::Jason) * 2 + usize::from(is_player);
+        let mask = crate::hair_makeup::mask_and_hair(worn);
+        if self.logged_mask[at] != mask && self.log_lines < MAX_LINES {
+            self.log_lines += 1;
+            let now = mask.as_deref().unwrap_or("no mask on");
+            tracing::info!("vi_body [mask]: {slot:?} player={is_player} {now}");
+            self.logged_mask[at] = mask;
+        }
+        let last = &mut self.logged[at];
         if *last == items || self.log_lines >= MAX_LINES {
             return;
         }

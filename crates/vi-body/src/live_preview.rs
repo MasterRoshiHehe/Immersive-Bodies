@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 mod native;
 
-pub(crate) use native::trace_apply;
+pub(crate) use native::{SERVICE, script_site, trace_apply};
 
 static SUBMIT: AtomicUsize = AtomicUsize::new(0);
 static REPORTS: AtomicU32 = AtomicU32::new(0);
+static MASK_LOGS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
@@ -100,7 +101,7 @@ fn source(mode: u8, ok: usize, fail: usize, origin: Origin) -> Option<bool> {
     }
 }
 
-fn locked<T>(base: usize, f: impl FnOnce() -> T) -> T {
+pub(crate) fn locked<T>(base: usize, f: impl FnOnce() -> T) -> T {
     // Same recursive clothing lock as read_look_pieces and 1427993d0.
     let lock: extern "win64" fn(usize) = unsafe { std::mem::transmute(base + rva::RVA_LOCK) };
     let unlock: extern "win64" fn(usize) = unsafe { std::mem::transmute(base + rva::RVA_UNLOCK) };
@@ -168,6 +169,30 @@ fn snapshot(base: usize, id: u32, destination: Option<usize>) -> Option<Vec<Pair
     }
     (0..n)
         .map(|i| unsafe { rva::rd::<Pair>(p + i * 8) })
+        .collect()
+}
+
+/// Runs `f` on a request that is still being built and takes out the clothes it added; body parts
+/// it added stay. None if the request can't be read, `f` has run in any case.
+pub(crate) fn without_new_clothes(base: usize, id: u32, f: impl FnOnce()) -> Option<Vec<u32>> {
+    let before = locked(base, || snapshot(base, id, None));
+    f();
+    let before = before?;
+    let take: extern "win64" fn(u32, u32) -> u8 =
+        unsafe { std::mem::transmute(base + clothes::RVA_REQ_REMOVE) };
+    locked(base, || {
+        let mut new = new_clothes(&before, &snapshot(base, id, None)?, hair_makeup::item_def_slot_pub);
+        new.retain(|&item| take(item, id) != 0);
+        Some(new)
+    })
+}
+
+fn new_clothes(before: &[Pair], after: &[Pair], slot: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+    after
+        .iter()
+        .map(|p| p[0])
+        .filter(|&item| !before.iter().any(|b| b[0] == item))
+        .filter(|&item| slot(item).is_some_and(|s| clothes::FULL_NAKED_STRIP.contains(&s)))
         .collect()
 }
 
@@ -408,6 +433,11 @@ fn merge(
         );
     }
     if steps.is_empty() {
+        if let Some(m) = hair_makeup::mask_and_hair(&current) {
+            if MASK_LOGS.fetch_add(1, Ordering::Relaxed) < 200 {
+                tracing::info!("vi_body [mask]: req={id:#x} {origin:?} asks {m}, left as it is");
+            }
+        }
         return None;
     }
     let Some((add, remove)) = delta(&current, &steps, hair_makeup::item_def_slot_pub) else {
@@ -418,6 +448,10 @@ fn merge(
         }
         return None;
     };
+    let mask = hair_makeup::mask_and_hair(&current).filter(|_| MASK_LOGS.fetch_add(1, Ordering::Relaxed) < 200);
+    if let Some(m) = &mask {
+        tracing::info!("vi_body [mask]: req={id:#x} {origin:?} asks {m} add={add:08x?} remove={remove:08x?}");
+    }
     let put: extern "win64" fn(*const Pair, u32, u32, u32) -> u8 =
         unsafe { std::mem::transmute(b + clothes::RVA_REQ_ADD) };
     let take: extern "win64" fn(u32, u32) -> u8 =
@@ -434,6 +468,22 @@ fn merge(
             |it| take(it, id) != 0,
         )
     });
+    if mask.is_some() {
+        let after = locked(b, || snapshot(b, id, destination)).unwrap_or_default();
+        let after: Vec<_> = after
+            .iter()
+            .map(|&[item, variant]| WornPiece {
+                item,
+                variant,
+                slot: hair_makeup::item_def_slot_pub(item).unwrap_or(0),
+            })
+            .collect();
+        let left = hair_makeup::mask_and_hair(&after);
+        tracing::info!(
+            "vi_body [mask]: req={id:#x} edited={applied} {}",
+            left.as_deref().unwrap_or("the mask is gone from the request")
+        );
+    }
     if !applied && seq < 180 {
         tracing::warn!(
             "vi_body [live_preview]: request changed or native edit rejected for {:?}",
@@ -480,6 +530,14 @@ mod tests {
     use super::*;
     use body_details::SLOT_HEADS;
     use std::cell::RefCell;
+
+    #[test]
+    fn only_clothes_the_fill_added_are_new() {
+        let slot = |i: u32| Some([0x70D4_BE6A, 0x1D4C_528A, 0x864B_03AE][i as usize % 3]);
+        // 0 a hoodie, 1 trousers, 2 hair; 3 a hoodie that was on before.
+        assert_eq!(new_clothes(&[[3, 1]], &[[3, 1], [0, 1], [1, 1], [2, 1]], slot), [0, 1]);
+        assert!(new_clothes(&[[0, 1]], &[[0, 2]], slot).is_empty());
+    }
 
     #[test]
     fn player_restore_preserves_clothing_and_grooming_and_manual_skin() {

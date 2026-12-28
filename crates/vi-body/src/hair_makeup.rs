@@ -131,6 +131,8 @@ const EXCLUDED_FLAG_VALUES: &[u32] = &[
 
 // Verified grooming, makeup, lip, brow, lash & nail slot hashes (`db_all.pkl` + `names.json`).
 const SLOT_HAIR: u32 = 0x864B_03AE;
+/// Novelty masks, and ski masks with bandanas and gaiters.
+const MASK_SLOTS: [u32; 2] = [0x7505_EF42, 0xBF71_8B3A];
 const SLOT_HAIRCOLOR: u32 = 0x83BC_550A;
 const SLOT_BEARD: u32 = 0x44D2_709F;
 const SLOT_BEARDCOLOR: u32 = 0x435C_1AA9;
@@ -2039,6 +2041,38 @@ fn update_wardrobe_guard_after_edit(
     }
 }
 
+fn has_mask(worn: &[WornPiece]) -> bool {
+    worn.iter().any(|p| MASK_SLOTS.contains(&p.slot) && p.item != 0)
+}
+
+/// The game takes earrings and piercings off for a mask that covers them. They come back with the
+/// next look without the mask.
+fn is_left_out_for_mask(slot: u32, worn: &[WornPiece]) -> bool {
+    PIERCING_SLOTS.contains(&slot) && has_mask(worn) && !worn.iter().any(|p| p.slot == slot && p.item != 0)
+}
+
+/// Under a mask the game gives the same hairstyle another form, flat enough for it. That is not a
+/// lost hairstyle: putting the usual form back would fight the mask.
+fn is_hair_under_mask(piece: &WornPiece, worn: &[WornPiece]) -> bool {
+    piece.slot == SLOT_HAIR
+        && !matches!(piece.variant, 0 | BASE_VARIANT)
+        && has_mask(worn)
+}
+
+/// For the log while a mask is involved: the masks and the hair, as `item:variant`.
+pub(crate) fn mask_and_hair(worn: &[WornPiece]) -> Option<String> {
+    let list = |slots: &[u32]| {
+        let all: Vec<_> = worn
+            .iter()
+            .filter(|p| slots.contains(&p.slot) && p.item != 0)
+            .map(|p| format!("{:08x}:{:08x}", p.item, p.variant))
+            .collect();
+        all.join(", ")
+    };
+    let masks = list(&MASK_SLOTS);
+    (!masks.is_empty()).then(|| format!("mask [{masks}] hair [{}]", list(&[SLOT_HAIR])))
+}
+
 fn build_wardrobe_groom_restore_steps_inner(
     protected: &HashMap<u32, (u32, u32)>,
     cur_worn: &[WornPiece],
@@ -2067,11 +2101,17 @@ fn build_wardrobe_groom_restore_steps_inner(
             }
             continue;
         }
+        if is_left_out_for_mask(sl, cur_worn) {
+            continue;
+        }
         let v = if want_var != 0 { want_var } else { BASE_VARIANT };
         let already = cur_worn.iter().any(|p| {
             p.slot == sl
                 && p.item == want_item
-                && (p.variant == v || p.variant == 0 || v == BASE_VARIANT)
+                && (p.variant == v
+                    || p.variant == 0
+                    || v == BASE_VARIANT
+                    || is_hair_under_mask(p, cur_worn))
         });
         if already || !item_exists_fn(want_item) {
             continue;
@@ -2243,6 +2283,35 @@ fn load_hair_plan(
 #[cfg(test)]
 mod load_tests {
     use super::*;
+
+    #[test]
+    fn hair_keeps_the_form_the_game_gives_it_under_a_mask() {
+        let tied = HashMap::from([(SLOT_HAIR, (7, 2))]);
+        let worn = |variant, mask| {
+            vec![
+                WornPiece { item: 7, variant, slot: SLOT_HAIR },
+                WornPiece { item: mask, variant: 1, slot: MASK_SLOTS[1] },
+            ]
+        };
+        let steps = |w: &[WornPiece]| build_wardrobe_groom_restore_steps_inner(&tied, w, |_| true, |_| true).len();
+        assert_eq!(steps(&worn(3, 9)), 0);
+        // Without a mask, or with the hair in its plain form, the chosen form comes back.
+        assert_eq!(steps(&worn(3, 0)), 1);
+        assert_eq!(steps(&worn(BASE_VARIANT, 9)), 1);
+        assert_eq!(mask_and_hair(&worn(3, 9)).unwrap(), "mask [00000009:00000001] hair [00000007:00000003]");
+        assert_eq!(mask_and_hair(&worn(3, 0)), None);
+    }
+
+    #[test]
+    fn earrings_the_game_took_off_for_a_mask_stay_off_until_it_is_gone() {
+        let hoops = HashMap::from([(SLOT_PIERCING_COMBO, (5, 1))]);
+        let hair = WornPiece { item: 7, variant: 1, slot: SLOT_HAIR };
+        let steps = |w: &[WornPiece]| build_wardrobe_groom_restore_steps_inner(&hoops, w, |_| true, |_| true).len();
+        for slot in MASK_SLOTS {
+            assert_eq!(steps(&[hair, WornPiece { item: 9, variant: 1, slot }]), 0);
+        }
+        assert_eq!(steps(&[hair]), 1);
+    }
 
     #[test]
     fn missing_or_invalid_hair_leaves_the_load_alone() {
