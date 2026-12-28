@@ -11,8 +11,9 @@ use super::*;
 use crate::hair_makeup::item_def_slot_pub;
 use crate::wardrobe_naked::{self as clothes, FULL_NAKED_STRIP, WornPiece, is_mask_slot};
 
-/// `*(this)`: the shops' lists. Roots `+0x10` (count `+0x18`); a node has its hash `+0`, children `+0x18` (count
-/// `+0x20`) and items `+0x28` (count `+0x30`, 0x18 bytes each, the item first).
+/// `*(this)`: the shops' lists. Roots `+0x10` (count `+0x18`), one after the other in 0x28 bytes each: hash `+0`,
+/// pointers to the children `+8` (count `+0x10`). A node below has its hash `+0`, children `+0x18` (count `+0x20`) and
+/// items `+0x28` (count `+0x30`, 0x18 bytes each, the item first).
 const RVA_CATALOGS: usize = 0x0ABB_8E50;
 /// `*(this)`: what the game knows about items. Names `+0x110`, count `+0x118`, 0x30 bytes each, sorted by item.
 const RVA_ITEMS: usize = 0x0ABB_75A0;
@@ -32,6 +33,9 @@ const LABEL_NAME: u32 = 0x7318_6832;
 pub(super) const LUCIA: u32 = 0xD058_819F;
 pub(super) const JASON: u32 = 0x072B_3FF4;
 
+/// The group of the ten saved outfits. The menu lists them itself, from the save.
+const NODE_SAVED: u32 = 0xC2C6_A68B;
+
 /// The category of masks.
 pub(super) const CAT_MASKS: u32 = 0x50F1_78C2;
 
@@ -50,13 +54,13 @@ pub(super) const SAVED_SLOTS: [(u32, u32); 10] = [
 ];
 /// The slots that the More Saved Outfits mod adds, after the ten.
 const MORE_SLOTS: u32 = 0x5AFE_0000;
-/// The wardrobe's rows of one outfit each.
-pub(super) const ROW_SLOTS: [(u32, &str); 5] = [
-    (0x41E5_E6B6, "Workout Wear"),
-    (0x44A7_2B72, "Swimwear"),
-    (0xE2C1_76D8, "Bathrobe"),
-    (0x89DB_5AEC, "Underwear"),
-    (0x1116_FCCB, "Nightwear"),
+/// The wardrobe's rows of one outfit each: the slot, the wardrobe's item for it, and the name.
+pub(super) const ROW_SLOTS: [(u32, u32, &str); 5] = [
+    (0x41E5_E6B6, 0x5A9A_00A4, "Workout Wear"),
+    (0x44A7_2B72, 0x84E5_08BA, "Swimwear"),
+    (0xE2C1_76D8, 0xE3C0_7CEB, "Bathrobe"),
+    (0x89DB_5AEC, 0x7332_AB2E, "Underwear"),
+    (0x1116_FCCB, 0x6575_0FB3, "Nightwear"),
 ];
 
 /// `n` numbers or records in one read. `None` if they are not all there.
@@ -84,14 +88,22 @@ pub(super) struct Category {
     pub(super) node: u32,
     pub(super) tab: usize,
     pub(super) name: String,
-    /// The kinds of clothes in it, for narrowing a long list.
+    /// The groups in it that have clothes, each with the groups it is in: `Denim>Default`.
     pub(super) kinds: Vec<String>,
+    /// It lists ready-made outfits, not clothes.
+    pub(super) outfits: bool,
 }
+
+/// Between a group and the group inside it.
+const INSIDE: &str = ">";
 
 /// The wardrobe's list of clothes for one lead.
 #[derive(Default)]
 pub(super) struct Catalogue {
+    /// The first one is always that of the outfits.
     pub(super) tabs: Vec<(u32, String)>,
+    /// What the tab of the outfits lists beside its groups: ready-made outfits, and the items of [`ROW_SLOTS`].
+    pub(super) front: Vec<u32>,
     pub(super) categories: Vec<Category>,
     /// Item to its category and kind (0: none), and all of them in the wardrobe's order.
     pub(super) place: HashMap<u32, (u16, u16)>,
@@ -114,8 +126,9 @@ fn node(at: usize) -> Option<Node> {
     Some(Node { hash, children, items })
 }
 
-/// What the wardrobe itself puts on a tab or category, for when its text is not loaded.
+/// What the wardrobe itself puts on a tab, for when its text is not loaded.
 const KNOWN_NAMES: &[(u32, &str)] = &[
+    (NODE_OUTFITS, "Outfits"),
     (NODE_TOPS, "Tops"),
     (0x9429_D50A, "Bottoms"),
     (NODE_ONE_PIECES, "One Pieces"),
@@ -123,10 +136,27 @@ const KNOWN_NAMES: &[(u32, &str)] = &[
     (NODE_ACCESSORIES, "Accessories"),
 ];
 
-fn name_of_node(hash: u32, text: &impl Fn(u32) -> Option<String>) -> String {
-    text(hash)
-        .or_else(|| KNOWN_NAMES.iter().find(|(h, _)| *h == hash).map(|(_, n)| (*n).to_owned()))
-        .unwrap_or_else(|| "Other".to_owned())
+/// Where the names of tabs and groups come from.
+struct Words<'a> {
+    text: &'a dyn Fn(u32) -> Option<String>,
+    /// What an item is called, without its colour.
+    product: &'a dyn Fn(u32) -> Option<String>,
+}
+
+impl Words<'_> {
+    /// A group without a text is called by the first thing in it.
+    fn of(&self, n: &Node) -> String {
+        (self.text)(n.hash)
+            .or_else(|| KNOWN_NAMES.iter().find(|(h, _)| *h == n.hash).map(|(_, n)| (*n).to_owned()))
+            .or_else(|| first_item(n, 0).and_then(self.product))
+            .unwrap_or_else(|| "More".to_owned())
+            .replace(INSIDE, " ")
+    }
+}
+
+fn first_item(n: &Node, depth: u8) -> Option<u32> {
+    let deeper = || n.children.iter().filter_map(|&c| node(c)).find_map(|c| first_item(&c, depth + 1));
+    n.items.first().copied().or_else(|| if depth < 5 { deeper() } else { None })
 }
 
 /// A text of the game without its formatting.
@@ -150,62 +180,71 @@ pub(super) fn text(hash: u32) -> Option<String> {
 }
 
 impl Catalogue {
-    pub(super) fn read(male: bool) -> Option<Self> {
+    pub(super) fn read(male: bool, names: Option<&Names>) -> Option<Self> {
         let all = read_safe::<usize>(base() + RVA_CATALOGS).filter(|&p| base() != 0 && is_valid_ptr(p))?;
-        Self::read_at(all, male, &text)
+        let product = |item: u32| names.and_then(|n| n.product(item, &text));
+        Self::read_at(all, male, &Words { text: &text, product: &product })
     }
 
     /// `all`: the object with the roots.
-    fn read_at(all: usize, male: bool, text: &impl Fn(u32) -> Option<String>) -> Option<Self> {
+    fn read_at(all: usize, male: bool, words: &Words) -> Option<Self> {
         let want = if male { CAT_WARDROBE_JASON } else { CAT_WARDROBE_LUCIA };
-        let roots = read_many::<usize>(read_safe::<usize>(all + 0x10)?, read_safe::<u16>(all + 0x18)? as usize)?;
-        let root = roots.into_iter().find(|&r| read_safe::<u32>(r) == Some(want)).and_then(node)?;
-        let wardrobe = root.children.into_iter().find(|&c| read_safe::<u32>(c) == Some(NODE_WARDROBE)).and_then(node)?;
-        let mut out = Self::default();
+        let roots = read_many::<[u64; 5]>(read_safe::<usize>(all + 0x10)?, read_safe::<u16>(all + 0x18)? as usize)?;
+        let root = roots.into_iter().find(|r| r[0] as u32 == want)?;
+        let pages = read_many::<usize>(root[1] as usize, root[2] as u16 as usize)?;
+        let wardrobe = pages.into_iter().find(|&c| read_safe::<u32>(c) == Some(NODE_WARDROBE)).and_then(node)?;
+        let mut out = Self { tabs: vec![(NODE_OUTFITS, "Outfits".to_owned())], ..Self::default() };
         for tab in wardrobe.children.into_iter().filter_map(node) {
-            // The menu has its own page for outfits, and our own tabs have no clothes.
-            if tab.hash == NODE_OUTFITS || tab.hash >> 16 == 0xBEBE {
+            // Our own tabs have no clothes.
+            if tab.hash >> 16 == 0xBEBE {
                 continue;
             }
-            let at = out.tabs.len();
-            for category in tab.children.into_iter().filter_map(node).filter(|c| c.hash >> 16 != 0xBEBE) {
-                out.add(at, category, text);
+            let name = words.of(&tab);
+            let is_outfits = tab.hash == NODE_OUTFITS;
+            let at = if is_outfits { 0 } else { out.tabs.len() };
+            if is_outfits {
+                out.tabs[0].1.clone_from(&name);
+                out.front = tab.items;
             }
-            if out.categories.last().is_some_and(|c| c.tab == at) {
-                out.tabs.push((tab.hash, name_of_node(tab.hash, text)));
+            let before = out.categories.len();
+            for category in tab.children.into_iter().filter_map(node).filter(|c| c.hash >> 16 != 0xBEBE && c.hash != NODE_SAVED) {
+                out.add(at, category, is_outfits, words);
+            }
+            if !is_outfits && out.categories.len() > before {
+                out.tabs.push((tab.hash, name));
             }
         }
         (!out.order.is_empty()).then_some(out)
     }
 
-    fn add(&mut self, tab: usize, from: Node, text: &impl Fn(u32) -> Option<String>) {
+    fn add(&mut self, tab: usize, from: Node, outfits: bool, words: &Words) {
         let at = self.categories.len() as u16;
-        let mut category = Category { node: from.hash, tab, name: name_of_node(from.hash, text), kinds: Vec::new() };
+        let mut category = Category { node: from.hash, tab, name: words.of(&from), kinds: Vec::new(), outfits };
         let before = self.order.len();
-        let mut put = |items: Vec<u32>, kind: u16| {
-            for item in items {
+        // The groups in the wardrobe's order, each with the way to it.
+        let mut open = vec![(from, String::new(), 0)];
+        while let Some((n, way, depth)) = open.pop() {
+            let kind = if way.is_empty() || n.items.is_empty() {
+                0
+            } else {
+                let known = category.kinds.iter().position(|k| *k == way);
+                known.unwrap_or_else(|| {
+                    category.kinds.push(way.clone());
+                    category.kinds.len() - 1
+                }) as u16
+                    + 1
+            };
+            for item in n.items {
                 if self.place.insert(item, (at, kind)).is_none() {
                     self.order.push(item);
                 }
             }
-        };
-        put(from.items, 0);
-        for child in from.children.into_iter().filter_map(node) {
-            let name = name_of_node(child.hash, text);
-            let kind = match category.kinds.iter().position(|k| *k == name) {
-                Some(k) => k,
-                None => {
-                    category.kinds.push(name);
-                    category.kinds.len() - 1
-                }
-            };
-            // Whatever is deeper belongs to the same kind.
-            let mut open = vec![(child, 0)];
-            while let Some((n, depth)) = open.pop() {
-                put(n.items, kind as u16 + 1);
-                if depth < 4 {
-                    open.extend(n.children.into_iter().rev().filter_map(node).map(|c| (c, depth + 1)));
-                }
+            if depth < 5 {
+                let inside = |c: Node| {
+                    let name = words.of(&c);
+                    (c, if way.is_empty() { name } else { format!("{way}{INSIDE}{name}") }, depth + 1)
+                };
+                open.extend(n.children.into_iter().rev().filter_map(node).map(inside));
             }
         }
         if self.order.len() > before {
@@ -265,6 +304,11 @@ impl Names {
         }
     }
 
+    /// What it is, without its colour.
+    fn product(&self, item: u32, text: &impl Fn(u32) -> Option<String>) -> Option<String> {
+        self.labels(item).and_then(|[product, _]| text(product))
+    }
+
     pub(super) fn name(&self, item: u32, text: &impl Fn(u32) -> Option<String>) -> Option<String> {
         let [product, colour] = self.labels(item)?;
         match (text(product), text(colour)) {
@@ -298,6 +342,17 @@ pub(super) fn is_clothes(slot: u32) -> bool {
 
 pub(super) fn is_clothes_item(item: u32) -> bool {
     item_def_slot_pub(item).is_some_and(is_clothes)
+}
+
+/// The clothes of a ready-made outfit. `None` if the game has none under this name.
+pub(super) fn kit_look(outfit: u32) -> Option<Look> {
+    let mut out = Look::default();
+    for (item, variant, _) in crate::hair_makeup::outfit_children(outfit)?.into_iter().filter(|(_, _, slot)| is_clothes(*slot)) {
+        if !out.has(item) {
+            out.0.push(Piece { item, variant: clothes::swatch(variant) });
+        }
+    }
+    (!out.0.is_empty()).then_some(out)
 }
 
 /// What of the worn pieces are clothes.
@@ -405,12 +460,17 @@ pub(super) mod tests {
     pub(in super::super) const JACKETS: u32 = 0x9EC1_A181;
     const SHIRTS: u32 = 0x44FF_F8CC;
 
+    const STORY: u32 = 0x3481_0FFC;
+    const WORDS: Words = Words { text: &word, product: &|i| if i == 103 { word(10) } else { None } };
+
     pub(in super::super) fn word(h: u32) -> Option<String> {
         Some(
             match h {
                 JACKETS => "Jackets",
                 SHIRTS => "T-Shirts",
                 CAT_MASKS => "Masks",
+                STORY => "Story",
+                20 => "Everyday Sets",
                 1 => "Denim",
                 2 => "Leather",
                 10 => "Biker Jacket",
@@ -432,37 +492,42 @@ pub(super) mod tests {
         let tops = h.node(NODE_TOPS, vec![jackets, shirts, empty], &[]);
         let masks = h.node(CAT_MASKS, vec![], &[300]);
         let accessories = h.node(NODE_ACCESSORIES, vec![masks], &[]);
-        let outfits = h.node(NODE_OUTFITS, vec![], &[900]);
+        let saved = h.node(NODE_SAVED, vec![], &[902]);
+        let (sets, looks) = (h.node(20, vec![], &[911]), h.node(21, vec![], &[912, 913]));
+        let story = h.node(STORY, vec![sets, looks], &[]);
+        let outfits = h.node(NODE_OUTFITS, vec![saved, story], &[910, 0x84E5_08BA]);
         let ours = h.node(TXT_TAB_BODY, vec![], &[901]);
         let none = h.node(0x9429_D50A, vec![], &[]);
         let page = h.node(NODE_WARDROBE, vec![outfits, tops, none, accessories, ours], &[]);
-        let lucia = h.node(CAT_WARDROBE_LUCIA, vec![page], &[]);
-        let shop = h.node(0x9D28_EA9C, vec![], &[]);
-        let roots = h.put(vec![shop, lucia]);
+        let pages = h.put(vec![page]);
+        // Unlike the nodes below, the roots lie one after the other.
+        let roots = h.put([[0x9D28_EA9C, 0, 0, 0, 0], [CAT_WARDROBE_LUCIA as u64, pages, 1 | 1 << 16, 0, 0]].concat());
         let all = h.put(vec![0, 0, roots, 2]);
-        assert!(Catalogue::read_at(all as usize, true, &word).is_none(), "Jason has no list here");
-        Catalogue::read_at(all as usize, false, &word).unwrap()
+        assert!(Catalogue::read_at(all as usize, true, &WORDS).is_none(), "Jason has no list here");
+        Catalogue::read_at(all as usize, false, &WORDS).unwrap()
     }
 
     #[test]
     fn the_wardrobe_is_read_in_its_order() {
         let mut h = Heap::default();
         let c = wardrobe(&mut h);
-        assert_eq!(c.tabs.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["Tops", "Accessories"]);
-        let categories: Vec<_> = c.categories.iter().map(|c| (c.name.as_str(), c.tab, c.kinds.len())).collect();
-        assert_eq!(categories, [("Jackets", 0, 2), ("T-Shirts", 0, 0), ("Masks", 1, 0)]);
-        assert_eq!(c.order, [100, 101, 102, 103, 104, 105, 200, 201, 300]);
-        assert_eq!((c.place[&100], c.place[&103], c.place[&104], c.place[&105]), ((0, 0), (0, 1), (0, 2), (0, 1)));
-        assert_eq!(c.category_of(900), None);
+        assert_eq!(c.tabs.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["Outfits", "Tops", "Accessories"]);
+        let categories: Vec<_> = c.categories.iter().map(|c| (c.name.as_str(), c.tab, c.outfits)).collect();
+        assert_eq!(categories, [("Story", 0, true), ("Jackets", 1, false), ("T-Shirts", 1, false), ("Masks", 2, false)]);
+        assert_eq!(c.categories[0].kinds, ["Everyday Sets", "More"]);
+        assert_eq!(c.categories[1].kinds, ["Denim", "Denim>Biker Jacket", "Leather"], "a group without a text has its first piece's");
+        assert_eq!((c.front.as_slice(), c.order.as_slice()), (&[910, 0x84E5_08BA][..], &[911, 912, 913, 100, 101, 102, 103, 104, 105, 200, 201, 300][..]));
+        assert_eq!((c.place[&100], c.place[&103], c.place[&104], c.place[&105]), ((1, 0), (1, 2), (1, 3), (1, 1)));
+        assert_eq!((c.category_of(900), c.category_of(902)), (None, None));
         assert!(c.is_mask(300) && !c.is_mask(200));
     }
 
     #[test]
     fn a_list_that_is_gone_gives_nothing() {
-        assert!(Catalogue::read_at(0x10, false, &word).is_none());
+        assert!(Catalogue::read_at(0x10, false, &WORDS).is_none());
         let mut h = Heap::default();
         let all = h.put(vec![0, 0, 0x7FFF_0000_0000, 3]);
-        assert!(Catalogue::read_at(all as usize, false, &word).is_none());
+        assert!(Catalogue::read_at(all as usize, false, &WORDS).is_none());
         assert_eq!(read_many::<u32>(0x7FFF_0000_0000, 4), None);
     }
 

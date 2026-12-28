@@ -2629,6 +2629,28 @@ pub(crate) fn preview_steps(slot: CharacterSlot, current: &[WornPiece]) -> Vec<S
     cached_steps(&cache, slot, &mix, current)
 }
 
+/// Whether the game gave the lead back their own head in place of the chosen one. It does so whenever it dresses them
+/// in the look it stores itself, as when they dress or undress at a wardrobe, or shower.
+pub(crate) fn has_lost_face(slot: CharacterSlot, worn: &[WornPiece]) -> bool {
+    let key = persisted_mix(slot).face_key;
+    let head = PREVIEW_PLANS.try_lock().ok().and_then(|cache| chosen_head(&cache, slot, key));
+    let Some(head) = head.filter(|h| is_other_head(*h, worn)) else { return false };
+    let mut wanted = vec![(head, 0, SLOT_HEADS)];
+    crate::outfitters::keep_hidden(slot, worn, &mut wanted);
+    !wanted.is_empty()
+}
+
+fn chosen_head(cache: &PreviewPlans, slot: CharacterSlot, key: u64) -> Option<u32> {
+    let (of, plan) = cache.get(&(slot_idx(slot), MixChannel::Face))?;
+    let head = plan.pieces.iter().find(|p| p.2 == SLOT_HEADS)?.0;
+    (key != 0 && *of == key).then_some(head)
+}
+
+fn is_other_head(head: u32, worn: &[WornPiece]) -> bool {
+    let mut heads = worn.iter().filter(|w| w.slot == SLOT_HEADS && w.item != 0).peekable();
+    heads.peek().is_some() && heads.all(|w| w.item != head)
+}
+
 fn cached_steps(cache: &PreviewPlans, slot: CharacterSlot, mix: &PersistedCharMix, current: &[WornPiece]) -> Vec<Step> {
     let mut pieces = Vec::new();
     let mut clear = Vec::new();
@@ -2902,6 +2924,7 @@ pub fn tick_pending_live_apply(target_ped: usize, now_ms: u64) -> bool {
 /// Ensures any persisted `Character Face` / `Character Hair` / `Character Body` mix for `slot`
 /// is streamed and worn on `ped` (called on the script thread after save reload, Wardrobe exit,
 /// or Wardrobe outfit switch, strictly gated on `should_allow_body_slot_persist`).
+/// `face_only`: nothing but the face, for a lead without clothes, who may be in the shower.
 /// Returns `Ok(applied_count)` when settled or applied, `Err(())` when still streaming or busy.
 pub fn ensure_persisted_mix_on_ped(
     slot: CharacterSlot,
@@ -2909,9 +2932,10 @@ pub fn ensure_persisted_mix_on_ped(
     cur_worn: &[WornPiece],
     now_ms: u64,
     is_player: bool,
+    face_only: bool,
 ) -> Result<usize, ()> {
     let mix = persisted_mix(slot);
-    let restore_mask = if is_player {
+    let restore_mask = if is_player && !face_only {
         PENDING_STOCK_RESTORE[slot_idx(slot)].load(Ordering::Acquire)
     } else {
         0
@@ -2928,7 +2952,7 @@ pub fn ensure_persisted_mix_on_ped(
     let mut waiting_stream = false;
     let mut cleared_restore_bits = 0u8;
 
-    for ch in MixChannel::ALL {
+    for ch in MixChannel::ALL.into_iter().filter(|&ch| !face_only || ch == MixChannel::Face) {
         let key = mix.key_for(ch);
         let want_stock_restore = key == 0 && (restore_mask & ch_bit(ch)) != 0;
         if key == 0 && !want_stock_restore {
@@ -3331,6 +3355,11 @@ mod preview_tests {
             assert!(cached_steps(&cache, slot, &mix, &current).is_empty());
             mix.face_key = 0;
             assert!(cached_steps(&cache, slot, &mix, &current).is_empty());
+            // The game's own head is back.
+            assert_eq!((chosen_head(&cache, slot, key), chosen_head(&cache, slot, key + 1)), (Some(head), None));
+            assert!(is_other_head(head, &current) && !is_other_head(1, &current));
+            assert!(!is_other_head(head, &current[1..]), "nothing to go by without a head");
         }
+        assert_eq!(chosen_head(&cache, CharacterSlot::Lucia, 0), None);
     }
 }

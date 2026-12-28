@@ -3313,7 +3313,7 @@ fn outfit_children_rec(outfit_hash: u32, depth: usize, out: &mut Vec<(u32, u32, 
     }
 }
 
-fn outfit_children(outfit_hash: u32) -> Option<Vec<(u32, u32, u32)>> {
+pub(crate) fn outfit_children(outfit_hash: u32) -> Option<Vec<(u32, u32, u32)>> {
     let mut out = Vec::new();
     outfit_children_rec(outfit_hash, 0, &mut out);
     if out.is_empty() { None } else { Some(out) }

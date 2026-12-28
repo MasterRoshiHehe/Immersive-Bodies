@@ -119,6 +119,12 @@ fn record_clothed_outfit_for_shower(slot: CharacterSlot, cur_worn: &[wardrobe_na
     }
 }
 
+/// Whether the chosen face may be put on now. A lead without clothes may be in the shower, where the game works on
+/// the look in steps: there only a face that is gone, once the game is done, and not over and over.
+fn may_put_face_on(bare: bool, lost: bool, tries: u8, since_native_ms: u64) -> bool {
+    !bare || (lost && tries < 5 && since_native_ms >= 1_000)
+}
+
 fn begin_shower_outfit_guard(slot: CharacterSlot) {
     if let Ok(mut g) = SHOWER_OUTFIT_GUARD.lock() {
         if g.slot == Some(slot) && !g.last_clothed.is_empty() {
@@ -309,6 +315,10 @@ struct AppliedPedState {
     persist_mods_initial_synced: bool,
     in_native_shower: bool,
     reload_settled_logged: bool,
+    /// How often the chosen face was put back since it was last in place.
+    face_tries: u8,
+    /// The game put its own stored look on. The hair, brows and make-up come back after the face.
+    look_was_reset: bool,
     /// Dynamic tan shown on this ped (`tan::dyn_bits`), u64::MAX before first sight.
     dyn_tan_bits: u64,
 }
@@ -973,6 +983,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 persist_mods_initial_synced: false,
                 in_native_shower: false,
                 reload_settled_logged: false,
+                face_tries: 0,
+                look_was_reset: false,
                 dyn_tan_bits: u64::MAX,
             });
             let mut next = prev_st;
@@ -1382,8 +1394,11 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                                         next.persist_mods_drift_sig = 0;
                                         next.persist_mods_retry_count = 0;
                                     }
+                                    // What came with the game's own head is no choice of the player.
                                     if is_player
                                         && !clothing_changed
+                                        && !next.look_was_reset
+                                        && !char_mix::has_lost_face(slot, &cur_worn)
                                         && now.saturating_sub(next.last_groom_sync_ms) >= 600
                                     {
                                         let _ = hair_makeup::adopt_native_freeroam_changes(
@@ -1625,7 +1640,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     && (now.saturating_sub(next.last_mix_sync_ms) >= 650
                         || (last_native_req > next.last_mix_sync_ms && native_req_settled));
                 if allow_bg_persist
-                    && !currently_in_native_shower
+                    && (is_player || !currently_in_native_shower)
                     && state::is_enabled()
                     && !on_body_tab
                     && !cur_in_salon
@@ -1644,19 +1659,44 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         && !mix_worn.is_empty()
                         && !underwear::bare_by_choice(slot, &mix_worn)
                         && !wardrobe_naked::has_any_garment_piece(&mix_worn);
-                    if mix_in_shower {
-                        if !next.in_native_shower {
-                            begin_shower_outfit_guard(slot);
-                        }
+                    if mix_in_shower && !next.in_native_shower {
+                        begin_shower_outfit_guard(slot);
                         next.in_native_shower = true;
+                    }
+                    // Without clothes this is a shower, or the player undressed at a wardrobe. Either way the game
+                    // may have put its own stored look on, with the lead's own head.
+                    let bare = mix_in_shower || currently_in_native_shower;
+                    let lost = is_player && char_mix::has_lost_face(slot, &mix_worn);
+                    if !lost && !next.look_was_reset {
+                        next.face_tries = 0;
+                    }
+                    let since_native = now.saturating_sub(last_native_req);
+                    if is_player && !lost && next.look_was_reset {
+                        next.look_was_reset = false;
+                        next.last_mix_sync_ms = now;
+                        let steps =
+                            hair_makeup::build_persistent_body_mods_restore_steps(slot, &mix_worn, cur_in_clothing_store, false, true);
+                        if !steps.is_empty() {
+                            let done = wardrobe_naked::apply_pieces_locked(row.ped, &steps);
+                            next.face_tries = next.face_tries.saturating_add(1);
+                            next.look_was_reset = done.is_err() && next.face_tries < 10;
+                            next.last_composer_submit_ms = now;
+                            tracing::info!("vi_body [char_mix/persist]: hair and make-up back on {} after the face, {} steps, {done:?}", slot.display_name(), steps.len());
+                        }
+                    } else if !may_put_face_on(bare, lost, next.face_tries, since_native) {
+                        next.last_mix_sync_ms = now;
                     } else {
                         match char_mix::ensure_persisted_mix_on_ped(
-                            slot, row.ped, &mix_worn, now, is_player,
+                            slot, row.ped, &mix_worn, now, is_player, bare,
                         ) {
                             Ok(applied) => {
                                 next.last_mix_sync_ms = now;
                                 if applied > 0 {
                                     next.last_composer_submit_ms = now;
+                                    if lost {
+                                        next.face_tries = next.face_tries.saturating_add(1);
+                                        next.look_was_reset = true;
+                                    }
                                 }
                             }
                             Err(()) => {
@@ -1777,8 +1817,19 @@ mod tests {
             persist_mods_initial_synced: false,
             in_native_shower: false,
             reload_settled_logged: false,
+            face_tries: 0,
+            look_was_reset: false,
             dyn_tan_bits: u64::MAX,
         }
+    }
+
+    #[test]
+    fn a_lead_without_clothes_gets_only_a_lost_face_back() {
+        assert!(may_put_face_on(false, false, 9, 0), "dressed: as always");
+        assert!(may_put_face_on(true, true, 0, 1_000));
+        assert!(!may_put_face_on(true, false, 0, 5_000), "the face is there");
+        assert!(!may_put_face_on(true, true, 0, 900), "the game is still at it");
+        assert!(!may_put_face_on(true, true, 5, 5_000));
     }
 
     #[test]
