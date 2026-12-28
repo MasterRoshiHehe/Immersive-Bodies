@@ -36,6 +36,31 @@ const RVA_REQUEST_LOOK_ASYNC: usize = 0x007A_0F90;
 const ENTRY_REQUEST_LOOK_ASYNC: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
 ];
+// Letting go of what `REQUEST_LOOK_ASYNC` holds: `(record)`, the handle is the record's first `u16`. And the handle
+// the game has for a request, 0 for none: the same arguments as the request, without the record.
+const RVA_RELEASE_LOOK: usize = 0x052D_56F0;
+const ENTRY_RELEASE_LOOK: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x01, 0xA9, 0xFF, 0x3F, 0x00, 0x00, 0x75];
+const RVA_FIND_LOOK: usize = 0x0236_4A50;
+const ENTRY_FIND_LOOK: &[u8] = &[
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58, 0x89, 0xD3, 0x8B, 0x11, 0x89, 0xD0, 0xF7, 0xD0,
+];
+const LOOK_HANDLE: u16 = 0x3FFF;
+// Every frame the game lists the models it has looks loaded for. The list has room for 300 and is not checked: number
+// 301 lands on the pointer behind it and the game crashes (2026-12-25, after browsing 298 faces). The count is of the
+// last frame.
+const RVA_LIST_LOADED: usize = 0x0555_BF10;
+const ENTRY_LIST_LOADED: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE, 0xC7, 0x05,
+    0x71, 0xE6, 0xFB, 0x01,
+];
+const RVA_LOADED_COUNT: usize = 0x0751_A59C;
+/// From here on nothing is loaded ahead, and from the second on nothing at all. The rest is the game's own.
+const LOADED_NO_PREFETCH: u32 = 200;
+const LOADED_FULL: u32 = 260;
+/// How many looks stay loaded for us: what is worn, and those last used.
+const KEEP_LOOKS: usize = 40;
+/// The same once the list is filling up.
+const KEEP_LOOKS_TIGHT: usize = 12;
 const RVA_CLOTH_LOCK: usize = 0x0789_5AB8;
 const RVA_REQ_ALLOC: usize = 0x01AD_8D40;
 pub(crate) const RVA_REQ_RELEASE: usize = 0x01AD_8A70;
@@ -222,6 +247,15 @@ struct StreamReq {
     look_bytes: [u8; 16],
 }
 
+/// A look the game keeps loaded because we asked: one record for the lead's model, one for the character's own.
+struct HeldLook {
+    target: u32,
+    key: u64,
+    look: u32,
+    /// Model and record, see `REQUEST_LOOK_ASYNC`. The records are never freed.
+    records: Vec<(u32, usize)>,
+}
+
 #[repr(C, align(16))]
 struct AlignedZero16([u8; 16]);
 
@@ -292,6 +326,10 @@ static PERSISTED: LazyLock<Mutex<[PersistedCharMix; 4]>> =
 static STREAM_QUEUE: LazyLock<Mutex<VecDeque<StreamReq>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 static STREAM_PENDING: AtomicBool = AtomicBool::new(false);
+/// The one used longest ago first.
+static HELD: Mutex<Vec<HeldLook>> = Mutex::new(Vec::new());
+/// Set by a save reload: let go of all of them.
+static RELEASE_ALL: AtomicBool = AtomicBool::new(false);
 /// Per `(target_model_num, src_key, look_idx)` streaming attempt tracker: `(last_req_ms, attempts)`.
 static STREAM_ATTEMPTS: LazyLock<Mutex<HashMap<(u32, u64, u32), (u64, u8)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1054,7 +1092,10 @@ pub fn on_save_reloaded() {
     if let Ok(mut q) = STREAM_QUEUE.lock() {
         q.clear();
     }
-    STREAM_PENDING.store(false, Ordering::Release);
+    // What is loaded for us goes too, on the game's own thread. What is worn is asked for again.
+    let any = !HELD.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    RELEASE_ALL.store(any, Ordering::Release);
+    STREAM_PENDING.store(any, Ordering::Release);
     LAST_MIX_APPLY_MS.store(0, Ordering::Release);
     for slot in CharacterSlot::ALL {
         clear_face_skin_match_atomics(slot);
@@ -1262,6 +1303,9 @@ fn queue_stream_look(
             }
         }
     }
+    if is_queued(src_key, look_idx) {
+        return true;
+    }
     let dedup_key = (target_model_num, src_key, look_idx);
     let allow = STREAM_ATTEMPTS
         .lock()
@@ -1295,6 +1339,70 @@ fn queue_stream_look(
         true
     } else {
         false
+    }
+}
+
+fn is_queued(key: u64, look: u32) -> bool {
+    STREAM_QUEUE.lock().is_ok_and(|q| q.iter().any(|r| r.src_key == key && r.look_idx == look))
+}
+
+/// Whether the game keeps `key` loaded for us. Counts as a use of it.
+fn use_held(key: u64) -> bool {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut used, mut rest): (Vec<_>, Vec<_>) = held.drain(..).partition(|h| h.key == key);
+    let any = !used.is_empty();
+    rest.append(&mut used);
+    *held = rest;
+    any
+}
+
+/// Takes out what is to be let go: the ones used longest ago, over `keep`, but nothing in `worn`.
+fn over_limit(held: &mut Vec<HeldLook>, keep: usize, worn: &[u64]) -> Vec<HeldLook> {
+    let mut over = held.len().saturating_sub(keep);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while over > 0 && i < held.len() {
+        if worn.contains(&held[i].key) {
+            i += 1;
+        } else {
+            out.push(held.remove(i));
+            over -= 1;
+        }
+    }
+    out
+}
+
+fn is_entry(rva: usize, entry: &[u8]) -> bool {
+    let b = base();
+    b != 0 && unsafe { std::slice::from_raw_parts((b + rva) as *const u8, entry.len()) } == entry
+}
+
+/// How many models the game has looks loaded for, see [`RVA_LIST_LOADED`]. `None` if this is not the game we know.
+fn loaded_count() -> Option<u32> {
+    static KNOWN: LazyLock<bool> = LazyLock::new(|| is_entry(RVA_LIST_LOADED, ENTRY_LIST_LOADED));
+    if base() == 0 || !*KNOWN {
+        return None;
+    }
+    unsafe { rd::<u32>(base() + RVA_LOADED_COUNT) }
+}
+
+/// Lets go of a look. On the game's main thread only. A handle the game no longer has for it is forgotten.
+fn release_look(held: &HeldLook) {
+    let b = base();
+    type Find = unsafe extern "win64" fn(*const u32, u8, *const u8, u32, u8, u8) -> u16;
+    type Release = unsafe extern "win64" fn(*mut u8);
+    unsafe {
+        let find: Find = std::mem::transmute(b + RVA_FIND_LOOK);
+        let release: Release = std::mem::transmute(b + RVA_RELEASE_LOOK);
+        for &(model, record) in &held.records {
+            let handle = *(record as *const u16) & LOOK_HANDLE;
+            if handle != 0 && find(&model, 1, (record + 8) as *const u8, 0, 1, 1) & LOOK_HANDLE == handle {
+                release(record as *mut u8);
+            }
+        }
+    }
+    if let Ok(mut map) = STREAM_ATTEMPTS.lock() {
+        map.remove(&(held.target, held.key, held.look));
     }
 }
 
@@ -1366,6 +1474,19 @@ fn on_every_frame_stream_inner() {
             STREAM_PENDING.store(false, Ordering::Release);
         }
     }
+    let can_release = is_entry(RVA_RELEASE_LOOK, ENTRY_RELEASE_LOOK) && is_entry(RVA_FIND_LOOK, ENTRY_FIND_LOOK);
+    let worn: Vec<u64> = PERSISTED
+        .lock()
+        .map(|g| g.iter().flat_map(|m| MixChannel::ALL.map(|ch| m.key_for(ch))).filter(|&k| k != 0).collect())
+        .unwrap_or_default();
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if RELEASE_ALL.swap(false, Ordering::AcqRel) {
+        let all = std::mem::take(&mut *held);
+        if can_release {
+            all.iter().for_each(release_look);
+            tracing::info!("vi_body [char_mix]: let go of {} loaded looks for a save reload", all.len());
+        }
+    }
     if batch.is_empty() {
         return;
     }
@@ -1382,24 +1503,24 @@ fn on_every_frame_stream_inner() {
     );
     let req_fn: RequestLookAsync = unsafe { std::mem::transmute(b + RVA_REQUEST_LOOK_ASYNC) };
 
-    let issue_one = |model_num: u32, look_bytes: &[u8; 16]| {
-        if model_num == 0 || u32::from_le_bytes([look_bytes[0], look_bytes[1], look_bytes[2], look_bytes[3]]) == 0 {
-            return;
-        }
-        // Engine retains pointers to the `strModelRequest` record while streaming; deduplicated
-        // per `(target_model_num, src_key, look_idx)` so memory footprint stays tiny (<16 KB).
+    let new_record = |model_num: u32, look_bytes: &[u8; 16]| {
+        // Never freed, 64 bytes each: the game may still look at one while it loads.
         let out: &'static mut [u8; 0x40] = Box::leak(Box::new([0u8; 0x40]));
         out[4..8].copy_from_slice(&model_num.to_le_bytes());
         out[8..20].copy_from_slice(&look_bytes[..12]);
         out[0x12] = 1;
         out[0x15] = 1;
+        (model_num, out.as_mut_ptr() as usize)
+    };
+    // Asking again with a record that already has a handle leaves it as it is, or gives it a new one.
+    let issue_one = |model_num: u32, record: usize| {
         let zero: u32 = 0;
         let zeros16 = AlignedZero16([0u8; 16]);
         unsafe {
             req_fn(
-                out.as_mut_ptr(),
+                record as *mut u8,
                 &model_num,
-                out.as_ptr().add(8),
+                (record + 8) as *const u8,
                 &zero,
                 1,
                 1,
@@ -1409,18 +1530,49 @@ fn on_every_frame_stream_inner() {
         }
     };
 
+    let loaded = loaded_count();
+    // Without a way to let go, or to count, our own number is the limit.
+    let most = if can_release { usize::MAX } else { 3 * KEEP_LOOKS };
     for r in batch {
-        issue_one(r.target_model_num, &r.look_bytes);
-        if r.src_model_num != r.target_model_num {
-            issue_one(r.src_model_num, &r.look_bytes);
+        if r.look_bytes[..4] == [0; 4] {
+            continue;
         }
+        let same = |h: &HeldLook| h.target == r.target_model_num && h.key == r.src_key && h.look == r.look_idx;
+        let place = held.iter().position(same);
+        if place.is_none() && (loaded.is_some_and(|n| n >= LOADED_FULL) || held.len() >= most) {
+            tracing::warn!(
+                "vi_body [char_mix]: did not load key={:#018x}: the game has {loaded:?} characters loaded and room for 300, {} are ours",
+                r.src_key,
+                held.len()
+            );
+            continue;
+        }
+        let look = match place {
+            Some(i) => held.remove(i),
+            None => {
+                let mut records = vec![new_record(r.target_model_num, &r.look_bytes)];
+                if r.src_model_num != r.target_model_num {
+                    records.push(new_record(r.src_model_num, &r.look_bytes));
+                }
+                HeldLook { target: r.target_model_num, key: r.src_key, look: r.look_idx, records }
+            }
+        };
+        for &(model, record) in &look.records {
+            issue_one(model, record);
+        }
+        held.push(look);
         tracing::info!(
-            "vi_body [char_mix]: requested async stream key={:#018x} look={} onto target_model={} & src_model={}",
+            "vi_body [char_mix]: requested async stream key={:#018x} look={} onto target_model={} & src_model={} (the game has {loaded:?} characters loaded, {} are ours)",
             r.src_key,
             r.look_idx,
             r.target_model_num,
-            r.src_model_num
+            r.src_model_num,
+            held.len()
         );
+    }
+    if can_release {
+        let keep = if loaded.is_some_and(|n| n >= LOADED_NO_PREFETCH) { KEEP_LOOKS_TIGHT } else { KEEP_LOOKS };
+        over_limit(&mut held, keep, &worn).iter().for_each(release_look);
     }
 }
 
@@ -1976,7 +2128,8 @@ pub fn tick_prefetch(slot: CharacterSlot, focused_ch: Option<MixChannel>, now_ms
 
         // Queue at most 1 new uncached neighbor every 85ms (capped at 3 in-flight).
         let mut queue_cand = None;
-        if st.prefetch_inflight.len() < 3 && now_ms.saturating_sub(st.last_prefetch_ms) >= 85 {
+        let room = loaded_count().is_none_or(|n| n < LOADED_NO_PREFETCH);
+        if room && st.prefetch_inflight.len() < 3 && now_ms.saturating_sub(st.last_prefetch_ms) >= 85 {
             let roster = st.roster(slot.is_male());
             let len = roster.len();
             if len > 1 {
@@ -2207,7 +2360,17 @@ fn resolve_channel_pieces(
         }
     };
 
+    let held = use_held(effective_key);
     let parts = if !need_extract {
+        // Known from before but let go since: have it loaded again first, so that it stays while it is worn.
+        if !held && target_key != 0 {
+            if let (Some((src_num, rec)), Some(target_num)) = (rva::lookup_model(effective_key), target_lead_model_num(slot)) {
+                let filed = unsafe { rd::<u32>(rec + RECORD_WARDROBE_OFF) }.unwrap_or(0);
+                if queue_stream_look(target_num, effective_key, src_num, filed, 0, now_ms) {
+                    return Ok(None);
+                }
+            }
+        }
         cached.unwrap()
     } else {
         let Some((src_num, rec)) = rva::lookup_model(effective_key) else {
@@ -3026,6 +3189,27 @@ mod tests {
         assert!(!steps.iter().any(|s| s.item == 0x1111));
         assert!(!steps.iter().any(|s| s.item == 0x2222));
         assert!(steps.iter().any(|s| !s.add && s.item == 0x9999));
+    }
+
+    fn held(key: u64) -> HeldLook {
+        HeldLook { target: 4653, key, look: 0, records: Vec::new() }
+    }
+
+    #[test]
+    fn the_looks_used_longest_ago_are_let_go_but_never_a_worn_one() {
+        let keys = |v: &[HeldLook]| v.iter().map(|h| h.key).collect::<Vec<_>>();
+        let mut all: Vec<_> = (1..=6).map(held).collect();
+        assert!(over_limit(&mut all, 6, &[]).is_empty());
+        assert_eq!(keys(&over_limit(&mut all, 4, &[1, 3])), [2, 4]);
+        assert_eq!(keys(&all), [1, 3, 5, 6]);
+        assert!(over_limit(&mut all, 1, &[1, 3, 5, 6]).is_empty());
+        // Three hundred faces in a row never leave more than the limit and the worn ones.
+        let mut all = vec![held(9999)];
+        for key in 1..=300 {
+            all.push(held(key));
+            over_limit(&mut all, KEEP_LOOKS, &[9999]);
+            assert!(all.len() <= KEEP_LOOKS && all[0].key == 9999);
+        }
     }
 
     #[test]
