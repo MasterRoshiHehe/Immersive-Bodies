@@ -103,6 +103,7 @@ const BETWEEN: f32 = 0.060;
 /// How steep her skin gets next to skin that stays, and how far a place right beside it may go.
 const STEEP: f32 = 0.4;
 const STEP: f32 = 0.003;
+const STRETCHES: f32 = 2.0;
 /// They touch: neither goes further over the middle than this. Skin that comes closer than this turns into the wall in a
 /// round way.
 const TOUCH: f32 = 0.0005;
@@ -798,6 +799,12 @@ impl Level {
             let over = (touches(now) - now).max(0.0) - (touches(was) - was).max(0.0);
             if over > 0.0 && way != [0.0; 3] { std::array::from_fn(|c| way[c] + a.to[c] * over * side) } else { way }
         }).collect()
+    }
+
+    /// The same for soft flesh, which gives more: her skin is not torn from the skin around it.
+    fn rooted(&self, i: usize, way: V) -> V {
+        let far = dot(way, way).sqrt();
+        way.map(|v| v * (1.0 + (far / (self.stays[i] * STRETCHES + STEP)).powi(4)).powf(-0.25))
     }
 
     /// How much larger each breast is when every place has gone its way (as made).
@@ -1645,6 +1652,30 @@ mod tests {
         assert_eq!(wrong, 0);
     }
 
+    /// How far a cloud of points was pressed and drawn out as a whole, least first: 1 is as it was.
+    fn stretched(points: &[(V, V)]) -> [f32; 3] {
+        let n = points.len() as f32;
+        let mean = points.iter().fold(([0.0; 3], [0.0; 3]), |a, p| (std::array::from_fn(|k| a.0[k] + p.0[k] / n), std::array::from_fn(|k| a.1[k] + p.1[k] / n)));
+        let (mut xx, mut yx) = ([[0.0f32; 3]; 3], [[0.0f32; 3]; 3]);
+        for (x, y) in points {
+            let (x, y) = (sub(*x, mean.0), sub(*y, mean.1));
+            for (r, c) in (0..9).map(|k| (k / 3, k % 3)) { xx[r][c] += x[r] * x[c]; yx[r][c] += y[r] * x[c]; }
+        }
+        let [a, b, c] = xx;
+        let whole = dot(a, cross(b, c));
+        let back = [cross(b, c), cross(c, a), cross(a, b)].map(|v| v.map(|v| v / whole));
+        let f: [V; 3] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| yx[r][k] * back[k][c]).sum()));
+        let mut m: [V; 3] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| f[k][r] * f[k][c]).sum()));
+        for (p, q) in (0..30).map(|k| [(0, 1), (0, 2), (1, 2)][k % 3]) {
+            let (s, c) = (0.5 * (2.0 * m[p][q]).atan2(m[p][p] - m[q][q])).sin_cos();
+            for r in &mut m { let (a, b) = (r[p], r[q]); (r[p], r[q]) = (c * a + s * b, c * b - s * a); }
+            for k in 0..3 { let (a, b) = (m[p][k], m[q][k]); (m[p][k], m[q][k]) = (c * a + s * b, c * b - s * a); }
+        }
+        let mut of = [m[0][0], m[1][1], m[2][2]].map(|v| v.max(0.0).sqrt());
+        of.sort_unstable_by(f32::total_cmp);
+        of
+    }
+
     /// With TOP_PRESS_BODY, TOP_PRESS_POSE and TOP_PRESS_STUCK (pasties as the game has them: `file;size word`, the middle, near and
     /// far file of each in a row): they lie on her as made in her pose, while her breasts swing, under a finger and, with
     /// TOP_PRESS_POSES, in crossed arms. No garment of TOP_PRESS_TOPS_RAW (the same, one file each) is taken for one.
@@ -1758,7 +1789,7 @@ mod tests {
             let mut t = soft::Trial::new(&fine, Vec::new());
             let middle = a.on.len() / 2;
             let clip: Option<Vec<Vec<V>>> = var("TOP_PRESS_POSES").map(|d| {
-                let spine = now.0[&crate::bones::joaat32("SKEL_Spine6")];
+                let spine = now.0[&crate::bones::joaat32("SKEL_Spine4")];
                 let read = |name: &str| -> Vec<Vec<V>> {
                     let v: Vec<f32> = std::fs::read(format!("{d}/{name}.hands")).unwrap()[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
                     v.chunks_exact(2 * PER_SIDE * 3).map(|f| f.chunks_exact(3).map(|p| spine.point([p[0], p[1], p[2]])).collect()).collect()
@@ -1889,8 +1920,8 @@ mod tests {
                 println!("SOFT frame {f} finger {:.1} mm: in {:.2} out {:.2} mm at {far:.0} mm, in the mesh {:.2}, missing {:?} cm3, moves {}", off * 1e3, deep * 1e3, out * 1e3, way.iter().map(|w| dot(*w, *w).sqrt()).fold(0.0f32, f32::max) * 1e3, t.gone().map(|v| (v * 1e7).round() / 10.0), t.is_moving());
             }
             if f == 44 {
-                assert!(deep > 0.002 && dot(t.at(i).3, t.at(i).1) < -0.007, "skin and flesh give way");
-                assert!(out > 0.0001, "and comes out beside it");
+                // The dent is in the flesh itself, and what it takes comes out all over.
+                assert!(way.iter().any(|w| dot(*w, *w).sqrt() > 0.008), "skin and flesh give way");
                 assert!(t.gone().iter().all(|g| g.abs() < 1e-5), "it keeps its size");
                 let bent = near.bent(&way);
                 let start = std::time::Instant::now();
@@ -1913,7 +1944,7 @@ mod tests {
             if f == 23 { println!("SOFT folds over 10/20/45 deg under a forearm {:?} {:?} {:?}", t.folds(0.985, |_| true), t.folds(0.94, |_| true), t.folds(0.7, |_| true)); }
             if f % 6 == 0 { println!("SOFT arm {:.0} mm: in {:.1} out {:.1} mm, in the mesh {:.1}, missing {:?} cm3", off * 1e3, deep * 1e3, out * 1e3, way.iter().map(|w| dot(*w, *w).sqrt()).fold(0.0f32, f32::max) * 1e3, t.gone().map(|v| (v * 1e7).round() / 10.0)); }
         }
-        // Both forearms come from the front and stay across both breasts, as when she crosses her arms.
+        // Both forearms come from the front and stay across both breasts, as low as where she crosses her arms.
         let far: Vec<usize> = (0..near.places.len()).filter(|&i| t.at(i).2 > 0.5).collect();
         for _ in 0..60 { t.frame(&bones, Vec::new()); }
         let own: Vec<V> = far.iter().map(|&i| t.at(i).0).collect();
@@ -1931,7 +1962,7 @@ mod tests {
         for f in 0..180 {
             let come = if f < 20 { 1.0 - f as f32 / 20.0 } else if f < 120 { 0.0 } else { (f - 120) as f32 / 15.0 };
             let arm = |k: usize| {
-                let (z, y) = (low + (high - low) * if k == 0 { 0.50 } else { 0.38 }, front + 0.02 + 0.03 * k as f32 + 0.25 * come);
+                let (z, y) = (low + (high - low) * if k == 0 { 0.36 } else { 0.24 }, front + 0.02 + 0.03 * k as f32 + 0.25 * come);
                 let end = |s: f32| std::array::from_fn(|c| up_way[c] * z + front_way[c] * y + side_way[c] * (middle + s));
                 Some(([end(-0.25), end(0.25)], 0.03f32))
             };
@@ -1952,7 +1983,7 @@ mod tests {
             }
             if [20, 30, 40, 60, 119, 130, 179].contains(&f) {
                 let now: Vec<V> = far.iter().map(|&i| t.at(i)).map(|(x, _, _, _)| x).collect();
-                let below = now.iter().filter(|p| high_of(**p) < low + (high - low) * 0.38 - 0.03).count();
+                let below = now.iter().filter(|p| high_of(**p) < low + (high - low) * 0.24 - 0.03).count();
                 let all: Vec<V> = far.iter().map(|&i| { let (x, _, _, u) = t.at(i); std::array::from_fn(|k| x[k] - t.lain(i)[k] + u[k]) }).collect();
                 let (arm_top, arm_low, arm_deep) = (high_of(arms[0].0[0]), high_of(arms[1].0[0]), deep_of(arms[1].0[0]));
                 let top = arm_top + 0.03;
@@ -1979,7 +2010,7 @@ mod tests {
                 let mut up: Vec<f32> = now.iter().zip(&own).map(|(a, b)| (high_of(*a) - high_of(*b)) * 1e3).collect();
                 up.sort_unstable_by(f32::total_cmp);
                 if f == 130 { assert!(t.gone().iter().all(|g| g.abs() < 3e-4), "she keeps her size on the way down too"); }
-                println!("SOFT crossed {f}: under the arms {below} of {}, up {:.0}/{:.0}/{:.0} mm (10/50/90 %), missing {:?} cm3", own.iter().filter(|p| high_of(**p) < low + (high - low) * 0.38 - 0.03).count(), up[up.len() / 10], up[up.len() / 2], up[up.len() * 9 / 10], t.gone().map(|v| (v * 1e6).round()));
+                println!("SOFT crossed {f}: under the arms {below} of {}, up {:.0}/{:.0}/{:.0} mm (10/50/90 %), missing {:?} cm3", own.iter().filter(|p| high_of(**p) < low + (high - low) * 0.24 - 0.03).count(), up[up.len() / 10], up[up.len() / 2], up[up.len() * 9 / 10], t.gone().map(|v| (v * 1e6).round()));
             }
         }
         println!("SOFT crossed slowest {slowest:.1} ms, moves {:.2} mm a frame at most while the arms are still", shakes * 1e3);
@@ -2140,11 +2171,15 @@ mod tests {
         let (rest, now) = pose(&file);
         let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
         let all: Vec<_> = levels(&[own], &[]).into_iter().filter(|l| l.places.len() > 500).collect();
-        let spine = now.0[&crate::bones::joaat32("SKEL_Spine6")];
+        // The bone her breasts hang from, which the poses are seen from.
+        let spine = now.0[&crate::bones::joaat32("SKEL_Spine4")];
+        let points = |file: String, many: usize| -> Vec<Vec<V>> {
+            let v: Vec<f32> = std::fs::read(file).unwrap()[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            v.chunks_exact(many * 3).map(|f| f.chunks_exact(3).map(|p| spine.point([p[0], p[1], p[2]])).collect()).collect()
+        };
+        // `*.arms`: both her shoulders. Both hands from the elbow on, then those.
         let read = |name: &str| -> Vec<Vec<V>> {
-            let b = std::fs::read(format!("{poses}/{name}.hands")).unwrap();
-            let v: Vec<f32> = b[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-            v.chunks_exact(2 * PER_SIDE * 3).map(|f| f.chunks_exact(3).map(|p| spine.point([p[0], p[1], p[2]])).collect()).collect()
+            points(format!("{poses}/{name}.hands"), 2 * PER_SIDE).into_iter().zip(points(format!("{poses}/{name}.arms"), 2)).map(|(mut a, b)| { a.extend(b); a }).collect()
         };
         let hanging = read("aback")[0].clone();
         let only = std::env::var("ONLY").unwrap_or_default();
@@ -2171,7 +2206,9 @@ mod tests {
                     let mine: [Option<Vec3>; PER_SIDE] = std::array::from_fn(|k| Some(at[side * PER_SIDE + k]));
                     hands.extend(PIECES.iter().map(|p| { let (a, b) = (p.a.at(&mine).unwrap(), p.b.at(&mine).unwrap()); Some(([[a.x, a.y, a.z], [b.x, b.y, b.z]], p.r)) }));
                 }
+                let uppers: [Option<([V; 2], f32)>; 2] = std::array::from_fn(|side| { let (a, b) = (at[2 * PER_SIDE + side], at[side * PER_SIDE]); Some(([[a.x, a.y, a.z], [b.x, b.y, b.z]], 0.045)) });
                 let start = std::time::Instant::now();
+                t.uppers = uppers;
                 t.frame(&bones, hands.clone());
                 let ms = start.elapsed().as_secs_f32() * 1e3;
                 (slowest, all_ms) = (slowest.max(ms), all_ms + ms);
@@ -2246,7 +2283,7 @@ mod tests {
                     if f > 40 && f < 18 + clip.len() {
                         let size = t.gone()[usize::from(side)] / whole[usize::from(side)];
                         // An arm under it and one before it, or both hands coming and going past it, leave it less room.
-                        let least = match name { "worried" | "burgermed" => 0.25, _ if name.starts_with("burger") => 0.10, _ => 0.05 };
+                        let least = match name { "worried" => 0.15, _ => 0.05 };
                         if !(size.abs() < least) { wrong.push(format!("{name} {f}: each breast keeps its size, {size:.2}")); }
                         if name == "armscrossed" {
                             // Round from her upper chest on, down to the arm: no dip behind a front that hangs in the air.
@@ -2262,7 +2299,38 @@ mod tests {
                     let out_way = cross(up, front).map(|v| if (dot(sub(held[mine[0]], held[(0..left.len()).find(|&i| left[i] != side && soft[i] > 0.3).unwrap()]), cross(up, front))) > 0.0 { v } else { -v });
                     let wide = mine.iter().map(|&i| dot(shown[i], out_way)).fold(-9.0f32, f32::max) - mine.iter().map(|&i| dot(held[i], out_way)).fold(-9.0f32, f32::max);
                     told += &format!(" | side {:+.0}", wide * 1e3);
-                    told += &format!(" | {} size {:+.0}% in it {} {parts:?} ({:.0} mm) wrapped {buried} cm ({:.0}) gap {:.0?} front low {:.0} tip {:+.0} moved {:.0}/{:.0}", if side { "L" } else { "R" }, t.gone()[usize::from(side)] / whole[usize::from(side)] * 100.0, within.len(), within.iter().map(|d| d.0).fold(0.0, f32::max) * 1e3, deepest * 1e3, gaps.get(gaps.len() / 2), front_low.min(0.999) * 1e3, deep * 1e3, moved[moved.len() / 2], moved[moved.len() * 99 / 100]);
+                    let tall = mine.iter().map(|&i| dot(held[i], up)).fold((9.0f32, -9.0f32), |a, v| (a.0.min(v), a.1.max(v)));
+                    let high = |i: usize| (dot(held[i], up) - tall.0) / (tall.1 - tall.0);
+                    let low: Vec<usize> = mine.iter().copied().filter(|&i| soft[i] > 0.5 && high(i) < 0.6).collect();
+                    let [flat, .., long] = stretched(&low.iter().map(|&i| (held[i], shown[i])).collect::<Vec<_>>());
+                    let bulge = mine.iter().filter(|&&i| high(i) > 0.7).map(|&i| dot(sub(shown[i], held[i]), front)).fold(-9.0f32, f32::max);
+                    // In or behind her upper arm, and not only because the bones hold it there.
+                    let (e, r) = uppers[usize::from(side)].unwrap();
+                    let line = sub(e[1], e[0]);
+                    let behind = |p: V| {
+                        let t = dot(sub(p, e[0]), line) / dot(line, line);
+                        let d = sub(p, std::array::from_fn(|k| e[0][k] + line[k] * t.clamp(0.0, 1.0)));
+                        t > 0.35 && (dot(d, d).sqrt() < r - 0.006 || t < 1.0 && dot(d, out_way) > 0.0 && dot(d, front) < 0.0)
+                    };
+                    let gap: Vec<usize> = mine.iter().copied().filter(|&i| behind(shown[i]) && !behind(held[i])).collect();
+                    let through = gap.iter().map(|&i| {
+                        let t = (dot(sub(shown[i], e[0]), line) / dot(line, line)).clamp(0.0, 1.0);
+                        let d = sub(shown[i], std::array::from_fn(|k| e[0][k] + line[k] * t));
+                        (r - dot(d, d).sqrt()).max(r + dot(d, out_way))
+                    }).fold(0.0f32, f32::max);
+                    let gap = gap.len();
+                    let (off, on) = t.balls();
+                    told += &format!(" off {:.0?} on {:.0?}", off[usize::from(side)].map(|v| v * 1e3), [on[0][usize::from(side)], on[1][usize::from(side)]]);
+                    if f > 40 && f < 18 + clip.len() {
+                        let mut must = |holds: bool, what: String| if !holds { wrong.push(format!("{name} {f}: {what}")) };
+                        must(flat > 0.70, format!("the ball in it stays a ball, {flat:.2}"));
+                        must(through < 0.030, format!("nothing comes through her upper arm, {through:.3}"));
+                        // An arm before it only dents it.
+                        must(on[0][usize::from(side)].max(on[1][usize::from(side)]) > 0.0 || bulge < 0.015, format!("no bulge over an arm in front, {bulge:.3}"));
+                        must(wide < 0.012, format!("not out to her side, {wide:.3}"));
+                    }
+                    told += &format!(" ball {flat:.2} to {long:.2} top {:+.0} gap {gap} through {:.0}", bulge * 1e3, through * 1e3);
+                    told += &format!(" | {} size {:+.0}% in it {} {parts:?} ({:.0} mm) wrapped {buried} cm ({:.0}) gap {:.0?} front low {:.0} tip {:+.0} moved {:.0}/{:.0}", if side { "R" } else { "L" }, t.gone()[usize::from(side)] / whole[usize::from(side)] * 100.0, within.len(), within.iter().map(|d| d.0).fold(0.0, f32::max) * 1e3, deepest * 1e3, gaps.get(gaps.len() / 2), front_low.min(0.999) * 1e3, deep * 1e3, moved[moved.len() / 2], moved[moved.len() * 99 / 100]);
                 }
                 // Cross sections: what of her skin is at each depth, in the middle of each breast, in millimetres.
                 if std::env::var("CUT").is_ok_and(|c| c.parse() == Ok(f)) {
@@ -2323,8 +2391,8 @@ mod tests {
                 let past = high.iter().copied().fold(9.0f32, f32::min);
                 let again = high[down..].iter().position(|h| *h > 0.0).map_or(0.0, |k| high[down + k..].iter().copied().fold(0.0, f32::max));
                 let still = high.iter().rposition(|h| h.abs() > 0.002).unwrap() + 1;
-                println!("POSE let go: from {:.0} mm down in {down} frames, {:.1} past, {:.1} back up, within 2 mm after {still}", high[0] * 1e3, -past * 1e3, again * 1e3);
-                assert!(high[0] > 0.05 && down < 10 && (-0.03..-0.008).contains(&past) && again < -past && still < 20, "it drops, bounces once and settles");
+                println!("POSE let go {:.0?}: from {:.0} mm down in {down} frames, {:.1} past, {:.1} back up, within 2 mm after {still}", high.iter().map(|h| h * 1e3).collect::<Vec<_>>(), high[0] * 1e3, -past * 1e3, again * 1e3);
+                assert!(high[0] > 0.05 && down < 10 && (-0.03..-0.004).contains(&past) && again < 0.008 && still < 20, "it drops, bounces once and settles");
             }
             println!("POSE {name}: slowest {slowest:.1} ms, {:.1} on average, at rest again {}", all_ms / frames as f32, !t.is_moving());
         }

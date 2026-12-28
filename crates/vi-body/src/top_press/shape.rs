@@ -885,12 +885,10 @@ const FADE_OUT: f32 = 0.060;
 /// Fat of the breast goes no further up her chest than this (just below the collarbone, metres in the mesh as made).
 pub const COLLAR: f32 = 0.420;
 
-/// How freely the fat between a breast and the collarbone and at the side of her ribs moves, 0 to 1. 0 elsewhere.
+/// How freely the fat between a breast and the collarbone moves, 0 to 1. 0 elsewhere: what lies at the side of her ribs only
+/// gives way when she lies down, and nothing here knows that yet.
 pub fn chest([x, y, z]: V) -> f32 {
-    let x = x.abs();
-    let above = if z > 0.26 { ease((COLLAR - z) / 0.060) * (1.0 - ease((x - 0.125) / 0.045)) * ease(-y / 0.03) } else { 0.0 };
-    let beside = if x > 0.09 && x < 0.165 && y > -0.09 { ease((z - 0.13) / 0.03) * (1.0 - ease((z - 0.27) / 0.03)) * (1.0 - ease(y / 0.055)) } else { 0.0 };
-    above.max(0.7 * beside)
+    if z > 0.26 { ease((COLLAR - z) / 0.060) * (1.0 - ease((x.abs() - 0.125) / 0.045)) * ease(-y / 0.03) } else { 0.0 }
 }
 
 /// `None`: this place is not on a breast and never moves.

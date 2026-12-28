@@ -1051,6 +1051,11 @@ pub(crate) fn is_open() -> bool {
     OPEN.load(Ordering::Acquire)
 }
 
+/// RaceMenu shows its tattoo page.
+pub(crate) fn on_tattoos() -> bool {
+    wire().as_ref().and_then(|w| w.menu.as_ref()).is_some_and(|m| TABS[m.tab].0 == "Tattoos")
+}
+
 /// The slider of a row and the values it has in this preset and these settings.
 pub(super) struct Slider {
     pub(super) value: f32,
