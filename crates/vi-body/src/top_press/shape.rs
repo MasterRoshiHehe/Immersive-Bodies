@@ -673,6 +673,14 @@ const SINKS_ASIDE: f32 = 0.12;
 const TOGETHER: f32 = 0.85;
 const TOGETHER_UP: f32 = 0.35;
 
+/// A roll may get this share as high as a top this tight gives at least, when it is more than what is pressed away. The rest
+/// comes from the bare skin away from the edges: it goes back by this much at most, from this far from an edge on.
+const KEPT_LEAST: f32 = 0.6;
+const SETTLES: f32 = 0.003;
+const SETTLES_FROM: f32 = 0.018;
+const SETTLES_OVER: f32 = 0.022;
+const KEEP_ROUNDS: usize = 7;
+
 /// How far skin turns to the middle, 0..1.
 pub fn inner(at: V, out: V) -> f32 {
     ease((-out[0] * at[0].signum() - 0.15) / 0.45)
@@ -775,6 +783,10 @@ pub struct Field {
     spread: [f32; 2],
     /// How much they are pressed together, 0..1.
     meets: [f32; 2],
+    /// The lowest and the highest that `high` may be, and how far bare skin away from every edge goes back for what stands
+    /// up beside the cloth ([`Field::keep`]).
+    between: [f32; 2],
+    settles: [f32; 2],
     tight: f32,
     size: f32,
     /// Nothing lifts the cloth onto her: the skin has to stay under it wherever it lies.
@@ -786,7 +798,7 @@ impl Field {
     pub fn solve(cells: &Cells, tight: f32, size: f32) -> Field {
         let size = size.clamp(0.5, 4.0);
         let tight = tight.clamp(0.0, MOST_TIGHT);
-        let mut out = Field { way: [[0.0; N]; 2], high: [(OVER_EDGE * tight).min(ROLL_MOST); 2], goes_in: [1.0; 2], closed: [0.0; 2], less: [0.0; 2], spread: [0.0; 2], meets: [0.0; 2], tight, size, alone: false };
+        let mut out = Field { way: [[0.0; N]; 2], high: [(OVER_EDGE * tight).min(ROLL_MOST); 2], goes_in: [1.0; 2], closed: [0.0; 2], less: [0.0; 2], spread: [0.0; 2], meets: [0.0; 2], between: [0.0; 2], settles: [0.0; 2], tight, size, alone: false };
         for (side, points) in [&LEFT, &RIGHT].into_iter().enumerate() {
             let cells = &cells[side];
             let deep = deep(tight, size);
@@ -881,6 +893,7 @@ impl Field {
         }
         let grown = ((self.size - ROLL_NONE) / (ROLL_SIZE - ROLL_NONE)).max(0.0);
         let (least, most) = (OVER_EDGE * self.tight * grown.min(1.4) * ROLL_LEAST, ROLL_MOST * grown.min(1.0));
+        self.between = if self.tight > 0.0 { [least * KEPT_LEAST, most] } else { [0.0; 2] };
         for side in 0..2 {
             gone[side] *= EVENED;
             aside_gone[side] *= EVENED;
@@ -914,8 +927,8 @@ impl Field {
     }
 
     #[cfg(test)]
-    pub fn swells(&self) -> [[f32; 2]; 4] {
-        [self.high, self.goes_in, self.spread, self.meets]
+    pub fn swells(&self) -> [[f32; 2]; 5] {
+        [self.high, self.goes_in, self.spread, self.meets, self.settles]
     }
 
     /// The way of any place on the skin, `out` or as [`flow`] says. The 130 points are too far apart to show an edge, so a
@@ -982,6 +995,37 @@ impl Field {
     pub fn spread(&self, (at, out): (V, V), held: Held, cell: Cell) -> (f32, f32) {
         let aside = if cell.height.is_some() && self.less[held.side] > 0.0 { self.aside(at, out, cell) } else { 0.0 };
         (self.spread[held.side] * aside * held.swells, aside * self.less[held.side])
+    }
+
+    /// The same, but each breast is as large as before: `grows` tells by how much one is larger with a field. The roll gets
+    /// lower or higher for it, and when it is as low as it may be, the bare skin away from it goes back.
+    pub fn keep(mut self, grows: impl Fn(&Field) -> [f32; 2]) -> Field {
+        let [least, most] = self.between;
+        if most <= 0.0 {
+            return self;
+        }
+        // One number for both, per breast: below 0 the skin goes back, above it the roll grows.
+        let with = |v: [f32; 2]| {
+            let mut f = self;
+            for side in 0..2 {
+                f.high[side] = least + (most - least).max(0.0) * v[side].max(0.0);
+                f.settles[side] = SETTLES * (-v[side]).max(0.0);
+            }
+            f
+        };
+        let (mut low, mut high) = ([-1.0f32; 2], [1.0f32; 2]);
+        for _ in 0..KEEP_ROUNDS {
+            let mid = std::array::from_fn(|s| (low[s] + high[s]) / 2.0);
+            let grown = grows(&with(mid));
+            (0..2).for_each(|s| if grown[s] < 0.0 { low[s] = mid[s] } else { high[s] = mid[s] });
+        }
+        self = with(std::array::from_fn(|s| (low[s] + high[s]) / 2.0));
+        self
+    }
+
+    /// How far bare skin goes back here, for the roll beside the cloth to be made of her own volume.
+    pub fn settle(&self, held: Held, cell: Cell, inner: f32) -> f32 {
+        if cell.height.is_some() { 0.0 } else { self.settles[held.side] * held.gives * ease((cell.edge - SETTLES_FROM) / SETTLES_OVER) * (1.0 - inner) }
     }
 
     /// How much of the way to the other breast this one is pressed.

@@ -273,6 +273,25 @@ pub fn cloth_mod() -> bool {
     crate::game_script::is_loaded(b"ogc-cloth.asi\0")
 }
 
+/// Over how much of her ogc-cloth keeps clothes off breasts of their full size (`ogc_cloth_full_size`): 1 under one layer,
+/// 2 under a jacket over a top, 3 both. 0 while it is not loaded, switched off, or too old to say.
+pub fn full_size() -> i32 {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    type Ask = unsafe extern "system" fn() -> i32;
+    static ASK: OnceLock<Option<Ask>> = OnceLock::new();
+    // It may be loaded later than this.
+    let ask = ASK.get().copied().or_else(|| unsafe {
+        let host = GetModuleHandleA(c"ogc-cloth.asi".as_ptr().cast());
+        (!host.is_null()).then(|| {
+            let found = GetProcAddress(host, c"ogc_cloth_full_size".as_ptr().cast());
+            *ASK.get_or_init(|| found.map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Ask>(f)))
+        })
+    });
+    ask.flatten().map_or(0, |f| unsafe { f() })
+}
+
 pub fn status() -> Status {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Status::Idle, |s| s.status)
 }

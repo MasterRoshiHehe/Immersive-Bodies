@@ -1020,6 +1020,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     refit.jacket_room = false;
                     room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
                 }
+                room.keep_size(cloth_marks::full_size(), &slots);
                 room.support = breast_support::support(&worn);
                 room.motion = fit.motion();
                 let (sag, support) = room.sag(jiggle::config().sag);

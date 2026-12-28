@@ -70,6 +70,14 @@ impl Room {
     pub fn sag(&self, body: f32) -> (f32, f32) {
         self.motion.sag.map_or((body, self.support), |own| (own, 0.0))
     }
+
+    /// Covered breasts keep their size where ogc-cloth keeps the clothes off them (`cloth_marks::full_size`).
+    /// Two layers are two layers here before the jacket hangs on the bones, too, when `layered` does not say so yet.
+    pub fn keep_size(&mut self, held: i32, slots: &[u32]) {
+        if held & if layers(slots) > 1 { 2 } else { 1 } != 0 {
+            self.breasts = 1.0;
+        }
+    }
 }
 
 /// Pieces over the chest, one for each slot.
@@ -151,6 +159,25 @@ mod tests {
         assert_eq!(at(&[jacket, shirt], &body(1.0), &on), NONE, "the game's own range fits its own jackets");
         let off = GarmentRefitConfig { jacket_room: false, ..on };
         assert_eq!(at(&[jacket, shirt], &big, &off), Room { breasts: BREASTS, butt: 1.0, layered: false, ..NONE });
+    }
+
+    #[test]
+    fn covered_breasts_keep_their_size_only_where_the_cloth_is_kept_off_them() {
+        let (on, big) = (GarmentRefitConfig::default(), body(2.2));
+        let at = |slots: &[u32], held: i32| {
+            let mut room = for_clothes(slots, Some(&big), &on);
+            room.keep_size(held, slots);
+            room
+        };
+        let (dress, both) = ([0xE067_789F], [0xB82D_0DBA, 0xB717_4333, 0x9173_11A8]);
+        assert_eq!([0, 1, 2, 3].map(|held| at(&dress, held).breasts), [BREASTS, 1.0, BREASTS, 1.0]);
+        assert_eq!([0, 1, 2, 3].map(|held| at(&both, held).breasts), [BREASTS_LAYERED, BREASTS_LAYERED, 1.0, 1.0]);
+        // A jacket still on the game's own cloth has the shape for one layer.
+        let mut early = for_clothes(&both, Some(&big), &GarmentRefitConfig { jacket_room: false, ..on.clone() });
+        early.keep_size(1, &both);
+        assert_eq!((early.breasts, early.layered), (BREASTS, false));
+        assert!(at(&both, 3).layered && at(&both, 3).butt == BUTT, "the bones and the butt stay as they were");
+        assert_eq!(crate::cloth_marks::full_size(), 0, "no ogc-cloth here");
     }
 
     #[test]
