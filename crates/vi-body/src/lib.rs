@@ -66,6 +66,7 @@ mod tan;
 mod tan_data;
 mod tan_select;
 mod top_press;
+mod stay_bare;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -1332,6 +1333,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             && !stripped
                             && !cur_worn.is_empty()
                             && !underwear::bare_by_choice(slot, &cur_worn)
+                            && !stay_bare::chosen_bare()
                             && !wardrobe_naked::has_any_garment_piece(&cur_worn);
                         let undressed_by_load = is_undressed_by_load(
                             bare_now, next.in_native_shower, underwear::since_load(now), was_dressed(slot));
@@ -1532,12 +1534,31 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             } else {
                                 false
                             };
+                            if is_player {
+                                stay_bare::note_worn(wardrobe_naked::has_any_garment_piece(&cur_worn), now);
+                            }
+                            // She left a wash: what the game puts on comes off, and nothing of before goes back on.
+                            if is_player
+                                && stay_bare::stripping(now)
+                                && !our_menu_open
+                                && !in_wardrobe
+                                && !wardrobe_exiting
+                                && !cur_in_clothing_store
+                            {
+                                reset_shower_outfit_guard(false);
+                                for s in stay_bare::strip_steps(&cur_worn) {
+                                    if !groom_steps.iter().any(|g| g.item == s.item && g.add == s.add) {
+                                        groom_steps.push(s);
+                                    }
+                                }
+                            }
                             if is_player
                                 && !in_wardrobe
                                 && !wardrobe_exiting
                                 && !cur_in_clothing_store
                                 && !wardrobe_naked::is_committed_naked()
                                 && !stripped
+                                && !stay_bare::stripping(now)
                                 && has_active_shower_outfit_restore(slot, now)
                             {
                                 let shower_steps =
@@ -1758,6 +1779,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         && !obody_naked::is_stripped(row.ped)
                         && !mix_worn.is_empty()
                         && !underwear::bare_by_choice(slot, &mix_worn)
+                        && !stay_bare::chosen_bare()
                         && !wardrobe_naked::has_any_garment_piece(&mix_worn)
                         && !is_undressed_by_load(true, next.in_native_shower, underwear::since_load(now), was_dressed(slot));
                     if mix_in_shower && !next.in_native_shower {

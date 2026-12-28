@@ -255,6 +255,11 @@ impl Now {
     pub fn read(skel: usize, bones: impl Iterator<Item = (u32, i32)>) -> Option<Now> {
         let pose = unsafe { Pose::read(skel) }?;
         let (all, n) = pose.whole()?;
+        Now::of(&pose, &all, n, bones)
+    }
+
+    /// The same from places that were read before (`Pose::whole`).
+    pub fn of(pose: &Pose, all: &[u64], n: usize, bones: impl Iterator<Item = (u32, i32)>) -> Option<Now> {
         let one = |slot: usize| {
             let v = |k: usize| f32::from_bits((all[slot * 6 + k / 2] >> (k % 2 * 32)) as u32);
             Place::new([v(0), v(1), v(2), v(3)], [v(4), v(5), v(6)], [v(8), v(9), v(10)])

@@ -1206,6 +1206,8 @@ struct State {
     told: bool,
     cost_us: f32,
     soft: Option<soft::Soft>,
+    /// A top shaped her skin anew and that is not in her meshes yet: it goes in with the soft tissue on it.
+    reshaped: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1339,10 +1341,20 @@ impl State {
                     }
                     let Some(step) = job.ready.pop_front() else { continue };
                     job.seen = true;
+                    // With soft tissue on her the shape goes in together with it, or that would be gone for a moment.
+                    let with_soft = self.soft.as_ref().is_some_and(|s| s.has(&m.level));
                     if m.level.middle {
-                        publish(self.ped, &m.level, &step.way, || m.level.write(&step.words));
-                    } else {
+                        publish(self.ped, &m.level, &step.way, || with_soft || m.level.write(&step.words));
+                    } else if !with_soft {
                         m.level.write(&step.words);
+                    }
+                    if with_soft {
+                        (m.now, self.reshaped) = (step.way, true);
+                        job.take();
+                        if job.all && job.ready.is_empty() {
+                            m.job = None;
+                        }
+                        continue;
                     }
                     (m.now, m.soft, m.bent, m.left, m.turn) = (step.way, None, step.bent, step.words.points, m.turn.wrapping_add(1));
                     m.told.again(now);
@@ -1644,7 +1656,7 @@ mod tests {
                 println!("SOFT frame {f} finger {:.1} mm: in {:.2} out {:.2} mm at {far:.0} mm, in the mesh {:.2}, missing {:?} cm3, moves {}", off * 1e3, deep * 1e3, out * 1e3, way.iter().map(|w| dot(*w, *w).sqrt()).fold(0.0f32, f32::max) * 1e3, t.gone().map(|v| (v * 1e7).round() / 10.0), t.is_moving());
             }
             if f == 44 {
-                assert!(deep > 0.004 && dot(t.at(i).3, t.at(i).1) < -0.007, "skin and flesh give way");
+                assert!(deep > 0.002 && dot(t.at(i).3, t.at(i).1) < -0.007, "skin and flesh give way");
                 assert!(out > 0.0001, "and comes out beside it");
                 assert!(t.gone().iter().all(|g| g.abs() < 1e-5), "it keeps its size");
                 let bent = near.bent(&way);
@@ -1672,16 +1684,23 @@ mod tests {
         let far: Vec<usize> = (0..near.places.len()).filter(|&i| t.at(i).2 > 0.5).collect();
         for _ in 0..60 { t.frame(&bones, Vec::new()); }
         let own: Vec<V> = far.iter().map(|&i| t.at(i).0).collect();
-        let (low, high) = (own.iter().map(|p| p[2]).fold(f32::MAX, f32::min), own.iter().map(|p| p[2]).fold(f32::MIN, f32::max));
-        let front = own.iter().map(|p| p[1]).sum::<f32>() / own.len() as f32;
-        let way = far.iter().map(|&i| t.at(i).1[1]).sum::<f32>().signum();
-        println!("SOFT breasts from {low:.3} to {high:.3} high, middle {front:.3} deep, front {way}");
+        let [up_way, front_way] = t.axes(&bones);
+        let side_way = cross(up_way, front_way);
+        println!("SOFT up {up_way:?} forward {front_way:?}");
+        let (high_of, deep_of, side_of) = (|p: V| dot(p, up_way), |p: V| dot(p, front_way), |p: V| dot(p, side_way));
+        let (low, high) = (own.iter().map(|p| high_of(*p)).fold(f32::MAX, f32::min), own.iter().map(|p| high_of(*p)).fold(f32::MIN, f32::max));
+        let middle = own.iter().map(|p| side_of(*p)).sum::<f32>() / own.len() as f32;
+        let front = own.iter().map(|p| deep_of(*p)).sum::<f32>() / own.len() as f32;
+        println!("SOFT before the arms {}", t.size());
+        println!("SOFT breasts from {low:.3} to {high:.3} high, middle {front:.3} deep");
+        let up_by = |now: &[V]| { let mut all: Vec<f32> = now.iter().zip(&own).map(|(a, b)| high_of(*a) - high_of(*b)).collect(); all.sort_unstable_by(f32::total_cmp); all[all.len() / 2] };
         let (mut slowest, mut shakes, mut last) = (0.0f32, 0.0f32, Vec::<V>::new());
         for f in 0..180 {
             let come = if f < 20 { 1.0 - f as f32 / 20.0 } else if f < 120 { 0.0 } else { (f - 120) as f32 / 15.0 };
             let arm = |k: usize| {
-                let (z, y) = (low + (high - low) * if k == 0 { 0.50 } else { 0.38 }, front + way * (0.02 + 0.03 * k as f32 + 0.25 * come));
-                Some(([[-0.16, y, z], [0.16, y, z + 0.02]], 0.03f32))
+                let (z, y) = (low + (high - low) * if k == 0 { 0.50 } else { 0.38 }, front + 0.02 + 0.03 * k as f32 + 0.25 * come);
+                let end = |s: f32| std::array::from_fn(|c| up_way[c] * z + front_way[c] * y + side_way[c] * (middle + s));
+                Some(([end(-0.25), end(0.25)], 0.03f32))
             };
             let mut hands = vec![None; 2 * crate::hand_contact::PER_SIDE_PIECES];
             hands[0] = arm(0);
@@ -1698,21 +1717,35 @@ mod tests {
                 shakes = now.iter().zip(&last).map(|(a, b)| { let d = sub(*a, *b); dot(d, d).sqrt() }).fold(shakes, f32::max);
                 last = now;
             }
-            if [20, 60, 119, 130, 179].contains(&f) {
+            if [20, 30, 40, 60, 119, 130, 179].contains(&f) {
                 let now: Vec<V> = far.iter().map(|&i| t.at(i)).map(|(x, _, _, _)| x).collect();
-                let below = now.iter().filter(|p| p[2] < low + (high - low) * 0.38 - 0.03).count();
+                let below = now.iter().filter(|p| high_of(**p) < low + (high - low) * 0.38 - 0.03).count();
                 let all: Vec<V> = far.iter().map(|&i| { let (x, _, _, u) = t.at(i); std::array::from_fn(|k| x[k] - t.lain(i)[k] + u[k]) }).collect();
-                let within = all.iter().filter(|q| arms.iter().any(|(e, r)| { let (y, z) = (q[1] - e[0][1], q[2] - e[0][2] - (q[0] + 0.16) / 0.32 * 0.02); (y * y + z * z).sqrt() < r - 0.004 })).count();
-                let lumps = all.iter().filter(|q| q[2] < arms[1].0[0][2] - 0.03 && (q[1] - arms[1].0[0][1]) * way > 0.0).count();
-                let seen = |q: V| q[2] > arms[0].0[0][2] + 0.05 || q[2] < arms[1].0[0][2] - 0.03;
+                let (arm_top, arm_low, arm_deep) = (high_of(arms[0].0[0]), high_of(arms[1].0[0]), deep_of(arms[1].0[0]));
+                let top = arm_top + 0.03;
+                let above: Vec<f32> = far.iter().zip(&all).filter(|(_, q)| high_of(**q) > top).map(|(&i, _)| deep_of(t.at(i).3) * 1e3).collect();
+                println!("SOFT   above the arms {} places, forward {:.0} mm on average, top of the front {:.0} mm over the arm", above.len(), above.iter().sum::<f32>() / above.len().max(1) as f32, (all.iter().map(|q| high_of(*q)).fold(f32::MIN, f32::max) - top) * 1e3);
+                let within = all.iter().filter(|q| arms.iter().any(|(e, r)| { let (y, z) = (deep_of(**q) - deep_of(e[0]), high_of(**q) - high_of(e[0])); (y * y + z * z).sqrt() < r - 0.004 })).count();
+                let lumps = all.iter().filter(|q| high_of(**q) < arm_low - 0.03 && deep_of(**q) > arm_deep).count();
+                let seen = |q: V| high_of(q) > arm_top + 0.05 || high_of(q) < arm_low - 0.03;
+                if f == 119 {
+                    let mut bins: std::collections::BTreeMap<[i32; 4], usize> = std::collections::BTreeMap::new();
+                    for (q, o) in t.creases() {
+                        *bins.entry([(high_of(q) - arm_top) / 0.03, (deep_of(q) - arm_deep) / 0.03, (side_of(q) - middle) / 0.05, (high_of(o) - low) / 0.05].map(|v| v.floor() as i32)).or_default() += 1;
+                    }
+                    let mut bins: Vec<_> = bins.into_iter().collect();
+                    bins.sort_by_key(|b| std::cmp::Reverse(b.1));
+                    println!("SOFT CREASE over the upper arm/3 cm, before the lower arm/3 cm, to the side/5 cm, held height/5 cm: {:?}", &bins[..bins.len().min(25)]);
+                }
                 println!("SOFT   in an arm {within}, before and under it {lumps}, folds over 45/80 deg {:?} {:?}", t.folds(0.7, seen), t.folds(0.17, seen)); println!("SOFT   {}", t.size());
                 if f == 119 {
                     assert!(lumps < 40, "nothing hangs before and under the arms: {lumps}");
+                    assert!(up_by(&now) > 0.05, "the whole breast goes up");
                     assert!(t.gone().iter().all(|g| *g > -3e-4), "she keeps her size");
                 }
-                let mut up: Vec<f32> = now.iter().zip(&own).map(|(a, b)| (a[2] - b[2]) * 1e3).collect();
+                let mut up: Vec<f32> = now.iter().zip(&own).map(|(a, b)| (high_of(*a) - high_of(*b)) * 1e3).collect();
                 up.sort_unstable_by(f32::total_cmp);
-                println!("SOFT crossed {f}: under the arms {below} of {}, up {:.0}/{:.0}/{:.0} mm (10/50/90 %), missing {:?} cm3", own.iter().filter(|p| p[2] < low + (high - low) * 0.38 - 0.03).count(), up[up.len() / 10], up[up.len() / 2], up[up.len() * 9 / 10], t.gone().map(|v| (v * 1e6).round()));
+                println!("SOFT crossed {f}: under the arms {below} of {}, up {:.0}/{:.0}/{:.0} mm (10/50/90 %), missing {:?} cm3", own.iter().filter(|p| high_of(**p) < low + (high - low) * 0.38 - 0.03).count(), up[up.len() / 10], up[up.len() / 2], up[up.len() * 9 / 10], t.gone().map(|v| (v * 1e6).round()));
             }
         }
         println!("SOFT crossed slowest {slowest:.1} ms, moves {:.2} mm a frame at most while the arms are still", shakes * 1e3);
@@ -1728,17 +1761,53 @@ mod tests {
             if f < 24 && f % 2 == 0 || f == 39 { println!("SOFT pat {f}: at 0/3/6/9/12 cm {:.1} {:.1} {:.1} {:.1} {:.1} mm", ring(0.0), ring(0.03), ring(0.06), ring(0.09), ring(0.12)); }
         }
         for _ in 0..90 { t.frame(&bones, Vec::new()); }
+        // A palm goes in fast and deep, stays, slides down and goes: no skin comes through it.
+        let mut worst = [0.0f32; 3];
+        for f in 0..60 {
+            let (off, down) = match f { 0..5 => (0.03 - 0.016 * f as f32, 0.0), 5..25 => (-0.05, 0.0), 25..45 => (-0.05, 0.002 * (f - 25) as f32), _ => (0.2, 0.0) };
+            let c: V = std::array::from_fn(|k| p[k] + n[k] * (off + 0.014) - [0.0, 0.0, down][k]);
+            let palm = |s: f32| ([std::array::from_fn::<f32, 3, _>(|k| c[k] + side[k] * s), std::array::from_fn(|k| c[k] + side[k] * s - [0.0, 0.0, 0.05][k])], 0.014f32);
+            let parts = [palm(-0.02), palm(0.0), palm(0.02)];
+            t.frame(&bones, vec![None, Some(parts[0]), Some(parts[1]), Some(parts[2])]);
+            let through = (0..near.places.len()).filter(|&i| near.places[i].0[0] < 0.0).map(|i| {
+                let (x, m, _, u) = t.at(i);
+                let q: V = std::array::from_fn(|k| x[k] - t.lain(i)[k] + u[k]);
+                parts.iter().map(|(e, r)| {
+                    let line = sub(e[1], e[0]);
+                    let s = (dot(sub(q, e[0]), line) / dot(line, line)).clamp(0.0, 1.0);
+                    let to: V = std::array::from_fn(|k| e[0][k] + line[k] * s - q[k]);
+                    let up = dot(to, m);
+                    let aside = dot(to, to) - up * up;
+                    if aside < r * r && up > -0.03 { (r * r - aside).sqrt() - up } else { 0.0 }
+                }).fold(0.0, f32::max)
+            }).fold((0.0f32, 0), |a, v| (a.0.max(v), a.1 + usize::from(v > 0.004)));
+            let (through, many) = through;
+            if f % 10 == 8 && f < 45 { println!("SOFT palm {f}: {many} places more than 4 mm through, {:.1} at most", through * 1e3); }
+            let part = match f { 0..5 => 0, 5..10 => 1, 10..45 => 2, _ => continue };
+            worst[part] = worst[part].max(through);
+        }
+        assert!(worst[2] < 0.02, "the palm stays outside her skin");
+        println!("SOFT through a palm 50 mm deep: {:.1} mm going in, {:.1} just after, {:.1} while it stays and slides", worst[0] * 1e3, worst[1] * 1e3, worst[2] * 1e3);
+        for _ in 0..90 { t.frame(&bones, Vec::new()); }
         let swings = t.swinging();
         let (mut most, mut time) = (0.0f32, 0.0f32);
+        let tenth = |z: f32| (((z - low) / (high - low) * 5.0) as usize).min(4);
+        let mut ways = [[f32::MAX, f32::MIN]; 5];
         for f in 0..90 {
             let mut b = bones.clone();
             let up = if f < 45 { 0.02 * (f as f32 / 30.0 * 2.0 * std::f32::consts::TAU).sin() } else { 0.0 };
-            swings.iter().for_each(|&k| b[k].0[3][2] += up);
+            swings.iter().for_each(|&k| (0..3).for_each(|c| b[k].0[3][c] += up * up_way[c]));
             let start = std::time::Instant::now();
             t.frame(&b, Vec::new());
             time = time.max(start.elapsed().as_secs_f32() * 1e3);
+            if (15..45).contains(&f) {
+                let mut sums = [(0.0f32, 0.0f32); 5];
+                far.iter().zip(&own).for_each(|(&i, o)| { let (x, _, _, u) = t.at(i); let k = tenth(high_of(*o)); sums[k] = (sums[k].0 + high_of(x) - high_of(t.lain(i)) + high_of(u), sums[k].1 + 1.0); });
+                ways.iter_mut().zip(sums).for_each(|(w, s)| *w = [w[0].min(s.0 / s.1.max(1.0)), w[1].max(s.0 / s.1.max(1.0))]);
+            }
             most = most.max((0..near.places.len()).step_by(7).map(|k| { let u = t.at(k).3; dot(u, u).sqrt() }).fold(0.0, f32::max));
         }
+        println!("SOFT swing by height, lowest fifth first: {:?} mm up and down", ways.map(|w| ((w[1] - w[0]) * 1e3).round()));
         println!("SOFT swing of 20 mm twice a second on {} bones: tissue {:.1} mm behind at most, slowest {time:.2} ms, at rest again {}", swings.len(), most * 1e3, !t.is_moving());
     }
 

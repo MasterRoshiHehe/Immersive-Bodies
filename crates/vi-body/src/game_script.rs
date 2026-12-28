@@ -41,6 +41,7 @@ const GET_INTERIOR_FROM_ENTITY: u64 = 0xA89B_909E_4BE8_9767;
 const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
 const IS_PED_ON_ANY_BIKE: u64 = 0x94C7_4948_338D_2A83;
 const GET_RAIN_LEVEL: u64 = 0x3ECF_DDB4_6CE4_A0B3;
+const ACTIVE_OUTFIT: u64 = 0x191B_F9A5_3177_25A0; // PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH
 /// Read every this many loops (the loop waits WAIT_MS).
 const SUN_EVERY: u32 = 2;
 
@@ -138,6 +139,9 @@ extern "C" fn script() {
                 tracing::info!("vi_body [script]: the game's clock can be read ({t})");
             }
         }
+        if let Some(outfit) = vh.active_outfit() {
+            crate::stay_bare::note_outfit(outfit, crate::now_ms());
+        }
         let wanted = RESET.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((arena, place)) = wanted {
             let result = vh.reset_strength(&arena, place);
@@ -176,6 +180,16 @@ impl ViceHook {
 
     fn int(&self, id: u64, args: &[u64]) -> i32 {
         self.invoke(id, args)[0] as i32
+    }
+
+    /// The played character's active outfit slot (the washing one while she washes). `None` when a function is missing.
+    fn active_outfit(&self) -> Option<u32> {
+        if [PLAYER_INDEX, PLAYER_CHARACTER, ACTIVE_OUTFIT].iter().any(|&id| !unsafe { (self.exists)(id) }) {
+            return None;
+        }
+        let player = self.int(PLAYER_INDEX, &[]);
+        let who = self.int(PLAYER_CHARACTER, &[player as u64]) as u32;
+        Some(self.int(ACTIVE_OUTFIT, &[u64::from(who), 0]) as u32)
     }
 
     /// Where the played character is now, for the dynamic tan. `None` when a function is missing.

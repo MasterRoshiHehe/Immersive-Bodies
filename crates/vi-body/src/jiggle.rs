@@ -1663,9 +1663,32 @@ fn top_pieces() -> String {
     counts.iter().take(3).map(|&(n, i)| format!("{} {n}", capsule_name(i as u8))).collect::<Vec<_>>().join(", ")
 }
 
-fn now_s() -> f64 {
+pub(crate) fn now_s() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// Her bones at the moment they were posed, springs and all, for the soft tissue: read at another moment they may be from
+/// before the springs, or half of them.
+pub(crate) struct Posed {
+    pub(crate) skel: usize,
+    pub(crate) words: Vec<u64>,
+    pub(crate) slots: usize,
+    pub(crate) at: f64,
+    pub(crate) count: u64,
+}
+pub(crate) static POSED: Mutex<Posed> = Mutex::new(Posed { skel: 0, words: Vec::new(), slots: 0, at: 0.0, count: 0 });
+/// The skeleton that is wanted; 0: none.
+pub(crate) static POSE_WANTED: AtomicUsize = AtomicUsize::new(0);
+
+fn keep_pose(skel: usize) {
+    if POSE_WANTED.load(Ordering::Relaxed) != skel {
+        return;
+    }
+    if let Some((words, slots)) = unsafe { Pose::read(skel) }.and_then(|p| p.whole()) {
+        let mut kept = POSED.lock().unwrap_or_else(|e| e.into_inner());
+        *kept = Posed { skel, words, slots, at: now_s(), count: kept.count + 1 };
+    }
 }
 
 /// Called by the pose hook on whatever thread posed this skeleton.
@@ -1700,6 +1723,7 @@ pub fn on_pose(skel: usize) {
         HITS.fetch_add(1, Ordering::Relaxed);
         PEAK.fetch_max((largest * 100_000.0) as u32, Ordering::Relaxed);
     }
+    keep_pose(skel);
 }
 
 /// Script thread, every scan: the skeletons to put on springs (the played character and her wardrobe stand-in).
