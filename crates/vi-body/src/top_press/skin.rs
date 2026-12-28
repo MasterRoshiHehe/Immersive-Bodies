@@ -11,6 +11,7 @@
 //! thread of its own: that takes some milliseconds for each.
 
 mod along;
+mod fat;
 pub(crate) mod soft;
 
 use std::collections::{HashMap, VecDeque};
@@ -1643,9 +1644,9 @@ mod tests {
                 println!("SOFT frame {f} finger {:.1} mm: in {:.2} out {:.2} mm at {far:.0} mm, in the mesh {:.2}, missing {:?} cm3, moves {}", off * 1e3, deep * 1e3, out * 1e3, way.iter().map(|w| dot(*w, *w).sqrt()).fold(0.0f32, f32::max) * 1e3, t.gone().map(|v| (v * 1e7).round() / 10.0), t.is_moving());
             }
             if f == 44 {
-                assert!(deep > 0.009, "it gives way");
+                assert!(deep > 0.004 && dot(t.at(i).3, t.at(i).1) < -0.007, "skin and flesh give way");
                 assert!(out > 0.0001, "and comes out beside it");
-                assert!(t.gone().iter().all(|g| g.abs() < 3e-6), "it keeps its size");
+                assert!(t.gone().iter().all(|g| g.abs() < 1e-5), "it keeps its size");
                 let bent = near.bent(&way);
                 let start = std::time::Instant::now();
                 let words = near.shaped(&way, &near.bent(&way));
@@ -1664,8 +1665,69 @@ mod tests {
             let c: V = std::array::from_fn(|k| p[k] + n[k] * (off + 0.03));
             let arm = (std::array::from_fn(|q| std::array::from_fn(|k| c[k] + side[k] * if q == 0 { -0.12 } else { 0.12 })), 0.03);
             let (deep, out, way) = t.frame(&bones, vec![None, Some(arm)]);
+            if f == 23 { println!("SOFT folds over 10/20/45 deg under a forearm {:?} {:?} {:?}", t.folds(0.985, |_| true), t.folds(0.94, |_| true), t.folds(0.7, |_| true)); }
             if f % 6 == 0 { println!("SOFT arm {:.0} mm: in {:.1} out {:.1} mm, in the mesh {:.1}, missing {:?} cm3", off * 1e3, deep * 1e3, out * 1e3, way.iter().map(|w| dot(*w, *w).sqrt()).fold(0.0f32, f32::max) * 1e3, t.gone().map(|v| (v * 1e7).round() / 10.0)); }
         }
+        // Both forearms come from the front and stay across both breasts, as when she crosses her arms.
+        let far: Vec<usize> = (0..near.places.len()).filter(|&i| t.at(i).2 > 0.5).collect();
+        for _ in 0..60 { t.frame(&bones, Vec::new()); }
+        let own: Vec<V> = far.iter().map(|&i| t.at(i).0).collect();
+        let (low, high) = (own.iter().map(|p| p[2]).fold(f32::MAX, f32::min), own.iter().map(|p| p[2]).fold(f32::MIN, f32::max));
+        let front = own.iter().map(|p| p[1]).sum::<f32>() / own.len() as f32;
+        let way = far.iter().map(|&i| t.at(i).1[1]).sum::<f32>().signum();
+        println!("SOFT breasts from {low:.3} to {high:.3} high, middle {front:.3} deep, front {way}");
+        let (mut slowest, mut shakes, mut last) = (0.0f32, 0.0f32, Vec::<V>::new());
+        for f in 0..180 {
+            let come = if f < 20 { 1.0 - f as f32 / 20.0 } else if f < 120 { 0.0 } else { (f - 120) as f32 / 15.0 };
+            let arm = |k: usize| {
+                let (z, y) = (low + (high - low) * if k == 0 { 0.50 } else { 0.38 }, front + way * (0.02 + 0.03 * k as f32 + 0.25 * come));
+                Some(([[-0.16, y, z], [0.16, y, z + 0.02]], 0.03f32))
+            };
+            let mut hands = vec![None; 2 * crate::hand_contact::PER_SIDE_PIECES];
+            hands[0] = arm(0);
+            hands[crate::hand_contact::PER_SIDE_PIECES] = arm(1);
+            let arms = [arm(0).unwrap(), arm(1).unwrap()];
+            let start = std::time::Instant::now();
+            t.frame(&bones, hands);
+            slowest = slowest.max(start.elapsed().as_secs_f32() * 1e3);
+            if (90..119).contains(&f) {
+                let now: Vec<V> = far.iter().map(|&i| t.at(i).3).collect();
+                let mut all: Vec<f32> = now.iter().zip(&last).map(|(a, b)| { let d = sub(*a, *b); dot(d, d).sqrt() * 1e3 }).collect();
+                all.sort_unstable_by(f32::total_cmp);
+                if f % 9 == 0 && !all.is_empty() { println!("SOFT   in still arms {f}: {:.2}/{:.2}/{:.2} mm (50/90/99 %)", all[all.len() / 2], all[all.len() * 9 / 10], all[all.len() * 99 / 100]); }
+                shakes = now.iter().zip(&last).map(|(a, b)| { let d = sub(*a, *b); dot(d, d).sqrt() }).fold(shakes, f32::max);
+                last = now;
+            }
+            if [20, 60, 119, 130, 179].contains(&f) {
+                let now: Vec<V> = far.iter().map(|&i| t.at(i)).map(|(x, _, _, _)| x).collect();
+                let below = now.iter().filter(|p| p[2] < low + (high - low) * 0.38 - 0.03).count();
+                let all: Vec<V> = far.iter().map(|&i| { let (x, _, _, u) = t.at(i); std::array::from_fn(|k| x[k] - t.lain(i)[k] + u[k]) }).collect();
+                let within = all.iter().filter(|q| arms.iter().any(|(e, r)| { let (y, z) = (q[1] - e[0][1], q[2] - e[0][2] - (q[0] + 0.16) / 0.32 * 0.02); (y * y + z * z).sqrt() < r - 0.004 })).count();
+                let lumps = all.iter().filter(|q| q[2] < arms[1].0[0][2] - 0.03 && (q[1] - arms[1].0[0][1]) * way > 0.0).count();
+                let seen = |q: V| q[2] > arms[0].0[0][2] + 0.05 || q[2] < arms[1].0[0][2] - 0.03;
+                println!("SOFT   in an arm {within}, before and under it {lumps}, folds over 45/80 deg {:?} {:?}", t.folds(0.7, seen), t.folds(0.17, seen)); println!("SOFT   {}", t.size());
+                if f == 119 {
+                    assert!(lumps < 40, "nothing hangs before and under the arms: {lumps}");
+                    assert!(t.gone().iter().all(|g| *g > -3e-4), "she keeps her size");
+                }
+                let mut up: Vec<f32> = now.iter().zip(&own).map(|(a, b)| (a[2] - b[2]) * 1e3).collect();
+                up.sort_unstable_by(f32::total_cmp);
+                println!("SOFT crossed {f}: under the arms {below} of {}, up {:.0}/{:.0}/{:.0} mm (10/50/90 %), missing {:?} cm3", own.iter().filter(|p| p[2] < low + (high - low) * 0.38 - 0.03).count(), up[up.len() / 10], up[up.len() / 2], up[up.len() * 9 / 10], t.gone().map(|v| (v * 1e6).round()));
+            }
+        }
+        println!("SOFT crossed slowest {slowest:.1} ms, moves {:.2} mm a frame at most while the arms are still", shakes * 1e3);
+        assert!(shakes < 0.0015, "it lies still on still arms");
+        for _ in 0..90 { t.frame(&bones, Vec::new()); }
+        // A palm pats the upper side once: how the touch runs through the breast.
+        for f in 0..40 {
+            let off = if f < 4 { 0.02 - 0.045 * f as f32 / 4.0 } else { 0.2 };
+            let c: V = std::array::from_fn(|k| p[k] + n[k] * (off + 0.014));
+            let palm = |s: f32| Some(([std::array::from_fn(|k| c[k] + side[k] * s), std::array::from_fn(|k| c[k] + side[k] * s - [0.0, 0.0, 0.05][k])], 0.014f32));
+            t.frame(&bones, vec![None, palm(-0.02), palm(0.0), palm(0.02)]);
+            let ring = |r: f32| { let v: Vec<f32> = (0..near.places.len()).filter(|k| near.places[*k].0[0] < 0.0 && t.at(*k).2 > 0.5 && { let d = sub(t.at(*k).0, p); (dot(d, d).sqrt() - r).abs() < 0.008 }).map(|k| dot(t.at(k).3, t.at(k).1) * 1e3).collect(); v.iter().sum::<f32>() / v.len().max(1) as f32 };
+            if f < 24 && f % 2 == 0 || f == 39 { println!("SOFT pat {f}: at 0/3/6/9/12 cm {:.1} {:.1} {:.1} {:.1} {:.1} mm", ring(0.0), ring(0.03), ring(0.06), ring(0.09), ring(0.12)); }
+        }
+        for _ in 0..90 { t.frame(&bones, Vec::new()); }
         let swings = t.swinging();
         let (mut most, mut time) = (0.0f32, 0.0f32);
         for f in 0..90 {

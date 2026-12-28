@@ -386,6 +386,7 @@ pub(crate) const PIECES: [Piece; 20] = [
     piece(bone(19), bone(20), 0.0085, "little finger"),
     piece(bone(20), End::Past(19, 20, 0.7), 0.0075, "little tip"),
 ];
+pub(crate) const PER_SIDE_PIECES: usize = PIECES.len();
 pub(crate) const CAPSULES: usize = PIECES.len() * 2;
 
 impl End {
