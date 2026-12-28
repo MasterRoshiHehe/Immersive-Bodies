@@ -922,10 +922,21 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
     open
 }
 
+/// Whether a wardrobe or shop menu is on screen now. `open_shop` is `active_shop_catalog()`: the game also reads a
+/// shop's list with no menu open, and `LAST_CATALOG` keeps that until another list is read.
+const fn in_shop_menu(in_wardrobe: bool, open_shop: u32) -> bool {
+    in_wardrobe || open_shop != 0
+}
+
 impl Menu {
     fn open(in_wardrobe: bool, now: u64) -> Result<Self, &'static str> {
-        if in_wardrobe || is_non_wardrobe_catalog_active(LAST_CATALOG.load(Ordering::Acquire)) {
+        let list = LAST_CATALOG.load(Ordering::Acquire);
+        if in_shop_menu(in_wardrobe, active_shop_catalog()) {
+            tracing::info!("vi_body [race menu]: not opened, wardrobe={in_wardrobe}, shop list {list:#010x} is on screen");
             return Err("Leave the wardrobe or shop first.");
+        }
+        if is_non_wardrobe_catalog_active(list) {
+            tracing::info!("vi_body [race menu]: shop list {list:#010x} was read, but no shop menu is open");
         }
         if obody_ui::is_open() {
             return Err("Close the body window first.");
@@ -971,7 +982,7 @@ impl Menu {
     }
 
     fn must_close(&self, in_wardrobe: bool) -> Option<&'static str> {
-        if in_wardrobe || is_non_wardrobe_catalog_active(LAST_CATALOG.load(Ordering::Acquire)) {
+        if in_shop_menu(in_wardrobe, active_shop_catalog()) {
             Some("a wardrobe or shop was opened")
         } else if rva::local_player_ped() != Some(self.ped) || !rva::is_ped_handle_live(self.ped, self.handle) {
             Some("the character changed")
@@ -1838,6 +1849,17 @@ mod tests {
     use super::*;
 
     const LEADS: [CharacterSlot; 2] = [CharacterSlot::Lucia, CharacterSlot::Jason];
+
+    #[test]
+    fn a_shop_list_that_was_only_read_does_not_keep_the_menu_shut() {
+        let before = LAST_CATALOG.swap(0x9D28_EA9C, Ordering::AcqRel);
+        assert!(is_non_wardrobe_catalog_active(LAST_CATALOG.load(Ordering::Acquire)));
+        // No shop menu exists in a test, so nothing is on screen.
+        assert!(!in_shop_menu(false, active_shop_catalog()));
+        LAST_CATALOG.store(before, Ordering::Release);
+        assert!(in_shop_menu(false, 0x9D28_EA9C));
+        assert!(in_shop_menu(true, 0));
+    }
 
     #[test]
     fn every_row_has_one_place() {
