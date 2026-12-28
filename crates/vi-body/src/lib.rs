@@ -35,6 +35,7 @@ mod pose_dump;
 mod runner_callback;
 mod saved_look;
 mod skin_room;
+mod open_chest;
 mod rva;
 mod sdk;
 mod state;
@@ -916,8 +917,13 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             );
             // Body physics: only the adult woman you play, and her stand-in in the wardrobe.
             if (is_player || is_preview) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
-                let slots: Vec<u32> = wardrobe_naked::worn_pieces(row.ped).iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
+                let worn = wardrobe_naked::worn_pieces(row.ped);
+                let slots: Vec<u32> = worn.iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
                 let mut refit = state::garment_refit();
+                if let Some(preset) = &desired {
+                    open_chest::want(refit.skin_room && chest_fit::share(false, preset, &refit) > 0.0);
+                    open_chest::open_up(&worn);
+                }
                 let mut room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
                 if is_player {
                     cloth_marks::aim(Some((row.ped, room.layered)));

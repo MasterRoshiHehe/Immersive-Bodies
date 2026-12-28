@@ -4055,6 +4055,8 @@ pub struct HiddenUnderwear {
     /// `picked` in older files also holds pieces the wardrobe only tried on.
     #[serde(rename = "chosen")]
     pub picked: Vec<u32>,
+    /// Bras that came along with a piece of clothing, each with that piece. No pick while that piece is worn.
+    pub came: Vec<[u32; 2]>,
     /// Tops the wardrobe put on by itself, each with the open jacket or shirt it came with.
     pub fill: Vec<[u32; 2]>,
     /// The player's own bottom layer, worn wherever the game would put its underwear or nothing.

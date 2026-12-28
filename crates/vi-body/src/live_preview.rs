@@ -374,6 +374,10 @@ fn merge(
             slot: hair_makeup::item_def_slot_pub(item).unwrap_or(0),
         })
         .collect();
+    // Before the game reads which skin these clothes hide.
+    if slot == CharacterSlot::Lucia {
+        crate::open_chest::open_up(&current);
+    }
     // The inventory callback identifies the owner even if the saved look
     // only contains outfit references. Clothing previews need an actual head.
     let loading = origin == Origin::Load;

@@ -2626,7 +2626,7 @@ enum SalonGender {
     Unisex,
 }
 
-fn item_def_ptr(item: u32) -> Option<usize> {
+pub(crate) fn item_def_ptr(item: u32) -> Option<usize> {
     let b = base();
     if b == 0 || item == 0 {
         return None;
