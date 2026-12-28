@@ -100,6 +100,14 @@ const SWING_BIG: f32 = 0.3;
 const WEIGHT_EASE: f32 = 0.03;
 /// Share of the spring's own pull that each step of weight past 1 adds above its place.
 const WEIGHT_LIFT: f32 = 0.25;
+/// A swing on a range wider than 100% is braked harder the further out it is: from this share of its soft wall on
+/// (`SOFT_START`), by up to this many times the spring's own damping per (share past it) squared. It takes the
+/// swing's strength smoothly before the wall does, so a wide, soft swing that a walk drives into its wall no longer
+/// bangs against it at every turn (the shake at ranges near 200%).
+const WIDE_BRAKE_FROM: f32 = 0.4;
+const WIDE_BRAKE: f32 = 8.0;
+/// The brake comes in over this much range past 100% (100% itself is as before).
+const WIDE_BRAKE_IN: f32 = 0.25;
 /// Gravity in the skeleton's own space.
 const DOWN: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 };
 /// Of the three swing-range sliders and physics.json.
@@ -535,7 +543,30 @@ impl Pull {
             })
         };
         let own = if self.heavy > 1.0 { own.add(self.weighed(d, v)) } else { own };
-        own.add(walled(d, v, self.wall_k, c, self.wall))
+        let own = own.add(walled(d, v, self.wall_k, c, self.wall));
+        match self.wide_brake(d, v) {
+            Some(brake) => own.add(brake),
+            None => own,
+        }
+    }
+
+    /// The brake of a swing on a wide range (`WIDE_BRAKE`), along each way as its own damping is (damping /
+    /// sqrt(range)). Measured by the damping of 100% weight for a light breast (heavier ones keep their own), and
+    /// never more than one step can take.
+    fn wide_brake(&self, d: Vec3, v: Vec3) -> Option<Vec3> {
+        let more = ((self.ways.widest() - 1.0) / WIDE_BRAKE_IN).min(1.0);
+        if !(more > 0.0 && self.wall > 0.0 && self.k > 0.0) {
+            return None;
+        }
+        let past = d.len() / self.wall - WIDE_BRAKE_FROM;
+        if past.is_nan() || past <= 0.0 {
+            return None;
+        }
+        let most = (STEPS_PER_S * self.fine) as f32;
+        let c = self.c * self.wall_k / self.k * WIDE_BRAKE * more * past * past;
+        Some(self.ways.dir.iter().zip(self.ways.range).fold(Vec3::ZERO, |a, (e, r)| {
+            a.sub(e.scale((c / r.max(MIN_RANGE).sqrt()).min(most) * v.dot(*e)))
+        }))
     }
 
     /// What a heavy breast's weight adds: above its place gravity pulls it back down harder (it rises less and falls
@@ -2607,13 +2638,18 @@ mod tests {
     /// smooth path (the cubic through the two poses before and the two after, what the cloth thread measures), while
     /// she walks at the game's 30 poses a second.
     fn walk_roughness(cfg: &BodyPhysicsConfig, size: f32) -> ((f32, f32), (f32, f32), (f32, f32), (f32, f32)) {
+        walk_roughness_at(cfg, size, 1.0)
+    }
+
+    /// The same at `pace` times the walk's pace.
+    fn walk_roughness_at(cfg: &BodyPhysicsConfig, size: f32, pace: f32) -> ((f32, f32), (f32, f32), (f32, f32), (f32, f32)) {
         let (mut f, mut set) = hfake();
         let mut t = 1.0;
         let mut paths: [Vec<[f32; 3]>; 4] = Default::default();
         for n in 0..300 {
             t += 1.0 / 30.0;
             finger(&mut f, -1.5, 0.0);
-            let w = std::f32::consts::TAU * (n as f32 / 30.0);
+            let w = std::f32::consts::TAU * pace * (n as f32 / 30.0);
             f.locals[0] = [0.03 * (w * 0.9).sin(), 0.02 * (w * 1.8).cos(), 0.025 * (w * 1.8).sin()];
             f.game_pose(0.0, true);
             f.size(2, size);
@@ -2865,6 +2901,89 @@ mod tests {
         }
         assert!(up < base.0 * 0.3, "{up}");
     }
+
+    /// Worst distance (mm) from a smooth path of the breast bone, its middle and a follower over walking paces from
+    /// 0.8 to 1.2 times the test walk, the user's sliders on big breasts.
+    fn worst_walk(ranges: f32, weight: f32, paces: &[f32]) -> f32 {
+        let user = BodyPhysicsConfig {
+            breast: 2.0,
+            softness: 1.0,
+            settling: 0.4158,
+            sag: 1.0,
+            swing_up_down: ranges,
+            swing_back_forth: ranges,
+            swing_left_right: ranges,
+            breast_weight: weight,
+            ..still()
+        };
+        paces.iter().fold(0.0f32, |m, &pace| {
+            let (b, md, f, _) = walk_roughness_at(&user, 2.5, pace);
+            m.max(b.1).max(md.1).max(f.1)
+        })
+    }
+
+    #[test]
+    fn ranges_near_200_percent_stay_smooth_at_any_walking_pace() {
+        // Before the wide-range brake (worst over these paces): 100% weight 2.2-5.5 mm from 125% to 225%, 400% weight
+        // up to 4.2, 25% weight 0.9-2.1 (growing with the range).
+        let paces = [0.8, 0.9, 1.0, 1.1, 1.2];
+        for r in [1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+            for (w, most) in [(WEIGHT_RANGE.0, 1.6), (1.0, 1.15), (2.0, 1.3), (WEIGHT_RANGE.1, 1.35)] {
+                let worst = worst_walk(r, w, &paces);
+                assert!(worst < most, "range {r}, weight {w}: {worst} mm");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_range_braked_in_a_run_shakes_far_less() {
+        // Quicker paces (a run): before the brake 100% weight at range 175-200% showed 20-26 mm.
+        let paces = [1.3, 1.4, 1.5, 1.6];
+        for r in [1.5, 2.0, 2.5] {
+            for w in [1.0, WEIGHT_RANGE.1] {
+                let worst = worst_walk(r, w, &paces);
+                assert!(worst < 2.5, "range {r}, weight {w}: {worst} mm");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wide_range_brake_leaves_most_of_the_swing() {
+        // At 200% the swing still goes most of its way (it was 96 mm in the test walk, 48 at 100%).
+        let travel = |r: f32| {
+            let cfg = BodyPhysicsConfig {
+                breast: 2.0,
+                softness: 1.0,
+                settling: 0.4158,
+                sag: 1.0,
+                swing_up_down: r,
+                swing_back_forth: r,
+                swing_left_right: r,
+                ..still()
+            };
+            let (mut f, mut set) = hfake();
+            let mut t = 1.0;
+            let mut most = 0.0f32;
+            for n in 0..300 {
+                t += 1.0 / 30.0;
+                finger(&mut f, -1.5, 0.0);
+                let w = std::f32::consts::TAU * (n as f32 / 30.0);
+                f.locals[0] = [0.03 * (w * 0.9).sin(), 0.02 * (w * 1.8).cos(), 0.025 * (w * 1.8).sin()];
+                f.game_pose(0.0, true);
+                f.size(2, 2.5);
+                f.size(3, 2.5);
+                let rest = f.object(2);
+                unsafe { set.pose(f.at(), t, &cfg, NONE) };
+                if n > 150 {
+                    most = most.max(dist(f.object(2), rest));
+                }
+            }
+            most
+        };
+        let (one, two) = (travel(1.0), travel(2.0));
+        assert!(two > 1.4 * one && two > 0.07, "100%: {one}, 200%: {two}");
+    }
+
 
     #[test]
     fn wide_ranges_stay_smooth_while_she_walks() {
