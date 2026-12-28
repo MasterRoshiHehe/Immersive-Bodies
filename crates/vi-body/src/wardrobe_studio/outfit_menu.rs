@@ -10,7 +10,7 @@
 //! that the game does not leave on is given up, and the player is told. As in the game's wardrobe, what the player only
 //! looks at ([`Menu::trial`]) is on the stand-in alone.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -351,6 +351,7 @@ pub(super) struct Menu {
     changed_at: u64,
     stand_in: Dresser,
     player: Dresser,
+    shown_id: Cell<(usize, Option<[u64; 2]>)>,
     /// The saved outfit that the look was taken from or saved to.
     from: Option<u32>,
     save: Option<(Job, u64)>,
@@ -537,6 +538,7 @@ impl Menu {
             changed_at: now,
             stand_in: Dresser::default(),
             player: Dresser::default(),
+            shown_id: Cell::default(),
             from: None,
             save: None,
             job: None,
@@ -1560,9 +1562,8 @@ impl Menu {
         let (key, _, kind) = SHAPE[k];
         let piece = self.shaped(item)?;
         let mut s = race_menu::slider(kind, &mut breast_support::body())?;
-        if key == breast_support::SAG {
-            let support = if her { breast_support::default_support(piece.slot, item) } else { breast_support::support_of(&piece)? };
-            s.value = breast_support::held_sag(s.value, support);
+        if key == breast_support::SAG && !her {
+            s.value = breast_support::held_sag(s.value, breast_support::support_of(&piece)?);
         }
         if !her && let Some(own) = breast_support::slider_of(&piece, key) {
             s.value = own;
@@ -1598,6 +1599,10 @@ impl Menu {
         if let Some((name, false)) = preset {
             out.push(Line::new(Row::SaveOver(item), tab, PRESETS, format!("Save Over {name}"), String::new(), 'a', "q"));
         }
+        let is_hers = breast_support::support_of(&piece) == Some(0.0) && breast_support::set_in(&piece) == 0;
+        // Undo does not bring the settings of a top back, so it asks first.
+        let (value, flags) = if is_hers { ("As her body is", "") } else { ("", "q") };
+        out.push(Line::new(Row::HerOwn(item), tab, PRESETS, RESET_SHAPE, value.to_owned(), 'a', flags));
         for (k, (_, name, kind)) in SHAPE.iter().enumerate() {
             let (Some(s), Some(her)) = (self.slider(item, k), self.slider_or(item, k, true)) else { continue };
             let was = *self.shapes.borrow_mut().entry((item, k)).or_insert(s.value);
@@ -1610,7 +1615,6 @@ impl Menu {
             line.ends = s.ends;
             out.push(line);
         }
-        out.push(Line::new(Row::HerOwn(item), tab, &title, "Same as Her Body", String::new(), 'a', ""));
     }
 
     /// Only what is on. A piece that comes off leaves the list; undo and the clothes' own tabs bring it back.
@@ -1759,11 +1763,30 @@ impl Menu {
     pub(super) fn shown_ped(&self) -> usize {
         clothes::wardrobe_preview_ped().unwrap_or(self.ped)
     }
+
+    /// For the animations of `racemenu.asi`: who is shown, if that is not the player. Asked once per stand-in.
+    pub(super) fn shown_line(&self) -> String {
+        let ped = self.shown_ped();
+        if ped == self.ped {
+            return String::new();
+        }
+        let (of, mut id) = self.shown_id.get();
+        if of != ped || id.is_none() {
+            id = clothes::script_id(ped);
+            if of != ped {
+                tracing::info!("vi_body [outfits]: the stand-in {ped:#x} is {id:x?} for scripts");
+            }
+            self.shown_id.set((ped, id));
+        }
+        let [lo, hi] = id.unwrap_or_default();
+        format!("id\t{lo:x}\t{hi:x}\n")
+    }
 }
 
 const SAVED_OUTFITS: &str = "Saved Outfits";
 const BREAST_SHAPE: &str = "Breast Shape";
 const PRESETS: &str = "Presets";
+const RESET_SHAPE: &str = "Reset to Body Preset";
 const PRESET: &str = "Preset";
 
 /// A row of the menu as it is sent.
@@ -1966,7 +1989,8 @@ mod tests {
         do_it(m, "page\tp000000c8");
         assert_eq!((m.tab, state(m).contains("\npage\tBreast Shape\n")), (worn, true));
         let rows = m.rows();
-        assert_eq!((rows.len(), rows[2].name.as_str(), rows.last().unwrap().name.as_str()), (SHAPE.len() + 3, "Breast Sag", "Same as Her Body"));
+        assert_eq!((rows.len(), rows[2].name.as_str(), rows[3].name.as_str()), (SHAPE.len() + 3, RESET_SHAPE, "Breast Sag"));
+        assert!(line(m, "h000000c8").ends_with("\t\ta\tq"), "a support is something set too");
         for (_, name, kind) in SHAPE {
             assert!(!name.is_empty() && race_menu::slider(kind, &mut breast_support::body()).is_some(), "{name}");
         }

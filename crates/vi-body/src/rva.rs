@@ -319,6 +319,8 @@ pub const RVA_PUT_PIECE: usize = 0x0385_0C10;
 pub const RVA_LOCK: usize = 0x0000_4B40;
 pub const RVA_UNLOCK: usize = 0x04D9_DAB0;
 pub const RVA_NATIVES_LOCK: usize = 0x0AAD_44E0;
+/// `(entity, out: *mut [u64; 2], 2)`: the entity as the game's scripts name it. PLAYER_PED_ID is this for the player.
+pub const RVA_ENTITY_SCRIPT_ID: usize = 0x002A_6520;
 
 pub const RVA_FEED_POST_TYPE1: usize = 0x0225_C6F0;
 pub const RVA_FEED_GUARD: usize = 0x074F_6B00;

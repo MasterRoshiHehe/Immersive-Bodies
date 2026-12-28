@@ -3907,7 +3907,7 @@ pub struct BodyPhysicsConfig {
     pub hand_grip: f32,
     /// How far the breasts hang with gravity at rest ([`Self::SAG_RANGE`]; `0.0` = the game's shape, `1.0` = the most that keeps the skin
     /// whole): Breast Height lowered by up to 1.25 (not below -0.5) and the breast bone turned toward the ground by up
-    /// to 15 degrees. Clothes hold part of it up (`breast_support.json`).
+    /// to 15 degrees. The same with every top, unless `breast_support.json` has something for it.
     pub sag: f32,
     /// How much worn tops shape the breasts: 0 off, 1 as they are, 2 twice as tight.
     pub top_press: f32,
@@ -3916,7 +3916,7 @@ pub struct BodyPhysicsConfig {
 impl Default for BodyPhysicsConfig {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: Self::VERSION,
             breast: 1.0,
             butt: 1.0,
             softness: 0.5,
@@ -3928,7 +3928,7 @@ impl Default for BodyPhysicsConfig {
             forearm_contact: true,
             hand_push_mm: 45.0,
             hand_grip: 0.35,
-            sag: 0.5,
+            sag: 0.1,
             top_press: 1.0,
         }
     }
@@ -3937,6 +3937,9 @@ impl Default for BodyPhysicsConfig {
 impl BodyPhysicsConfig {
     /// From firm as implants, over the game's own shape at 0, to extremely saggy.
     pub const SAG_RANGE: (f32, f32) = (-1.0, 2.0);
+    /// 2: the sag is what shows. Before, the game's bra that she always has on below held 0.8 of it up.
+    const VERSION: u32 = 2;
+    const SHOWN_BEFORE_2: f32 = 0.2;
 
     fn not_given() -> f32 {
         f32::NAN
@@ -3948,6 +3951,7 @@ impl BodyPhysicsConfig {
         let fix = |v: f32, lo: f32, hi: f32, def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
         let softness = fix(self.softness, 0.0, 1.0, d.softness);
         let settling = fix(self.settling, 0.0, 1.0, d.settling);
+        let sag = fix(self.sag, Self::SAG_RANGE.0, Self::SAG_RANGE.1, d.sag);
         Self {
             schema_version: d.schema_version,
             breast: fix(self.breast, 0.0, 2.0, d.breast),
@@ -3961,7 +3965,7 @@ impl BodyPhysicsConfig {
             forearm_contact: self.forearm_contact,
             hand_push_mm: fix(self.hand_push_mm, 0.0, 80.0, d.hand_push_mm),
             hand_grip: fix(self.hand_grip, 0.0, 1.0, d.hand_grip),
-            sag: fix(self.sag, Self::SAG_RANGE.0, Self::SAG_RANGE.1, d.sag),
+            sag: if self.schema_version < Self::VERSION && sag > 0.0 { sag * Self::SHOWN_BEFORE_2 } else { sag },
             top_press: fix(self.top_press, 0.0, 2.0, d.top_press),
         }
     }
@@ -4337,8 +4341,10 @@ impl BodyStore {
 
     /// Creates the settings files that are missing, so the phone's settings app has something to open.
     pub fn write_missing_settings(&self) -> Result<(), String> {
-        if !self.physics_path().exists() {
-            self.save_physics(&BodyPhysicsConfig::default())?;
+        // An older file is written again as this version reads it, so that the phone shows the same.
+        let is_old = |c: BodyPhysicsConfig| c.schema_version < BodyPhysicsConfig::VERSION;
+        if !self.physics_path().exists() || Self::read_whole(&self.physics_path()).is_some_and(is_old) {
+            self.save_physics(&self.load_physics())?;
         }
         if !self.underwear_path().exists() {
             self.save_underwear(&UnderwearConfig::default())?;
@@ -4916,11 +4922,20 @@ mod tests {
         assert!(!hands.hand_contact && hands.forearm_contact);
         assert_eq!((hands.hand_push_mm, hands.hand_grip), (80.0, 0.0));
         // A file from before the hang: the default hang. Out of range goes back in.
-        assert_eq!(hands.sag, 0.5);
+        assert_eq!(hands.sag, 0.1);
         fs::write(store.physics_path(), r#"{"sag": 3}"#).unwrap();
         assert_eq!(store.load_physics().sag, 2.0);
         fs::write(store.physics_path(), r#"{"sag": -3}"#).unwrap();
         assert_eq!(store.load_physics().sag, -1.0);
+        // From when a bra held it up: what showed stays, once.
+        fs::write(store.physics_path(), r#"{"schema_version": 1, "sag": 2.0, "breast": 1.3}"#).unwrap();
+        assert!((store.load_physics().sag - 0.4).abs() < 1e-6 && (store.reload_physics().unwrap().sag - 0.4).abs() < 1e-6);
+        store.write_missing_settings().unwrap();
+        store.write_missing_settings().unwrap();
+        let now = store.load_physics();
+        assert!((now.sag - 0.4).abs() < 1e-6 && now.breast == 1.3);
+        fs::write(store.physics_path(), r#"{"schema_version": 1, "sag": -0.5}"#).unwrap();
+        assert_eq!(store.load_physics().sag, -0.5, "firm was never held up");
         let apart = BodyPhysicsConfig { softness: 0.9, butt_softness: 0.1, settling: 0.2, butt_settling: 0.8, ..Default::default() };
         store.save_physics(&apart).unwrap();
         assert_eq!(store.load_physics(), apart);

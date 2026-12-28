@@ -545,6 +545,24 @@ fn apply_locked(ped: usize, steps: &[Step], source: RequestSource<'_>) -> Result
     }
 }
 
+/// This ped as scripts and natives name it.
+pub(crate) fn script_id(ped: usize) -> Option<[u64; 2]> {
+    let b = base();
+    if b == 0 || !is_valid_ptr(ped) || current_script_ctx() == 0 {
+        return None;
+    }
+    let mut id = [0u64; 2];
+    unsafe {
+        let lock: extern "win64" fn(usize) = std::mem::transmute(b + rva::RVA_LOCK);
+        let unlock: extern "win64" fn(usize) = std::mem::transmute(b + rva::RVA_UNLOCK);
+        let script_id: extern "win64" fn(usize, *mut [u64; 2], u32) = std::mem::transmute(b + rva::RVA_ENTITY_SCRIPT_ID);
+        lock(b + rva::RVA_NATIVES_LOCK);
+        script_id(ped, &mut id, 2);
+        unlock(b + rva::RVA_NATIVES_LOCK);
+    }
+    (id != [0; 2]).then_some(id)
+}
+
 fn worn(ped: usize) -> Vec<WornPiece> {
     read_worn(ped, false)
 }

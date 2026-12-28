@@ -970,7 +970,7 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
     let wardrobe = none && outfit_menu::can_open(now, in_wardrobe);
     let text = (busy || none || now >= next_read).then(|| write_state(menu.as_ref(), outfit.as_deref(), wardrobe, &notice));
     let look = match &outfit {
-        Some(o) => write_look(o.shown_ped()),
+        Some(o) => write_look(o.shown_ped()).map(|t| t + &o.shown_line()),
         None => menu.as_ref().and_then(Menu::write_look),
     };
 

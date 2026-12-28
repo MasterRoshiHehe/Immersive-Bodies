@@ -90,10 +90,13 @@ const SPRING_TAGS: [u32; 4] = [
     joaat32("BM_R_Butt"),
 ];
 
+/// In [`FOLLOWERS`]: the bone lies between the breasts and takes the middle of both swings.
+const BOTH_BREASTS: usize = SPRING_TAGS.len();
+
 /// Garment bones, the spring they lie over and their share of its swing (Modmee's `cf_follow`).
 /// The shares over the breasts are fitted offline to 197 of the game's women's tops: how much of the swing the skin
 /// under each bone takes. A bra that takes all of it moves further than the skin it lies on.
-const FOLLOWERS: [(u32, usize, f32); 36] = [
+const FOLLOWERS: [(u32, usize, f32); 39] = [
     (joaat32("GM_BRA_L_Strap01_C"), 0, 0.05),
     (joaat32("GM_BRA_L_Breast01_C"), 0, 0.61),
     (joaat32("GM_BRA_L_Breast02_C"), 0, 0.63),
@@ -118,6 +121,10 @@ const FOLLOWERS: [(u32, usize, f32); 36] = [
     (joaat32("GM_U01_C_Spine3_LF"), 0, 0.12),
     (joaat32("GM_U01_C_Spine4_RF"), 1, 0.64),
     (joaat32("GM_U01_C_Spine3_RF"), 1, 0.12),
+    // The cloth between the breasts goes with the cloth beside it (fitted to 271 tops).
+    (joaat32("GM_U01_C_Spine3_CF"), BOTH_BREASTS, 0.28),
+    (joaat32("GM_U01_C_Spine4_CF"), BOTH_BREASTS, 0.62),
+    (joaat32("GM_U01_C_Spine5_CF"), BOTH_BREASTS, 0.03),
     (joaat32("GM_L01_L_ThighButt_CB"), 2, 1.0),
     (joaat32("GM_U01_L_ThighButt_CB"), 2, 1.0),
     (joaat32("GM_L01_C_Pelvis_LB"), 2, 0.6),
@@ -627,7 +634,10 @@ impl Set {
 
         let mut followers: Vec<Follower> = FOLLOWERS
             .iter()
-            .filter(|&&(_, spring, _)| springs[spring].is_some())
+            .filter(|&&(_, spring, _)| match spring {
+                BOTH_BREASTS => springs[0].is_some() && springs[1].is_some(),
+                one => springs[one].is_some(),
+            })
             .filter_map(|&(tag, spring, weight)| {
                 let (bone, parent) = known(tag)?;
                 Some(Follower { bone, parent, spring, weight, local: Base::default() })
@@ -1087,6 +1097,7 @@ impl Set {
             largest = largest.max(shown);
             unsafe { pose.set_local_t(p.slot, s.local.put(into_parent(off, p.pq, p.ps))) };
         }
+        let both = out[0].add(out[1]).scale(0.5);
         for f in &mut self.followers {
             let (Some(slot), Some(pslot)) = (unsafe { pose.slot(f.bone) }, unsafe { pose.slot(f.parent) }) else {
                 continue;
@@ -1095,7 +1106,7 @@ impl Set {
                 continue;
             };
             if f.local.take(now) {
-                let add = into_parent(out[f.spring].scale(f.weight), pq, ps);
+                let add = into_parent(out.get(f.spring).copied().unwrap_or(both).scale(f.weight), pq, ps);
                 unsafe { pose.set_local_t(slot, f.local.put(add)) };
             }
         }
@@ -1427,6 +1438,38 @@ mod tests {
         assert_eq!(shares(0), shares(1));
         assert_eq!(shares(2), shares(3));
         assert!(FOLLOWERS.iter().all(|f| f.2 > 0.0 && f.2 <= 1.0));
+    }
+
+    #[test]
+    fn the_cloth_between_the_breasts_swings_with_the_middle_of_both() {
+        fn with_middle(tag: u32) -> Option<i32> {
+            if tag == joaat32("GM_U01_C_Spine4_CF") { Some(10) } else { index_of(tag) }
+        }
+        let mut parents = PARENTS.to_vec();
+        parents.push(1);
+        let mut locals = LOCAL.to_vec();
+        locals.push([0.0, 0.15, 0.0]);
+        let mut f = Fake::with(&parents, &locals);
+        let mut set = unsafe { Set::resolve(f.at(), with_middle) }.expect("springs");
+        let cfg = still();
+        let (mut t, mut peak, mut apart) = (0.0, 0.0f32, 0.0f32);
+        for _ in 0..240 {
+            t += DT;
+            f.game_pose(bob(t), true);
+            // The left breast is bigger, so the two do not swing alike.
+            f.size(2, 2.2);
+            f.game_pose(0.0, false);
+            let rest = [2, 3, 10].map(|b| f.object(b));
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
+            let now = [2, 3, 10].map(|b| f.object(b));
+            for k in 0..3 {
+                let [left, right, middle] = std::array::from_fn(|i| now[i][k] - rest[i][k]);
+                assert!((middle - (left + right) / 2.0 * 0.62).abs() < 1e-5, "{left} {right} {middle}");
+                peak = peak.max(middle.abs());
+                apart = apart.max((left - right).abs());
+            }
+        }
+        assert!(peak > 0.003 && apart > 0.001, "middle {peak} m, breasts {apart} m apart");
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //! `mods/body_studio/breast_support.json` `{"items": {"0xITEM[:0xVARIANT]": ...}}` is written by the outfit menu ([`set`],
 //! [`clear`]) and read here every 0.5 s. An entry is a number, the support alone (`0.0..2.0`), or
 //! `{"support": 0.5, "tightness": 1.0, "set": 3, "gcbreasts": 1.2, "sag": 0.4}` with any of [`SLIDERS`]. A piece without a
-//! support or tightness gets a default by its kind ([`default_support`], [`default_tightness`]). What she wears holds as
-//! much as its firmest piece and presses as much as its tightest.
+//! support holds nothing up, so that the breasts are those of her body with every top that the player has not changed.
+//! Without a tightness it gets a default by its kind ([`default_tightness`]). What she wears holds as much as its firmest
+//! piece and presses as much as its tightest.
 //!
 //! A slider that is set takes the place of the one of her body while the piece is worn; the others stay hers. With two
 //! such pieces on, the one that was changed last (`set`, a count) wins, so that a change always shows.
@@ -42,18 +43,9 @@ const CLOSED: [u32; 11] = [
 /// Can be open in front: shirts, hoodies, jackets, body warmers, coats, vests, other tops.
 const OPEN: [u32; 7] = [0x1B3E_549C, 0x70D4_BE6A, 0xB82D_0DBA, 0xAC64_1C9A, 0xE06D_30CE, 0x485E_E834, 0x96B7_9275];
 
-/// Support a piece has when the file does not name it: a bra or swimsuit 0.8, a closed top or one-piece 0.5, a top
-/// that can be open 0.3, anything else (not over the chest) 0.
-pub(crate) fn default_support(slot: u32, item: u32) -> f32 {
-    if item == GAME_BRA || FIRM_SLOTS.contains(&slot) {
-        0.8
-    } else if CLOSED.contains(&slot) {
-        0.5
-    } else if OPEN.contains(&slot) {
-        0.3
-    } else {
-        0.0
-    }
+/// Whether pieces of this kind go over the chest.
+fn is_over_chest(slot: u32, item: u32) -> bool {
+    item == GAME_BRA || FIRM_SLOTS.contains(&slot) || CLOSED.contains(&slot) || OPEN.contains(&slot)
 }
 
 /// How tight a piece sits when the file has no `tightness` for it (0 presses nothing, 2 is far too small). How close its
@@ -467,12 +459,12 @@ pub fn poll(now: u64, root: &Path) {
     });
 }
 
-/// Support of one piece, for the outfit menu: its colour in the file, then the piece in any colour, then its kind.
+/// Support of one piece, for the outfit menu: its colour in the file, then the piece in any colour, or none.
 /// `None` for what does not hold the chest.
 pub(crate) fn support_of(piece: &WornPiece) -> Option<f32> {
     with_rt(|rt| {
         let named = rt.items.keys().any(|k| k.0 == piece.item);
-        (named || default_support(piece.slot, piece.item) > 0.0).then(|| support_in(&rt.items, piece))
+        (named || is_over_chest(piece.slot, piece.item)).then(|| support_in(&rt.items, piece))
     })
 }
 
@@ -481,7 +473,7 @@ fn entry_in<'a>(items: &'a Items, p: &WornPiece) -> Option<&'a Entry> {
 }
 
 fn support_in(items: &Items, p: &WornPiece) -> f32 {
-    entry_in(items, p).and_then(|e| e.support).unwrap_or_else(|| default_support(p.slot, p.item))
+    entry_in(items, p).and_then(|e| e.support).unwrap_or(0.0)
 }
 
 /// What she wears holds as much as its firmest piece ([`SUPPORT_RANGE`]).
@@ -516,18 +508,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_file_wins_then_the_kind_of_piece() {
+    fn only_the_file_holds_the_breasts_up() {
         let items = parse(r#"{"items": {"0x10": 0.1, "0x10:0x2": 0.9, "0x20": 7, "nonsense": 1, "0x30": "x"}}"#).unwrap();
         assert_eq!(items.len(), 2 + 1, "two good keys and 0x20 clamped");
         let tee = 0xB717_4333;
         assert_eq!(support_in(&items, &w(0x10, 1, tee)), 0.1);
         assert_eq!(support_in(&items, &w(0x10, 2, tee)), 0.9);
         assert_eq!(support_in(&items, &w(0x20, 0, tee)), 2.0);
-        assert_eq!(support_in(&items, &w(0x40, 0, tee)), 0.5);
-        assert_eq!(support_in(&items, &w(0x40, 0, 0xA997_270C)), 0.8);
-        assert_eq!(support_in(&items, &w(GAME_BRA, 0, 0)), 0.8);
-        assert_eq!(support_in(&items, &w(0x40, 0, 0x70D4_BE6A)), 0.3);
-        assert_eq!(support_in(&items, &w(0x40, 0, 0xD7C6_BADD)), 0.0, "shoes hold nothing up");
+        for (item, slot) in [(0x40, tee), (0x40, 0xA997_270C), (GAME_BRA, 0), (0x40, 0x70D4_BE6A), (0x40, 0xD7C6_BADD)] {
+            assert_eq!(support_in(&items, &w(item, 0, slot)), 0.0, "{item:x} {slot:x} is as her body is");
+        }
         assert!(parse("{\"items\": ").is_none());
         assert_eq!(parse(&write(&items)).unwrap(), items);
     }
@@ -540,7 +530,7 @@ pub(crate) mod tests {
         std::fs::write(&file, r#"{"items": {"0xF001": 0.25, "0xF002:0x5": 0.9}}"#).unwrap();
         poll(10_000, &root);
         let tee = |item, variant| w(item, variant, 0xB717_4333);
-        assert_eq!((support_of(&tee(0xF001, 1)), support_of(&tee(0xF002, 5)), support_of(&tee(0xF003, 1))), (Some(0.25), Some(0.9), Some(0.5)));
+        assert_eq!((support_of(&tee(0xF001, 1)), support_of(&tee(0xF002, 5)), support_of(&tee(0xF003, 1))), (Some(0.25), Some(0.9), Some(0.0)));
         assert_eq!(support_of(&w(0xF004, 1, 0xD7C6_BADD)), None, "shoes");
         set(&tee(0xF002, 5), SAG, Some(0.7));
         set(&tee(0xF002, 5), "gcbreasts", Some(1.5));
@@ -552,10 +542,10 @@ pub(crate) mod tests {
         let entry = Entry { support: Some(0.9), sliders: Sliders::from([("gcbreasts", 1.5), (SAG, 0.7)]), set: 2, ..Default::default() };
         assert_eq!(parse(&text).unwrap(), BTreeMap::from([((0xF002, None), entry)]), "{text}");
         poll(11_200, &root);
-        assert_eq!((support_of(&tee(0xF001, 1)), support_of(&tee(0xF002, 5))), (Some(0.5), Some(0.9)));
+        assert_eq!((support_of(&tee(0xF001, 1)), support_of(&tee(0xF002, 5))), (Some(0.0), Some(0.9)));
         assert_eq!((slider_of(&tee(0xF002, 8), SAG), set_in(&tee(0xF002, 8))), (Some(0.7), 2), "in every colour");
         set(&tee(0xF002, 5), SAG, None);
-        assert_eq!((support_of(&tee(0xF002, 5)), set_in(&tee(0xF002, 5))), (Some(0.5), 1), "as its kind holds");
+        assert_eq!((support_of(&tee(0xF002, 5)), set_in(&tee(0xF002, 5))), (Some(0.0), 1), "as her body");
         clear(0xF002);
         std::fs::remove_dir_all(&root).unwrap();
     }
