@@ -24,7 +24,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use body_core::{CharacterSlot, HiddenUnderwear, UnderwearConfig, UnderwearPiece};
+use body_core::{CharacterSlot, HiddenUnderwear, PickedWith, UnderwearConfig, UnderwearPiece};
 
 use crate::underwear_keep::{BANDEAUS, KEEP, OFFERED_BOTTOMS};
 use crate::wardrobe_naked::{self as clothes, Step, WornPiece};
@@ -241,9 +241,82 @@ fn is_below_clothes(p: &WornPiece, worn: &[WornPiece]) -> bool {
             && (wears(&TOPS) || wears(&OPEN_TOPS) || wears(&[BASE_BOTTOMS])))
 }
 
+/// Slots that make an outfit what it is; shoes and accessories may change without that.
+fn is_outfit_slot(slot: u32) -> bool {
+    TOPS.contains(&slot) || OPEN_TOPS.contains(&slot) || BOTTOMS.contains(&slot) || ONE_PIECES.contains(&slot) || slot == SWIMSUITS
+}
+
+/// The tops, bottoms and one-pieces in `worn`, sorted: what tells one outfit from another.
+fn outer(worn: &[WornPiece]) -> Vec<u32> {
+    let mut list: Vec<u32> =
+        worn.iter().filter(|p| p.item != 0 && is_outfit_slot(p.slot)).map(|p| p.item).collect();
+    list.sort_unstable();
+    list.dedup();
+    list
+}
+
+/// Notes each picked piece of underwear that is worn, with the clothes around it, so that the same outfit brings it
+/// back as the player's when it is worn again from a saved outfit or a wardrobe row.
+fn note_outfits(c: &mut HiddenUnderwear, worn: &[WornPiece]) {
+    let with = outer(worn);
+    let picked: Vec<u32> = worn
+        .iter()
+        .filter(|p| p.item != 0 && SLOTS.contains(&p.slot) && c.picked.contains(&p.item))
+        .map(|p| p.item)
+        .collect();
+    for item in picked {
+        // The newest last: the oldest goes first when the list is full.
+        c.outfits.retain(|o| !(o.item == item && o.with == with));
+        if c.outfits.len() >= MAX_KNOWN {
+            c.outfits.remove(0);
+        }
+        c.outfits.push(PickedWith { item, with: with.clone() });
+    }
+}
+
+/// Underwear the player takes off while the rest of the outfit stays is no part of it any more.
+fn drop_outfits(c: &mut HiddenUnderwear, before: &[WornPiece], after: &[WornPiece]) {
+    if after.is_empty() || outer(before) != outer(after) {
+        return;
+    }
+    let with = outer(after);
+    for p in before.iter().filter(|p| p.item != 0 && SLOTS.contains(&p.slot) && !has(after, p.item)) {
+        c.outfits.retain(|o| !(o.item == p.item && o.with == with));
+    }
+}
+
+/// Whether `p` came back with the very clothes it was picked with.
+fn picked_with(c: &HiddenUnderwear, p: &WornPiece, worn: &[WornPiece]) -> bool {
+    c.outfits.iter().any(|o| o.item == p.item) && {
+        let with = outer(worn);
+        c.outfits.iter().any(|o| o.item == p.item && o.with == with)
+    }
+}
+
+/// A whole outfit arrives (a saved outfit or wardrobe row put on, a load, a respawn): underwear that comes back with
+/// the clothes it was picked with is a pick again, for as long as it is worn. Not for one piece changed in the
+/// wardrobe, where the game puts the bra worn last back on by itself.
+fn revive_picks(c: &mut HiddenUnderwear, worn: &[WornPiece]) -> Vec<u32> {
+    let back: Vec<u32> = worn
+        .iter()
+        .filter(|p| p.item != 0 && SLOTS.contains(&p.slot) && !c.picked.contains(&p.item) && picked_with(c, p, worn))
+        .map(|p| p.item)
+        .collect();
+    for &item in &back {
+        note(&mut c.picked, item);
+        c.forced.retain(|&f| f != item);
+    }
+    back
+}
+
 /// `new` is the piece that the player is looking at right now.
 fn is_forced(c: &HiddenUnderwear, p: &WornPiece, worn: &[WornPiece], new: Option<u32>) -> bool {
-    if p.item == 0 || new == Some(p.item) || !SLOTS.contains(&p.slot) || c.picked.contains(&p.item) || c.layer.iter().any(|l| l.item == p.item) {
+    if p.item == 0
+        || new == Some(p.item)
+        || !SLOTS.contains(&p.slot)
+        || c.picked.contains(&p.item)
+        || c.layer.iter().any(|l| l.item == p.item)
+    {
         return false;
     }
     if is_kept(p.item) {
@@ -485,6 +558,8 @@ fn follow(c: &mut HiddenUnderwear, before: &[WornPiece], after: &[WornPiece]) {
         c.forced.retain(|&f| f != item);
     }
     note_company(c, before, after);
+    drop_outfits(c, before, after);
+    note_outfits(c, after);
     let came = fillers(c, before, after);
     // A top that stays by now is the player's own.
     c.fill.retain(|f| !(has(after, f[0]) && has(after, f[1])) || came.contains(f));
@@ -601,6 +676,15 @@ pub(crate) fn extend_steps(
             if s.from_menu && c.hidden {
                 follow(c, &s.player[at], worn);
             }
+            if c.hidden {
+                let back = revive_picks(c, worn);
+                if !back.is_empty() {
+                    tracing::info!("vi_body [underwear]: {slot:?} picked with this outfit before: {back:08x?}");
+                }
+                if !just_loaded(now) {
+                    note_outfits(c, worn);
+                }
+            }
             s.from_menu = false;
             s.player[at] = worn.to_vec();
         }
@@ -664,6 +748,10 @@ pub(crate) fn preview_steps(slot: CharacterSlot, worn: &[WornPiece], for_player:
         let new = only_new(c, &s.player[at], worn);
         note_company(c, &s.player[at], worn);
         if for_player {
+            let back = revive_picks(c, worn);
+            if !back.is_empty() {
+                tracing::info!("vi_body [underwear]: {slot:?} picked with this outfit before: {back:08x?}");
+            }
             remember(c, worn, new);
         } else {
             note_seen(c, worn, new);
@@ -774,10 +862,102 @@ mod tests {
         plan(c, worn, None, outside, |_| true).iter().map(|x| (x.item, x.add)).collect()
     }
 
+    /// A whole outfit is put on the player.
+    fn worn_again(c: &mut HiddenUnderwear, worn: &[WornPiece]) -> Vec<(u32, bool)> {
+        revive_picks(c, worn);
+        steps(c, worn, true)
+    }
+
     fn picks(c: &mut HiddenUnderwear, before: &[WornPiece], after: &[WornPiece]) {
         if let Some(i) = only_new(c, before, after) {
             note(&mut c.picked, i);
         }
+    }
+
+    #[test]
+    fn a_picked_g_string_comes_back_with_its_saved_outfit() {
+        const SHOES: u32 = 0xD7C6_BADD;
+        const SHADES: u32 = 0xD49A_5421;
+        const HOODIES: u32 = 0x70D4_BE6A;
+        let g = w(0xAD9D_1171, UNDIES);
+        let (shoes, shades) = (w(0x5845_B63A, SHOES), w(0xAA43_93DC, SHADES));
+        let mut c = HiddenUnderwear { hidden: true, picked: vec![g.item], ..Default::default() };
+        // Worn as picked, then saved into a row.
+        note_outfits(&mut c, &[g, shoes, shades]);
+        // Shoes and glasses don't make an outfit: they may change.
+        assert_eq!(c.outfits, vec![PickedWith { item: g.item, with: vec![] }]);
+        note_outfits(&mut c, &[shades, g, shoes]);
+        assert_eq!(c.outfits.len(), 1, "noted once");
+        // Taken off for something else: no pick any more.
+        forget_picks(&mut c, &[g, shoes, shades], &[shoes, shades]);
+        assert!(c.picked.is_empty());
+        // The row is worn again: it stays, in any order.
+        assert!(worn_again(&mut c, &[shades, shoes, g]).is_empty());
+        assert!(!c.forced.contains(&g.item));
+        assert!(c.picked.contains(&g.item), "a pick again while worn");
+        c.picked.clear();
+        assert!(worn_again(&mut c, &[g, w(9, SHOES)]).is_empty(), "other shoes");
+        c.picked.clear();
+        // The same G-string with clothes it was never picked with is the game's again.
+        let hoodie = w(0x1BE2_FD88, HOODIES);
+        assert_eq!(worn_again(&mut c, &[g, w(1, 0x1D4C_528A)]), vec![(g.item, false)]);
+        assert_eq!(worn_again(&mut c, &[g, shoes, shades, hoodie]), vec![(g.item, false)]);
+        // Only picks are noted.
+        let bra = w(0x4940_0CA6, BRA);
+        note_outfits(&mut c, &[bra, shoes]);
+        assert!(c.outfits.iter().all(|o| o.item != bra.item));
+    }
+
+    #[test]
+    fn a_pick_with_a_dress_stays_with_that_dress_until_taken_off() {
+        const DRESS: u32 = ONE_PIECES[0];
+        let (g, dress, other) = (w(0xAD9D_1171, UNDIES), w(0x0D2E_5500, DRESS), w(0x0D2E_5501, DRESS));
+        let mut c = HiddenUnderwear { hidden: true, picked: vec![g.item], ..Default::default() };
+        note_outfits(&mut c, &[dress, g]);
+        assert_eq!(c.outfits, vec![PickedWith { item: g.item, with: vec![dress.item] }]);
+        c.picked.clear();
+        assert!(worn_again(&mut c, &[g, dress]).is_empty(), "the saved dress brings it");
+        c.picked.clear();
+        assert_eq!(worn_again(&mut c, &[g, other]), vec![(g.item, false)], "another dress does not");
+        // Taken off in the wardrobe with the dress kept on: it is no part of that outfit any more.
+        c.picked.push(g.item);
+        follow(&mut c, &[dress, g], &[dress]);
+        assert!(c.outfits.is_empty());
+        assert_eq!(worn_again(&mut c, &[g, dress]), vec![(g.item, false)]);
+    }
+
+    #[test]
+    fn todays_row_needs_the_g_string_picked_once_more() {
+        const SHOES: u32 = 0xD7C6_BADD;
+        let (g, shoes) = (w(0xAD9D_1171, UNDIES), w(0x5845_B63A, SHOES));
+        // Saved before the list existed: the game's, as before.
+        let mut c = HiddenUnderwear { hidden: true, forced: vec![g.item], ..Default::default() };
+        assert_eq!(worn_again(&mut c, &[g, shoes]), vec![(g.item, false)]);
+        // Picked again in the wardrobe with shoes on, then taken off for something else.
+        follow(&mut c, &[shoes], &[shoes, g]);
+        assert!(c.picked.contains(&g.item));
+        follow(&mut c, &[shoes, g], &[shoes, w(1, 0x1D4C_528A)]);
+        assert!(!c.picked.contains(&g.item));
+        // The row from before is shoes and the G-string: it stays now.
+        assert!(worn_again(&mut c, &[g, shoes]).is_empty());
+        c.picked.clear();
+        // After a restart: the list is in the file.
+        let back: HiddenUnderwear = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        let mut back = back;
+        assert!(worn_again(&mut back, &[g, shoes]).is_empty());
+    }
+
+    #[test]
+    fn the_list_of_picked_outfits_keeps_the_newest() {
+        let mut c = HiddenUnderwear { hidden: true, picked: vec![7], ..Default::default() };
+        for i in 0..(MAX_KNOWN as u32 + 5) {
+            note_outfits(&mut c, &[w(7, UNDIES), w(100 + i, 0x1D4C_528A)]);
+        }
+        assert_eq!(c.outfits.len(), MAX_KNOWN);
+        assert_eq!(c.outfits.last().unwrap().with, vec![100 + MAX_KNOWN as u32 + 4]);
+        assert_eq!(c.outfits[0].with, vec![105]);
+        let old: HiddenUnderwear = serde_json::from_str(r#"{"hidden": true, "chosen": [7]}"#).unwrap();
+        assert!(old.outfits.is_empty(), "files from before keep working");
     }
 
     #[test]

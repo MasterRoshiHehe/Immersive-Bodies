@@ -4081,6 +4081,16 @@ pub struct HiddenUnderwear {
     pub fill: Vec<[u32; 2]>,
     /// The player's own bottom layer, worn wherever the game would put its underwear or nothing.
     pub layer: Vec<UnderwearPiece>,
+    /// Underwear the player picked, each with the other clothes it was worn with. It is the player's again whenever
+    /// exactly those clothes come back with it: a saved outfit, a wardrobe row.
+    pub outfits: Vec<PickedWith>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickedWith {
+    pub item: u32,
+    /// The other clothes, sorted.
+    pub with: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
