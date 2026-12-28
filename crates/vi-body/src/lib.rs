@@ -16,6 +16,7 @@ mod bones;
 mod char_catalog;
 mod char_mix;
 mod char_people;
+mod chest_fit;
 mod detour;
 mod face_bones;
 mod face_lips;

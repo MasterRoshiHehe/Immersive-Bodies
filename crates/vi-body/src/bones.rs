@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use body_core::{BodyPreset, BoneSculpt, GarmentRefitConfig};
 
 use crate::detour;
-use crate::{face_bones, jiggle};
+use crate::{chest_fit, face_bones, jiggle};
 use crate::rva::{
     ENTRY_CR_SKELETON_POSE_UPDATE, ENTRY_CR_SKELETON_UPDATE, RVA_CR_SKELETON_POSE_UPDATE,
     RVA_CR_SKELETON_UPDATE, Vec3, bone_index_from_tag, is_valid_ptr, rd,
@@ -312,6 +312,11 @@ struct TrackedSkel {
     gm_calf_idx: [i32; 16],
     gm_shoulder_idx: [i32; 9],
     gm_breast_idx: [i32; BREAST_FOLLOW.len()],
+    /// How much of `chest_fit` counts, and where it puts each clothing bone (index -1 = not on this skeleton).
+    chest_share: f32,
+    chest_fit: [(i32, u32, chest_fit::BonePose); chest_fit::BONES],
+    /// Room for the clothing bones that `chest_fit` has placed: the breast sliders are already in that place.
+    chest_fit_push: f32,
 }
 
 /// Smallest and largest breast bone scale that is applied.
@@ -478,8 +483,22 @@ pub fn refresh_tracked_skeletons(
         let bones = preset.bones;
         let gm = garment_zone_offsets_m_with(preset, refit, *extra);
         let gm_active = gm.iter().any(|&v| v.abs() > 0.0005);
-        if !is_valid_ptr(skel) || (bones.is_neutral() && !gm_active) {
+        let chest_share = chest_fit::share(is_male, preset, refit);
+        if !is_valid_ptr(skel) || (bones.is_neutral() && !gm_active && chest_share <= 0.0) {
             continue;
+        }
+        let mut chest_fit = chest_fit::poses(preset).map(|(tag, pose)| (-1i32, tag, pose));
+        let mut chest_fit_push = gm[0];
+        if chest_share > 0.0 {
+            for (idx, tag, _) in &mut chest_fit {
+                *idx = bone_index_from_tag(skel, *tag).unwrap_or(-1);
+            }
+            let mut within = preset.clone();
+            for id in chest_fit::GROWTH {
+                within.set_morph(id, preset.get_morph(id).min(1.0));
+            }
+            chest_fit_push += (garment_zone_offsets_m_with(&within, refit, *extra)[0] - gm[0]) * chest_share;
+            chest_fit::log_once(preset, chest_share);
         }
         let mut penis_idx = [-1i32; 6];
         let mut scrotum_idx = [-1i32; 3];
@@ -608,6 +627,9 @@ pub fn refresh_tracked_skeletons(
             gm_calf_idx,
             gm_shoulder_idx,
             gm_breast_idx,
+            chest_share,
+            chest_fit,
+            chest_fit_push,
         });
     }
     let any = !next.is_empty();
@@ -848,6 +870,55 @@ unsafe fn move_gm_bone(
         let scaled_lt = Vec3::new(ps_r[0] * new_lt[0], ps_r[1] * new_lt[1], ps_r[2] * new_lt[2]);
         let ot = Vec3::new(pt_r[0], pt_r[1], pt_r[2]).add(pq.rotate_vec(scaled_lt));
         unsafe { std::ptr::write_unaligned((dst + 0x10) as *mut [f32; 4], [ot.x, ot.y, ot.z, 0.0]) };
+    }
+}
+
+/// Gives a `GM_*` bone a new place, turn and size in the space of its parent, and brings its object transform along.
+unsafe fn set_gm_bone(
+    pose_buf: usize,
+    obj_base: usize,
+    remap_base: usize,
+    total_bones: i32,
+    active_slots: i32,
+    part0_count: i32,
+    part0_parents: usize,
+    extra_parents: usize,
+    bone_idx: i32,
+    pose: impl Fn(chest_fit::BonePose) -> chest_fit::BonePose,
+) {
+    if bone_idx < 0 || bone_idx >= total_bones {
+        return;
+    }
+    let sl = unsafe { rd::<i16>(remap_base + (bone_idx as usize) * 2) }.unwrap_or(-1);
+    if sl < 0 || (sl as i32) >= active_slots {
+        return;
+    }
+    let lp = pose_buf + (sl as usize) * 0x30;
+    let (Some(turn), Some(place), Some(size)) = (
+        unsafe { rd::<[f32; 4]>(lp) },
+        unsafe { rd::<[f32; 4]>(lp + 0x10) },
+        unsafe { rd::<[f32; 4]>(lp + 0x20) },
+    ) else {
+        return;
+    };
+    // A bone that holds no place yet stays as it is, like in `breast_follow`.
+    if place[..3].iter().map(|v| v * v).sum::<f32>() < 0.015 * 0.015 {
+        return;
+    }
+    let new = pose(chest_fit::BonePose {
+        place: [place[0], place[1], place[2]],
+        turn,
+        size: [size[0], size[1], size[2]],
+    });
+    unsafe {
+        std::ptr::write_unaligned(lp as *mut [f32; 4], new.turn);
+        std::ptr::write_unaligned((lp + 0x10) as *mut [f32; 4], [new.place[0], new.place[1], new.place[2], place[3]]);
+        // The size goes through `scale_single_bone`, which also sets the object transform from the new pose.
+        std::ptr::write_unaligned((lp + 0x20) as *mut [f32; 4], [new.size[0], new.size[1], new.size[2], size[3]]);
+        scale_single_bone(
+            pose_buf, obj_base, remap_base, total_bones, active_slots,
+            part0_count, part0_parents, extra_parents, bone_idx, [1.0; 3],
+        );
     }
 }
 
@@ -1111,6 +1182,44 @@ unsafe fn apply_bones_to_skel(skel: usize, entry: &TrackedSkel) {
         }
     }
 
+    // Breast sliders past 100%: the clothing bones over the chest go where the skin goes. First, because the breast
+    // bones and the room below come on top.
+    let local = |bidx: i32| -> Option<chest_fit::BonePose> {
+        if bidx < 0 || bidx >= total_bones {
+            return None;
+        }
+        let sl = unsafe { rd::<i16>(remap_base + (bidx as usize) * 2) }?;
+        if sl < 0 || i32::from(sl) >= active_slots {
+            return None;
+        }
+        let lp = pose_buf + (sl as usize) * 0x30;
+        unsafe { Some(chest_fit::BonePose { turn: rd(lp)?, place: rd(lp + 0x10)?, size: rd(lp + 0x20)? }) }
+    };
+    let chest_fitted = entry.chest_share > 0.0
+        && entry.chest_fit.iter().any(|(bidx, tag, _)| {
+            local(*bidx).is_some_and(|p| chest_fit::moved_by_the_game(*tag, p.place, p.size))
+        });
+    if entry.chest_share > 0.0 {
+        for (bidx, tag, fit) in &entry.chest_fit {
+            if !chest_fitted {
+                if let Some(game) = local(*bidx) {
+                    chest_fit::sample(*tag, game, None);
+                }
+                continue;
+            }
+            unsafe {
+                set_gm_bone(
+                    pose_buf, obj_base, remap_base, total_bones, active_slots,
+                    part0_count, part0_parents, extra_parents, *bidx, |game| {
+                        let placed = chest_fit::blend(game, *fit, entry.chest_share);
+                        chest_fit::sample(*tag, game, Some(placed));
+                        placed
+                    },
+                );
+            }
+        }
+    }
+
     // The clothes over the chest go where the breast bones take the skin under them. Before the room below, which
     // comes on top.
     if entry.gm_breast_grow > 0.0 {
@@ -1142,7 +1251,11 @@ unsafe fn apply_bones_to_skel(skel: usize, entry: &TrackedSkel) {
             }
         }
     };
-    push_gm_zone(&entry.gm_chest_idx, entry.gm_chest_scale, false);
+    let placed = |bidx: i32| chest_fitted && entry.chest_fit.iter().any(|b| b.0 == bidx);
+    let fitted = entry.gm_chest_idx.map(|b| if placed(b) { b } else { -1 });
+    let others = entry.gm_chest_idx.map(|b| if placed(b) { -1 } else { b });
+    push_gm_zone(&fitted, entry.chest_fit_push, false);
+    push_gm_zone(&others, entry.gm_chest_scale, false);
     push_gm_zone(&entry.gm_butt_idx, entry.gm_butt_scale, false);
     push_gm_zone(&entry.gm_waist_idx, entry.gm_waist_scale, false);
     push_gm_zone(&entry.gm_thigh_idx, entry.gm_thigh_scale, false);
@@ -1679,6 +1792,43 @@ mod tests {
             assert!((placed[i] - expect[i]).abs() < 1e-5, "{placed:?} {expect:?}");
         }
         assert_eq!(read(pose + 3 * 0x30), [0.0; 3]);
+    }
+
+    #[test]
+    fn a_clothing_bone_gets_a_new_place_turn_and_size() {
+        // Root, spine bone turned a quarter about z, clothing bone, one bone that holds no place yet.
+        const N: usize = 4;
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        let parents: [i16; N] = [-1, 0, 1, 1];
+        let mut buf = vec![0f32; N * 24 + 12 + N];
+        let pose = buf.as_mut_ptr() as usize;
+        let (obj, remap) = (pose + N * 0x30 + 0x30, pose + N * 0x60 + 0x30);
+        unsafe {
+            for i in 0..N {
+                ((remap + i * 2) as *mut i16).write(i as i16);
+            }
+            ((pose + 2 * 0x30) as *mut [f32; 4]).write([0.0, 0.0, 0.0, 1.0]);
+            ((pose + 2 * 0x30 + 0x10) as *mut [f32; 3]).write([0.027, 0.165, 0.087]);
+            ((pose + 2 * 0x30 + 0x20) as *mut [f32; 3]).write([1.0; 3]);
+            ((obj + 0x30) as *mut [f32; 4]).write([0.0, 0.0, q, q]);
+            ((obj + 0x30 + 0x10) as *mut [f32; 3]).write([1.0, 2.0, 3.0]);
+            ((obj + 0x30 + 0x20) as *mut [f32; 3]).write([1.0; 3]);
+        }
+        let want = chest_fit::BonePose { place: [0.02, 0.24, 0.09], turn: [0.0, 0.0, q, q], size: [1.6, 1.9, 1.5] };
+        let n = N as i32;
+        for bone in [2, 3, -1] {
+            unsafe { set_gm_bone(pose, obj, remap, n, n, n, parents.as_ptr() as usize, 0, bone, |_| want) };
+        }
+        let read = |at: usize| unsafe { (at as *const [f32; 4]).read_unaligned() };
+        let near = |a: [f32; 4], b: [f32; 4]| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5), "{a:?} {b:?}");
+        let (local, object) = (pose + 2 * 0x30, obj + 2 * 0x30);
+        near(read(local), want.turn);
+        near(read(local + 0x10), [0.02, 0.24, 0.09, 0.0]);
+        near(read(local + 0x20), [1.6, 1.9, 1.5, 0.0]);
+        near(read(object), [0.0, 0.0, 1.0, 0.0]); // two quarter turns
+        near(read(object + 0x10), [1.0 - 0.24, 2.0 + 0.02, 3.09, 0.0]);
+        near(read(object + 0x20), [1.6, 1.9, 1.5, 0.0]);
+        near(read(pose + 3 * 0x30 + 0x20), [0.0; 4]);
     }
 
     #[test]

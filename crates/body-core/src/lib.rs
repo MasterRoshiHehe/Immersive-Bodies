@@ -3836,6 +3836,8 @@ pub struct GarmentRefitConfig {
     pub schema_version: u32,
     /// Enable automatic anti-clip cloth conform in Studio and `GM_*` refit in-game.
     pub enabled: bool,
+    /// Lays tops over the breasts bone by bone when a breast slider is past 100% (`false` = the game's own way).
+    pub chest_shape: bool,
     /// Minimum skin-to-cloth clearance in millimeters (`0.0..=10.0`, default `2.5 mm`).
     pub clearance_mm: f32,
     /// Laplacian fabric smoothing iterations after anti-clip push-out (`0..=6`, default `3`).
@@ -3852,6 +3854,7 @@ impl Default for GarmentRefitConfig {
         Self {
             schema_version: 1,
             enabled: true,
+            chest_shape: true,
             clearance_mm: 2.5,
             smooth_iters: 3,
             chest_push: 0.0,
