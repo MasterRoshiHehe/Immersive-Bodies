@@ -504,7 +504,7 @@ pub fn under(level: &Level, ways: &Ways, bends: &[[V; 3]], worn: &[super::shape:
         Place([cross(b, c), cross(c, a), cross(a, b), [0.0; 3]]).way(n)
     };
     let mut faces = vec![[0.0f32; 3]; at.len()];
-    for f in level.faces().iter().filter(|f| f.iter().all(|&i| (i as usize) < at.len())) {
+    for f in level.faces().iter().filter(|f| f.iter().all(|&i| (i as usize) < level.core)) {
         let [a, b, c] = f.map(|i| at[i as usize]);
         let n = cross(sum(b, a, -1.0), sum(c, a, -1.0));
         f.iter().for_each(|&i| faces[i as usize] = sum(faces[i as usize], n, 1.0));

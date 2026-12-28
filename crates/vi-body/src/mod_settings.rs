@@ -511,7 +511,7 @@ def_bone_slider!(get_thigh_bone, set_thigh_bone, thigh_bone_scale, 0.70, 1.75);
 def_bone_slider!(get_calf_bone, set_calf_bone, calf_bone_scale, 0.70, 1.75);
 
 // --- OBody NPC Switcher & World Auto-Distribution Mod Settings ---
-const KB_KEY_OPTIONS: &[(&str, i32, i32)] = &[
+pub(crate) const KB_KEY_OPTIONS: &[(&str, i32, i32)] = &[
     ("O (Default)", 0x4F, 0),
     ("K", 0x4B, 0),
     ("L", 0x4C, 0),
@@ -525,7 +525,7 @@ const KB_KEY_OPTIONS: &[(&str, i32, i32)] = &[
     ("Disabled", 0, 0),
 ];
 
-const PAD_COMBO_OPTIONS: &[(&str, u16, u16)] = &[
+pub(crate) const PAD_COMBO_OPTIONS: &[(&str, u16, u16)] = &[
     ("LB + D-Pad Down (Default)", 0x0100, 0x0002),
     ("RB + D-Pad Down", 0x0200, 0x0002),
     ("LB + D-Pad Up", 0x0100, 0x0001),
@@ -534,26 +534,26 @@ const PAD_COMBO_OPTIONS: &[(&str, u16, u16)] = &[
     ("Disabled", 0, 0),
 ];
 
-extern "C" fn get_obody_enabled() -> bool { state::obody_config().enabled }
-extern "C" fn set_obody_enabled(v: bool) { state::update_obody_config(|c| c.enabled = v); }
-extern "C" fn get_obody_hold() -> bool { state::obody_config().hold_npc_still }
-extern "C" fn set_obody_hold(v: bool) { state::update_obody_config(|c| c.hold_npc_still = v); }
-extern "C" fn get_obody_autodist() -> bool { state::obody_config().auto_distribute }
-extern "C" fn set_obody_autodist(v: bool) { state::update_obody_config(|c| c.auto_distribute = v); }
+pub(crate) extern "C" fn get_obody_enabled() -> bool { state::obody_config().enabled }
+pub(crate) extern "C" fn set_obody_enabled(v: bool) { state::update_obody_config(|c| c.enabled = v); }
+pub(crate) extern "C" fn get_obody_hold() -> bool { state::obody_config().hold_npc_still }
+pub(crate) extern "C" fn set_obody_hold(v: bool) { state::update_obody_config(|c| c.hold_npc_still = v); }
+pub(crate) extern "C" fn get_obody_autodist() -> bool { state::obody_config().auto_distribute }
+pub(crate) extern "C" fn set_obody_autodist(v: bool) { state::update_obody_config(|c| c.auto_distribute = v); }
 
 extern "C" fn values_obody_kb(ctx: *mut c_void, push: CValuesPush) {
     for &(label, _, _) in KB_KEY_OPTIONS {
         push_str(ctx, push, label);
     }
 }
-extern "C" fn get_obody_kb() -> usize {
+pub(crate) extern "C" fn get_obody_kb() -> usize {
     let c = state::obody_config();
     KB_KEY_OPTIONS
         .iter()
         .position(|&(_, vk, m)| vk == c.kb_key_vk && m == c.kb_modifier_vk)
         .unwrap_or(0)
 }
-extern "C" fn set_obody_kb(i: usize) {
+pub(crate) extern "C" fn set_obody_kb(i: usize) {
     if let Some(&(_, vk, m)) = KB_KEY_OPTIONS.get(i) {
         state::update_obody_config(|c| {
             c.kb_key_vk = vk;
@@ -567,14 +567,14 @@ extern "C" fn values_obody_pad(ctx: *mut c_void, push: CValuesPush) {
         push_str(ctx, push, label);
     }
 }
-extern "C" fn get_obody_pad() -> usize {
+pub(crate) extern "C" fn get_obody_pad() -> usize {
     let c = state::obody_config();
     PAD_COMBO_OPTIONS
         .iter()
         .position(|&(_, m, b)| m == c.pad_modifier && b == c.pad_button)
         .unwrap_or(0)
 }
-extern "C" fn set_obody_pad(i: usize) {
+pub(crate) extern "C" fn set_obody_pad(i: usize) {
     if let Some(&(_, m, b)) = PAD_COMBO_OPTIONS.get(i) {
         state::update_obody_config(|c| {
             c.pad_modifier = m;
@@ -589,11 +589,11 @@ extern "C" fn values_obody_range(ctx: *mut c_void, push: CValuesPush) {
         push_str(ctx, push, &s);
     }
 }
-extern "C" fn get_obody_range() -> usize {
+pub(crate) extern "C" fn get_obody_range() -> usize {
     let d = state::obody_config().max_target_dist_m.round().clamp(6.0, 20.0) as i32;
     ((d - 6) / 2).clamp(0, 7) as usize
 }
-extern "C" fn set_obody_range(i: usize) {
+pub(crate) extern "C" fn set_obody_range(i: usize) {
     let m = (6 + (i.min(7) as i32) * 2) as f32;
     state::update_obody_config(|c| c.max_target_dist_m = m);
 }

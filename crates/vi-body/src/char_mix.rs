@@ -1662,6 +1662,36 @@ fn adult(key64: u64, look: &[(u32, u32)]) -> Result<(), &'static str> {
     }
 }
 
+/// ADULTS ONLY for the people in the street: no body of ours and nothing off for anybody [`adult`] does not pass.
+/// Fixed in the code on purpose: not a setting.
+pub(crate) fn adult_ped(ped: usize, handle: u32, model_key: u64) -> bool {
+    let worn: Vec<(u32, u32)> =
+        wardrobe_naked::complete_worn_pieces(ped).iter().map(|w| (w.item, w.variant)).collect();
+    seen_adult((ped, handle, model_key), &worn)
+}
+
+/// What cannot be read is a no, except for somebody already seen to be an adult: pieces go missing while they stream.
+fn seen_adult(who: (usize, u32, u64), worn: &[(u32, u32)]) -> bool {
+    static SEEN: LazyLock<Mutex<HashSet<(usize, u32, u64)>>> = LazyLock::new(Default::default);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if who.2 == 0 {
+        return false;
+    }
+    if worn.is_empty() {
+        return seen.contains(&who);
+    }
+    let ok = adult(who.2, worn).is_ok();
+    if ok {
+        if seen.len() >= 4096 {
+            seen.clear();
+        }
+        seen.insert(who);
+    } else {
+        seen.remove(&who);
+    }
+    ok
+}
+
 /// Extracts and classifies a character's Face, Hair, and Body pieces from `look_0` (plus `look_1`
 /// on demand when `want_hair_fallback` is true and `look_0` lacked `SLOT_HAIR`).
 /// Enforces:
@@ -3069,6 +3099,22 @@ pub(crate) fn fail_for_tests() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_known_adult_in_the_street_gets_a_body() {
+        let (head, shirt, walker) = ((ADULT_HEADS[0], 0), (0x1234_5678, 0), 0x5555_u64);
+        let who = |n| (n, 1, walker);
+        assert!(seen_adult(who(0xA000), &[shirt, head]));
+        assert!(seen_adult(who(0xA000), &[]), "streaming again: the same adult");
+        assert!(!seen_adult(who(0xA001), &[]), "nothing read yet");
+        assert!(!seen_adult(who(0xA001), &[shirt]), "a head nobody knows");
+        assert!(!seen_adult(who(0xA002), &[head, (CHILD_ITEMS[0], 0)]));
+        assert!(!seen_adult((0xA003, 1, CHILD_MODELS[0]), &[head]));
+        assert!(!seen_adult((0xA004, 1, 0), &[head]), "no model known");
+        assert!(!seen_adult(who(0xA000), &[(CHILD_ITEMS[0], 0)]), "no longer passes");
+        assert!(!seen_adult(who(0xA000), &[]));
+        assert!(!adult_ped(0, 0, walker), "nothing to read");
+    }
 
     #[test]
     fn only_adults_are_offered() {

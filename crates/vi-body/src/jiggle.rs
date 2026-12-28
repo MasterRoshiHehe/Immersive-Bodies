@@ -92,6 +92,8 @@ const BIG_SLOWER: f32 = 0.35;
 const BIG_LOOSER: f32 = 0.3;
 const BIG_FURTHER: f32 = 0.3;
 const BIG_LESS_FRONT: f32 = 0.4;
+/// Bare breasts with soft tissue come to rest by this much sooner.
+const SOFT_STILLER: f32 = 0.45;
 /// A free swing starts to ease off at this share of its limit.
 const SOFT_START: f32 = 0.6;
 /// Tilt of a breast with its free swing: its tip goes this much further across than its root (and more when big).
@@ -1410,6 +1412,8 @@ impl Set {
         // The spring of each bone this pose (`touch`: what a breast feels of the other).
         let pull_of = |i: usize, p: &Placed, touch: Option<Touch>| {
             let (k, c) = if i < 2 { heavier(stiller(sized(breast, p.big), hold.still), weight) } else { butt };
+            // With soft tissue on them they are heavy flesh, not a ball on a string: one or two swings and still.
+            let c = if i < 2 { c * (1.0 + SOFT_STILLER * crate::top_press::skin::soft::gives()) } else { c };
             let amount = if i < 2 { bounce * (1.0 - hold.still) } else { cfg.butt };
             // Where its free limit starts to ease in, in the spring's own measure (what is shown is `amount` times it).
             let free = match i {

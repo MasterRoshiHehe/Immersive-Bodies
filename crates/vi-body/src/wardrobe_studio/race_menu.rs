@@ -28,7 +28,7 @@ const PHYSICS: &str = "Physics Presets";
 
 /// The menu's tabs, and under each one its headings in order. A heading belongs to one tab.
 const TABS: &[(&str, &[&str])] = &[
-    ("Presets", &["Body Preset", "Open One of Your Bodies", "Use This Preset as", "Face Preset", "Everything", "The Woman You Looked At"]),
+    ("Presets", &["Body Preset", "Open One of Your Bodies", "Use This Preset as", "Face Preset", "Everything", "The Woman You Looked At", OBODY, POOL]),
     ("Character", &["Character Swap", "Skin Colour"]),
     ("Body", &["Clothes", "Chest", "Waist", "Hips and Butt", "Legs", "Shoulders and Back", "Arms", "Anatomy", PHYSICS, "Motion", "Limits"]),
     ("Skin", &["Skin Details", "Body Hair"]),
@@ -103,6 +103,76 @@ enum Act {
     SaveButtPhysics,
     NewButtPhysics,
     DeleteButtPhysics,
+    // The settings of the OBody bodies for the people in the street.
+    ObodyRandom,
+    ObodyWindow,
+    ObodyHold,
+    ObodyKey,
+    ObodyPad,
+    ObodyRange,
+    ObodyClear,
+}
+
+const OBODY: &str = "Bodies on Adult Women";
+const POOL: &str = "Random Bodies May Use";
+const RANGES: [&str; 8] = ["6 m", "8 m", "10 m", "12 m", "14 m", "16 m", "18 m", "20 m"];
+
+/// The choices of an OBody setting that is a list, and the one that is set.
+fn obody_list(act: Act) -> Option<(usize, Vec<&'static str>)> {
+    use crate::mod_settings as m;
+    Some(match act {
+        Act::ObodyKey => (m::get_obody_kb(), m::KB_KEY_OPTIONS.iter().map(|o| o.0).collect()),
+        Act::ObodyPad => (m::get_obody_pad(), m::PAD_COMBO_OPTIONS.iter().map(|o| o.0).collect()),
+        Act::ObodyRange => (m::get_obody_range(), RANGES.to_vec()),
+        _ => return None,
+    })
+}
+
+fn obody_set(act: Act, to: usize) {
+    use crate::mod_settings as m;
+    match act {
+        Act::ObodyKey => m::set_obody_kb(to),
+        Act::ObodyPad => m::set_obody_pad(to),
+        Act::ObodyRange if to < RANGES.len() => m::set_obody_range(to),
+        _ => {}
+    }
+}
+
+fn obody_on(act: Act) -> bool {
+    let c = state::obody_config();
+    match act {
+        Act::ObodyRandom => c.auto_distribute,
+        Act::ObodyWindow => c.enabled,
+        _ => c.hold_npc_still,
+    }
+}
+
+fn obody_toggle(act: Act) {
+    let on = !obody_on(act);
+    state::update_obody_config(|c| match act {
+        Act::ObodyRandom => c.auto_distribute = on,
+        Act::ObodyWindow => c.enabled = on,
+        _ => c.hold_npc_still = on,
+    });
+}
+
+/// The presets a random body can be: `(slug, name)`.
+fn pool() -> Vec<(String, String)> {
+    let mut list = state::preset_list_for_gender(false);
+    list.retain(|(slug, _)| !slug.is_empty() && state::load_preset_by_slug(slug).is_some_and(|p| !p.is_vanilla_passthrough()));
+    list
+}
+
+fn pool_toggle(at: usize) {
+    let Some((slug, _)) = pool().into_iter().nth(at) else { return };
+    state::update_obody_config(|c| {
+        let out = &mut c.auto_distribute_blacklist;
+        let had = out.len();
+        out.retain(|s| !s.eq_ignore_ascii_case(&slug));
+        if out.len() == had {
+            out.push(slug.clone());
+        }
+    });
 }
 
 /// What a row of the physics presets does.
@@ -134,8 +204,12 @@ impl Act {
         })
     }
 
+    fn is_obody_switch(self) -> bool {
+        matches!(self, Self::ObodyRandom | Self::ObodyWindow | Self::ObodyHold)
+    }
+
     fn is_switch(self) -> bool {
-        matches!(self, Self::Bare | Self::HideUnderwear | Self::HerBare)
+        matches!(self, Self::Bare | Self::HideUnderwear | Self::HerBare) || self.is_obody_switch()
     }
 }
 
@@ -230,6 +304,8 @@ enum Row {
     Studio(usize, WardrobeRowKind),
     Face(usize),
     Act(Act),
+    /// One preset in the list of what a random body may be.
+    Pool(usize),
 }
 
 impl Row {
@@ -238,6 +314,7 @@ impl Row {
             Row::Studio(i, _) => format!("s{i}"),
             Row::Face(i) => format!("f{i}"),
             Row::Act(a) => format!("a{}", a as u8),
+            Row::Pool(i) => format!("q{i}"),
         }
     }
 
@@ -349,10 +426,18 @@ fn rows(slot: CharacterSlot) -> Vec<(Row, &'static str)> {
         (Act::SaveButtPhysics, PHYSICS),
         (Act::NewButtPhysics, PHYSICS),
         (Act::DeleteButtPhysics, PHYSICS),
+        (Act::ObodyRandom, OBODY),
+        (Act::ObodyClear, OBODY),
+        (Act::ObodyWindow, OBODY),
+        (Act::ObodyHold, OBODY),
+        (Act::ObodyKey, OBODY),
+        (Act::ObodyPad, OBODY),
+        (Act::ObodyRange, OBODY),
     ];
     // The physics are Lucia's, as their sliders.
     let acts = acts.into_iter().filter(|(a, _)| a.physics().is_none() || !slot.is_male());
     let mut all: Vec<_> = studio.chain(face).chain(acts.map(|(a, h)| (Row::Act(a), h))).collect();
+    all.extend((0..pool().len()).map(|i| (Row::Pool(i), POOL)));
     let order: HashMap<&str, usize> = TABS.iter().flat_map(|(_, h)| h.iter().copied()).zip(0..).collect();
     all.sort_by_key(|(_, h)| order.get(h).copied().unwrap_or(usize::MAX));
     all
@@ -462,7 +547,7 @@ fn number(row: Row, d: &mut BodyPreset) -> Option<Number> {
             let base = motion(k, &mut BodyPhysicsConfig::default()).map(|(v, ..)| *v)?;
             motion(k, &mut jiggle::config()).map(|(v, min, max)| Number { value: *v, min, max, base })
         }
-        Row::Act(_) => None,
+        Row::Act(_) | Row::Pool(_) => None,
     }
 }
 
@@ -490,7 +575,7 @@ fn put_number(row: Row, d: &mut BodyPreset, v: f32) {
                 _ => {}
             }
         }
-        Row::Act(_) => {}
+        Row::Act(_) | Row::Pool(_) => {}
     }
 }
 
@@ -1378,6 +1463,40 @@ impl Menu {
             "tried" | "step" | "set" | "pick" | "reset" | "undo" | "redo" | "act" => self.end_trying(now),
             _ => {}
         }
+        // The OBody settings are not of a body, so they are not part of undo.
+        match row {
+            Some(Row::Pool(i)) if matches!(verb, "step" | "act") => {
+                pool_toggle(i);
+                return None;
+            }
+            Some(Row::Act(a)) if a.is_obody_switch() => {
+                if matches!(verb, "step" | "act") {
+                    obody_toggle(a);
+                    return None;
+                }
+            }
+            Some(Row::Act(a)) if let Some((at, choices)) = obody_list(a) => match verb {
+                "list" => {
+                    let mut out = format!("{}\t{at}\n", Row::Act(a).id());
+                    for (n, name) in choices.iter().enumerate() {
+                        let _ = writeln!(out, "{n}\t{name}");
+                    }
+                    *list = Some(out);
+                    return None;
+                }
+                "pick" | "step" => {
+                    let to = if verb == "pick" {
+                        b.parse().ok()?
+                    } else {
+                        (at + choices.len()).saturating_add_signed(if b.starts_with('-') { -1 } else { 1 }) % choices.len()
+                    };
+                    obody_set(a, to);
+                    return None;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
         if let Some(Row::Act(act)) = row {
             match (verb, act) {
                 ("step" | "pick", Act::HerBody) => {
@@ -1432,7 +1551,7 @@ impl Menu {
                 match row {
                     Row::Studio(i, _) => self.edit(row, now, |_| reset_single_row(i, now)),
                     Row::Face(_) => self.set(row, 0.0, now),
-                    Row::Act(_) => {}
+                    Row::Act(_) | Row::Pool(_) => {}
                 }
             }
             "undo" => {
@@ -1649,6 +1768,11 @@ impl Menu {
             }
             Act::HerBody | Act::BreastPhysics | Act::SaveBreastPhysics | Act::NewBreastPhysics | Act::DeleteBreastPhysics
             | Act::ButtPhysics | Act::SaveButtPhysics | Act::NewButtPhysics | Act::DeleteButtPhysics => return None,
+            Act::ObodyClear => {
+                state::update_obody_config(|c| c.npc_model_assignments.clear());
+                return Some("The saved NPC bodies are cleared.".to_owned());
+            }
+            Act::ObodyRandom | Act::ObodyWindow | Act::ObodyHold | Act::ObodyKey | Act::ObodyPad | Act::ObodyRange => return None,
             Act::HerBare => {
                 let Some(her) = self.her() else { return Some(NOBODY.to_owned()) };
                 return Self::undress(her.ped, her.handle, her.story_slot, &her.display_name, now).unwrap_or_else(Some);
@@ -1861,6 +1985,33 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
                 Preset::Delete => (format!("Delete {name} Physics Preset"), which),
             };
         }
+        Row::Act(a) if a.is_obody_switch() => {
+            let name = match a {
+                Act::ObodyRandom => "Random Bodies",
+                Act::ObodyWindow => "OBody Window (Look at Her)",
+                _ => "Hold Her Still While Choosing",
+            };
+            return (name.to_owned(), if obody_on(a) { "ON" } else { "OFF" }.to_owned());
+        }
+        Row::Act(a) if let Some((at, list)) = obody_list(a) => {
+            let name = match a {
+                Act::ObodyKey => "OBody Window Key",
+                Act::ObodyPad => "OBody Window Buttons",
+                _ => "OBody Window Range",
+            };
+            return (name.to_owned(), list.get(at).copied().unwrap_or("").to_owned());
+        }
+        Row::Act(Act::ObodyClear) => {
+            let n = state::obody_config().npc_model_assignments.len();
+            return ("Clear Saved NPC Bodies".to_owned(), format!("{n} saved"));
+        }
+        Row::Pool(i) => {
+            let out = state::obody_config().auto_distribute_blacklist;
+            return pool().into_iter().nth(i).map_or_else(Default::default, |(slug, name)| {
+                let on = !out.iter().any(|s| s.eq_ignore_ascii_case(&slug));
+                (name, if on { "ON" } else { "OFF" }.to_owned())
+            });
+        }
         Row::Act(a) => {
             let marks = Marks::take();
             let body = || {
@@ -2057,7 +2208,8 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
         }
         let n = number(row, &mut draft);
         let kind = match row {
-            Row::Act(Act::HerBody | Act::BreastPhysics | Act::ButtPhysics) => 'o',
+            Row::Act(Act::HerBody | Act::BreastPhysics | Act::ButtPhysics | Act::ObodyKey | Act::ObodyPad | Act::ObodyRange) => 'o',
+            Row::Pool(_) => 't',
             Row::Act(a) if a.is_switch() => 't',
             Row::Act(_) => 'a',
             _ if n.is_some() => 'n',
@@ -2091,7 +2243,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
         if matches!(row, Row::Act(Act::NewBody | Act::RenameBody | Act::NewFace | Act::RenameFace | Act::NewBreastPhysics | Act::NewButtPhysics)) {
             flags.push('g');
         }
-        if matches!(row, Row::Act(Act::DeleteBody | Act::DeleteFace | Act::ResetAll | Act::DeleteBreastPhysics | Act::DeleteButtPhysics)) {
+        if matches!(row, Row::Act(Act::DeleteBody | Act::DeleteFace | Act::ResetAll | Act::DeleteBreastPhysics | Act::DeleteButtPhysics | Act::ObodyClear)) {
             flags.push('q');
         }
         let _ = write!(
@@ -2276,6 +2428,45 @@ mod tests {
     }
 
     /// Edits through the same commands the menu sends, without a game behind them.
+    #[test]
+    #[ignore = "starts the mod's state and writes its folder"]
+    fn the_obody_settings_are_set_from_the_menu() {
+        let _root = state::init();
+        let slot = CharacterSlot::Lucia;
+        state::set_ingame_draft(Some((slot, BodyPreset::stock("Test", BodyGender::Female))));
+        SESSION.lock().unwrap().active_slot = slot;
+        let saved = Shot::take(slot).unwrap();
+        let mut m = Menu {
+            slot, ped: 0, handle: 0, other_since: None, bared: false, her: None, tab: 0, search: String::new(),
+            focus: None, start: saved.picks.clone(), saved, undo: Vec::new(), redo: Vec::new(), last_edit: None,
+            trying: None, silent: 0, physics: None,
+        };
+        assert!(!state::obody_config().auto_distribute, "off until it is turned on");
+        let (mut list, random) = (None, Row::Act(Act::ObodyRandom).id());
+        m.run("step", &random, "1", "1", &mut list, 1);
+        assert!(state::obody_config().auto_distribute);
+        m.run("step", &random, "1", "1", &mut list, 2);
+        assert!(!state::obody_config().auto_distribute);
+        let range = Row::Act(Act::ObodyRange).id();
+        m.run("list", &range, "", "", &mut list, 3);
+        assert!(list.as_ref().unwrap().contains("7\t20 m"));
+        m.run("pick", &range, "7", "", &mut list, 4);
+        assert_eq!(state::obody_config().max_target_dist_m, 20.0);
+        let pool_rows = rows(slot).into_iter().filter(|(r, _)| matches!(r, Row::Pool(_))).count();
+        assert_eq!(pool_rows, pool().len());
+        println!("presets a random body may be: {pool_rows}");
+        if pool_rows > 0 {
+            let draft = draft_of(slot).unwrap();
+            assert_eq!(label(Row::Pool(0), slot, &draft).1, "ON");
+            m.run("step", &Row::Pool(0).id(), "1", "1", &mut list, 5);
+            assert_eq!(label(Row::Pool(0), slot, &draft).1, "OFF");
+            assert_eq!(state::obody_config().auto_distribute_blacklist.len(), 1);
+            m.run("step", &Row::Pool(0).id(), "1", "1", &mut list, 6);
+            assert!(state::obody_config().auto_distribute_blacklist.is_empty());
+        }
+        assert!(m.undo.is_empty());
+    }
+
     /// With RACEMENU_SAMPLES set to a folder, what the menu would be sent is written there, for its own tests.
     /// It makes the mod's folder beside the test program, so run it from a copy, alone: `--ignored a_session`.
     #[test]

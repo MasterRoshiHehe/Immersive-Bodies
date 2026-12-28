@@ -804,6 +804,10 @@ pub fn toggle_naked_for_ped(
         return Ok(ToggleResult::Restoring);
     }
 
+    // ADULTS ONLY, whoever asks.
+    if story_slot.is_none() && !crate::char_mix::adult_ped(ped, handle, rva::ped_model_key64(ped).unwrap_or(0)) {
+        return Err("only adults");
+    }
     let pre_strip_worn = wardrobe_naked::complete_worn_pieces(ped);
     if !can_snapshot(&pre_strip_worn) {
         return Err("no complete outfit available to restore");

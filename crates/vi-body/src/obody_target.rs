@@ -275,6 +275,10 @@ pub fn find_stared_female_npc(max_dist: f32) -> Option<TargetedPed> {
         if !entity_is_visible(ped) || is_ped_dead_or_dying(ped) {
             return;
         }
+        // ADULTS ONLY: nobody else can be picked, for a body or for anything off.
+        if story_slot.is_none() && !crate::char_mix::adult_ped(ped, handle, model_key) {
+            return;
+        }
         fem_seen += 1;
         if pos.dist(cam_pos) > max_d + 2.0 {
             return;

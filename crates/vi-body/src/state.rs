@@ -1614,7 +1614,10 @@ pub fn effective_preset_for_ped(
     }
     let m = STATE.get()?;
     let st = m.lock().unwrap_or_else(|e| e.into_inner());
-    effective_preset_for_ped_in(&st, ped, handle, model_key, is_male, is_player_or_preview, story_slot)
+    let preset = effective_preset_for_ped_in(&st, ped, handle, model_key, is_male, is_player_or_preview, story_slot);
+    drop(st);
+    // ADULTS ONLY: whatever way it came, somebody who is not a story character keeps the game's body unless known adult.
+    preset.filter(|_| is_player_or_preview || story_slot.is_some() || crate::char_mix::adult_ped(ped, handle, model_key))
 }
 
 fn effective_preset_for_ped_in(
