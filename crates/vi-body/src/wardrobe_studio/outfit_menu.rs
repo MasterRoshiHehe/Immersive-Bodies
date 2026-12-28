@@ -394,6 +394,8 @@ pub(super) struct Menu {
     page_left: bool,
     /// Opened from the race menu, with no wardrobe.
     away: bool,
+    /// The race menu follows when this one has closed.
+    to_race: bool,
     finished: bool,
     silent: u32,
 }
@@ -590,6 +592,7 @@ impl Menu {
             told_game: false,
             page_left: false,
             away: false,
+            to_race: false,
             finished: false,
             silent: 0,
         };
@@ -653,6 +656,14 @@ impl Menu {
 
     pub(super) fn is_leaving(&self) -> bool {
         self.leaving.is_some()
+    }
+
+    pub(super) fn goes_to_race(&self) -> bool {
+        self.to_race
+    }
+
+    pub(super) fn is_away(&self) -> bool {
+        self.away
     }
 
     pub(super) fn is_finished(&self) -> bool {
@@ -964,6 +975,12 @@ impl Menu {
                 return None;
             }
             "done" => return self.job_done(a, b, now),
+            "racemenu" if !self.is_leaving() => {
+                tracing::info!("vi_body [outfits]: on to the race menu");
+                self.to_race = true;
+                self.leave(Leaving::WithPage, now);
+                return None;
+            }
             _ if self.is_leaving() => return None,
             _ => {}
         }
@@ -1334,6 +1351,7 @@ impl Menu {
 
     /// The player closes the menu. `discard`: with what was worn before.
     pub(super) fn close(&mut self, discard: bool, now: u64) {
+        self.to_race = false;
         if discard && !self.is_leaving() {
             self.save = None;
             self.want = self.start.clone();
@@ -1580,7 +1598,8 @@ impl Menu {
         if let Some((id, job, _)) = &self.job {
             put("job", &format!("{id} {}", job.line()));
         }
-        if self.is_leaving() {
+        // On the way to the race menu the pages stay on the screen.
+        if self.is_leaving() && !self.to_race {
             return;
         }
         put("lead", self.who());
@@ -2389,6 +2408,18 @@ mod tests {
         m.close(false, 1_000);
         assert!(m.trial.is_none() && !m.player.dressed, "the look on trial has to come off first");
         assert_eq!(m.shown_ped(), m.ped);
+    }
+
+    #[test]
+    fn its_name_leads_to_the_race_menu() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        assert!(!m.goes_to_race());
+        assert_eq!(do_it(m, "racemenu"), None);
+        assert!(m.is_leaving() && m.goes_to_race() && state(m).contains("\ntabs\t"), "its pages stay until the other one is there");
+        m.close(false, 1_000);
+        assert!(m.is_leaving() && !m.goes_to_race() && !state(m).contains("\ntabs\t"), "circle on the way only closes it");
     }
 
     #[test]

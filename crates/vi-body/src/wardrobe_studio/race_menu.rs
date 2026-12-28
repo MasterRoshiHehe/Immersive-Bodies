@@ -888,24 +888,47 @@ struct Menu {
     physics: Option<(BodyPhysicsConfig, Vec<String>)>,
 }
 
+/// On the way from one menu to the other.
 #[derive(Clone, Copy)]
-struct Switch {
-    since: u64,
-    ped: usize,
-    handle: u32,
+enum Switch {
+    ToWardrobe { since: u64, ped: usize, handle: u32 },
+    /// `shop_at`: when a wardrobe or shop was last on screen, at first the wardrobe that closes with the outfit menu.
+    ToRace { since: u64, shop_at: Option<u64> },
 }
 
-/// How long the clothes may take.
+/// How long the clothes, or the wardrobe that closes, may take.
 const SWITCH_MS: u64 = 5_000;
+/// The wardrobe can look closed for a moment while it is not.
+const SHOP_GONE_MS: u64 = 1_000;
+
+enum Next {
+    Wardrobe(Box<outfit_menu::Menu>),
+    Race(Box<Menu>),
+}
 
 impl Switch {
     /// `None`: not yet.
-    fn go(self, in_wardrobe: bool, now: u64) -> Option<Result<outfit_menu::Menu, &'static str>> {
-        match obody_naked::toggle_label(self.ped, self.handle) {
-            "OFF" => Some(outfit_menu::Menu::open(in_wardrobe, true, now)),
-            _ if now.saturating_sub(self.since) < SWITCH_MS => None,
-            _ => Some(Err("Closed and saved: the clothes did not go on again.")),
+    fn go(&mut self, in_wardrobe: bool, now: u64) -> Option<Result<Next, &'static str>> {
+        match self {
+            Self::ToWardrobe { since, ped, handle } => match obody_naked::toggle_label(*ped, *handle) {
+                "OFF" => Some(outfit_menu::Menu::open(in_wardrobe, true, now).map(|m| Next::Wardrobe(Box::new(m)))),
+                _ if now.saturating_sub(*since) < SWITCH_MS => None,
+                _ => Some(Err("Closed and saved: the clothes did not go on again.")),
+            },
+            Self::ToRace { .. } => {
+                let is_shop = in_shop_menu(in_wardrobe, active_shop_catalog());
+                self.shop_is_gone(is_shop, now).then(|| Menu::open(in_wardrobe, now).map(|m| Next::Race(Box::new(m))))
+            }
         }
+    }
+
+    /// Whether the race menu can open, or has waited long enough to say why not.
+    fn shop_is_gone(&mut self, is_shop: bool, now: u64) -> bool {
+        let Self::ToRace { since, shop_at } = self else { return false };
+        if is_shop {
+            *shop_at = Some(now);
+        }
+        shop_at.is_none_or(|at| now.saturating_sub(at) >= SHOP_GONE_MS) || now.saturating_sub(*since) >= SWITCH_MS
     }
 }
 
@@ -1011,7 +1034,7 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
                 if !m.bared && matches!(obody_naked::toggle_label(m.ped, m.handle), "ON" | "Preparing...") {
                     say("Put the clothes on first.".to_owned());
                 } else if let Some(m) = menu.take() {
-                    switching = Some(Switch { since: now, ped: m.ped, handle: m.handle });
+                    switching = Some(Switch::ToWardrobe { since: now, ped: m.ped, handle: m.handle });
                     tracing::info!("vi_body [race menu]: on to the outfit menu");
                     m.close(false, now);
                 }
@@ -1039,10 +1062,11 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
         }
     }
     let mut switched = false;
-    if let Some(end) = switching.and_then(|s| s.go(in_wardrobe, now)) {
+    if let Some(end) = switching.as_mut().and_then(|s| s.go(in_wardrobe, now)) {
         (switching, switched) = (None, true);
         match end {
-            Ok(m) => outfit = Some(Box::new(m)),
+            Ok(Next::Wardrobe(m)) => outfit = Some(m),
+            Ok(Next::Race(m)) => menu = Some(*m),
             Err(why) => say(why.to_owned()),
         }
     }
@@ -1051,6 +1075,9 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             notice = (notice.0 + 1, text);
         }
         if o.is_finished() {
+            if o.goes_to_race() {
+                switching = Some(Switch::ToRace { since: now, shop_at: (!o.is_away()).then_some(now) });
+            }
             outfit = None;
         }
     }
@@ -1959,7 +1986,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
     let mut put = |key: &str, value: &str| {
         let _ = writeln!(out, "{key}\t{}", clean(value));
     };
-    let outfit_open = outfit.is_some_and(|o| !o.is_leaving());
+    let outfit_open = outfit.is_some_and(|o| !o.is_leaving() || o.goes_to_race());
     put("open", if menu.is_some() || outfit_open { "1" } else { "0" });
     put("notice", &format!("{} {}", notice.0, notice.1));
     if wardrobe {
@@ -2155,6 +2182,17 @@ mod tests {
         LAST_CATALOG.store(before, Ordering::Release);
         assert!(in_shop_menu(false, 0x9D28_EA9C));
         assert!(in_shop_menu(true, 0));
+    }
+
+    #[test]
+    fn the_race_menu_waits_until_the_wardrobe_is_gone() {
+        let mut away = Switch::ToRace { since: 1_000, shop_at: None };
+        assert!(away.shop_is_gone(false, 1_000), "nothing to wait for");
+        let mut s = Switch::ToRace { since: 1_000, shop_at: Some(1_000) };
+        assert!(!s.shop_is_gone(true, 1_500) && !s.shop_is_gone(false, 2_400), "it was there at 1500");
+        assert!(!s.shop_is_gone(true, 2_450) && !s.shop_is_gone(false, 3_400), "and came back");
+        assert!(s.shop_is_gone(false, 3_450));
+        assert!(s.shop_is_gone(true, 1_000 + SWITCH_MS), "not for ever");
     }
 
     /// Up and down, forward and back: each slider moves its own side and no other.

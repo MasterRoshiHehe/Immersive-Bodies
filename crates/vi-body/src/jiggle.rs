@@ -21,6 +21,7 @@ use std::time::Instant;
 use body_core::BodyPhysicsConfig;
 
 use crate::bones::{Quat, compose_slot, get_bone_parent, joaat32};
+use crate::breast_meet::{self, Meet, Touch};
 use crate::hand_contact::{
     BoneAt, CAPSULES, Capsule, Frame, HAND_TAGS, PER_SIDE, PIECES, SKIN_TAGS, SOFT, Soft, Surface, capsule_name,
 };
@@ -70,6 +71,10 @@ const SLOW_HAND: f32 = 0.01;
 const MAX_SAG_RAD: f32 = 15.0 * std::f32::consts::PI / 180.0;
 /// Time the hang takes to follow a change of clothes or setting.
 const SAG_EASE_S: f32 = 0.3;
+/// The breasts' inner skin is measured again when their swing could bring it within this much (m) of touching, and
+/// every so many poses otherwise.
+const MEET_MARGIN: f32 = 0.01;
+const MEET_EVERY: u32 = 8;
 
 /// A menu shows her: what a piece of clothing does to her breasts is there at once, it does not ease in.
 static AT_ONCE: AtomicBool = AtomicBool::new(false);
@@ -448,6 +453,17 @@ struct Set {
     proven: bool,
     /// Size of her left breast at the last pose, and what [`SizeWatch::see`] noted since its last line.
     size: SizeWatch,
+    /// The inner skin of each breast (`breast_meet`), how far they are pressed together as shown, and the squash and
+    /// outward shift each breast bone was given at the last pose (a second pass in the same frame gives the same).
+    inner: [&'static [crate::soft_points::SkinPoint]; 2],
+    pressed: f32,
+    squash: [Option<([f32; 3], Vec3)>; 2],
+    /// The way from the left breast to the right one and the nearest their inner skin came, when last measured, and
+    /// poses until it is measured again while they are far apart.
+    meet_last: Option<(Vec3, f32)>,
+    meet_due: u32,
+    /// The last measure of their inner skin, for the press to go on easing out after it.
+    meet: Option<Meet>,
 }
 
 /// Finds poses in which her breasts are suddenly another size: they should only ever ease from one to the next.
@@ -571,9 +587,20 @@ struct Pull {
     ways: Ways,
     /// Steps per `STEPS_PER_S` step: more for a light breast, whose quicker spring needs smaller ones.
     fine: f64,
+    /// The other breast, when they can meet in this pose (`breast_meet`).
+    touch: Option<Touch>,
 }
 
 impl Pull {
+    /// `accel`, and the other breast's push `t` seconds into the pose.
+    fn accel_at(&self, d: Vec3, v: Vec3, t: f32) -> Vec3 {
+        let a = self.accel(d, v);
+        match &self.touch {
+            Some(touch) => a.add(touch.accel(d, v, t)),
+            None => a,
+        }
+    }
+
     fn accel(&self, d: Vec3, v: Vec3) -> Vec3 {
         let (k, c) = (self.k, self.c);
         let own = if self.ways.is_same() {
@@ -648,11 +675,31 @@ fn swing(s: &mut Spring, target: Vec3, pull: &Pull, dt: f64) {
     }
     let steps = (dt * STEPS_PER_S * pull.fine).ceil().max(1.0);
     let h = (dt / steps) as f32;
-    for _ in 0..steps as u32 {
-        let a = pull.accel(s.x.sub(target), s.v);
+    for step in 0..steps as u32 {
+        let a = pull.accel_at(s.x.sub(target), s.v, step as f32 * h);
         s.v = s.v.add(a.scale(h));
         s.x = s.x.add(s.v.scale(h));
         pull.pin(s, target);
+    }
+}
+
+/// Both breasts' springs in the same steps, each feeling the other where it is (`breast_meet::Touch::both`).
+fn swing_pair(s: [&mut Spring; 2], target: [Vec3; 2], pull: [Pull; 2], touch: &Touch, dt: f64) {
+    if dt <= 0.0 {
+        return;
+    }
+    let [a, b] = s;
+    let steps = (dt * STEPS_PER_S * pull[0].fine.max(pull[1].fine)).ceil().max(1.0);
+    let h = (dt / steps) as f32;
+    for _ in 0..steps as u32 {
+        let d = [a.x.sub(target[0]), b.x.sub(target[1])];
+        let push = touch.both(d, [a.v, b.v]);
+        for (i, s) in [&mut *a, &mut *b].into_iter().enumerate() {
+            let acc = pull[i].accel(d[i], s.v).add(push[i]);
+            s.v = s.v.add(acc.scale(h));
+            s.x = s.x.add(s.v.scale(h));
+            pull[i].pin(s, target[i]);
+        }
     }
 }
 
@@ -710,7 +757,7 @@ fn swing_touching(
         }
     }
     for step in 0..steps as u32 {
-        let a = pull.accel(s.x.sub(target), s.v);
+        let a = pull.accel_at(s.x.sub(target), s.v, step as f32 * h);
         s.v = s.v.add(a.scale(h));
         s.x = s.x.add(s.v.scale(h));
         // A hand may push it any way, also one with no range of its own.
@@ -994,6 +1041,12 @@ impl Set {
             size: SizeWatch { said_s: f64::NEG_INFINITY, ..SizeWatch::default() },
             bound_s: 0.0,
             proven: false,
+            inner: breast_meet::INNER,
+            pressed: 0.0,
+            squash: [None; 2],
+            meet_last: None,
+            meet_due: 0,
+            meet: None,
         })
     }
 
@@ -1076,6 +1129,124 @@ impl Set {
     }
 
     /// One pose of this skeleton, after the game (and the bone sliders) finished it. Returns the largest swing.
+    /// The breasts' inner skin for this pose and what each breast's spring feels of the other (`breast_meet`), when they
+    /// can come together in it. Measured when the swing could bring them that close, and every `MEET_EVERY` poses
+    /// otherwise (her pose changes the gap too).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn meet(
+        &mut self,
+        pose: &Pose,
+        at: &[Option<Placed>; 4],
+        bones: &mut Option<[Option<Frame>; MAX_SKIN]>,
+        amount: f32,
+        breast: (f32, f32),
+        still: f32,
+        weight: f32,
+        limits: [(f32, f32); 2],
+        dt: f64,
+        skip: bool,
+    ) -> (Option<Meet>, [Option<Touch>; 2]) {
+        let none = (None, [None; 2]);
+        if skip || amount < 0.05 {
+            return none;
+        }
+        let (Some(pl), Some(pr), Some(sl), Some(sr)) = (at[0], at[1], self.springs[0], self.springs[1]) else { return none };
+        let near = |p: &Placed, s: &Spring| s.moving && s.x.sub(p.target).len() <= RESET_DIST;
+        if !(near(&pl, &sl) && near(&pr, &sr)) {
+            return none;
+        }
+        let shown = |p: &Placed, s: &Spring| s.x.sub(p.target).scale(amount).add(p.hang);
+        let possible = self.meet_last.is_none_or(|(n, nearest)| {
+            let reach = (sl.v.len() + sr.v.len()) * amount * dt as f32 * 2.0;
+            shown(&pl, &sl).sub(shown(&pr, &sr)).dot(n) + reach + MEET_MARGIN > nearest
+        });
+        if !possible && self.meet_due > 0 {
+            self.meet_due -= 1;
+            return none;
+        }
+        self.meet_due = MEET_EVERY;
+        let b = *bones.get_or_insert_with(|| unsafe { self.skin_bones(pose, at) });
+        let under = &self.under;
+        let moves = |side: usize| move |k: u8| under.get(k as usize).is_some_and(|u| u.as_ref().is_some_and(|u| u.0 == side));
+        let (left, right) = (moves(0), moves(1));
+        let size = [pl, pr].map(|p| p.own.map_or(1.0, |(_, _, s)| (s[0].abs() + s[1].abs() + s[2].abs()) / 3.0));
+        let meet = Meet::new(
+            self.inner,
+            |k| b.get(k as usize).copied().flatten(),
+            [&left, &right],
+            [pl.target, pr.target],
+            [pl.pq, pr.pq],
+            size,
+        );
+        self.meet_last = meet.map(|m| (m.n, m.nearest()));
+        let Some(m) = meet else { return none };
+        self.meet = Some(m);
+        // The contact goes by the spring at 100% weight: what it weighs only slows how it answers.
+        let k = (stiller(sized(breast, pl.big), still).0 + stiller(sized(breast, pr.big), still).0) * 0.5;
+        let (k, c) = Touch::pull(k, weight);
+        let touch = |side: usize, other: &Spring, other_at: &Placed| Touch {
+            meet: m,
+            side,
+            amount: [amount; 2],
+            lift: [pl.hang, pr.hang],
+            limits,
+            other_x: other.x,
+            other_v: other.v,
+            other_target: other_at.target,
+            k,
+            c,
+        };
+        (meet, [Some(touch(0, &sr, &pr)), Some(touch(1, &sl, &pl))])
+    }
+
+    /// Shows how far the breasts are pressed into each other: each breast bone squashed across (towards the other) and
+    /// moved out a little, eased; nothing at all once they are apart. Held off while Top Press reads a new outfit (it
+    /// fits to her bones as they are).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn press_breasts(
+        &mut self,
+        pose: &Pose,
+        at: &[Option<Placed>; 4],
+        meet: Option<Meet>,
+        shown: [Option<Vec3>; 2],
+        room: &Room,
+        dt: f64,
+        again: bool,
+    ) {
+        if !again {
+            let want = match (meet, shown) {
+                (Some(m), [Some(l), Some(r)]) if !crate::top_press::is_reading() => m.depth([l, r]),
+                _ => 0.0,
+            };
+            self.pressed = breast_meet::eased(self.pressed, want, dt as f32);
+            self.squash = [None; 2];
+            if let (Some(m), true) = (self.meet, self.pressed > 0.0) {
+                let covered = room.layered || room.breasts < 1.0 || room.support > 0.0;
+                for (i, sq) in self.squash.iter_mut().enumerate() {
+                    let Some(own) = at[i].and_then(|p| p.own) else { continue };
+                    let toward = if i == 0 { m.n } else { m.n.scale(-1.0) };
+                    let (share, out) = m.squash(i, self.pressed);
+                    let local = own.0.conj().rotate_vec(toward);
+                    *sq = Some((breast_meet::squashed(local, share, breast_meet::grow(covered)), toward.scale(-out)));
+                    breast_meet::MOST.fetch_max((share * 1000.0) as u32, Ordering::Relaxed);
+                }
+            }
+            if want > 0.0 {
+                breast_meet::POSES.fetch_add(1, Ordering::Relaxed);
+                breast_meet::DEEPEST.fetch_max((want * 100_000.0) as u32, Ordering::Relaxed);
+            }
+        }
+        for i in 0..2 {
+            let (Some((sizes, shift)), Some(p), Some(off)) = (self.squash[i], at[i], shown[i]) else { continue };
+            let Some(s) = &mut self.springs[i] else { continue };
+            let by = room.breasts;
+            let [x, y, z] = s.size.base;
+            let add = Vec3::new(x * (by * sizes[0] - 1.0), y * (by * sizes[1] - 1.0), z * (by * sizes[2] - 1.0));
+            unsafe { pose.set_local_s(p.slot, s.size.put(add)) };
+            unsafe { pose.set_local_t(p.slot, s.local.put(into_parent(off.add(shift), p.pq, p.ps))) };
+        }
+    }
+
     unsafe fn pose(&mut self, skel: usize, now_s: f64, cfg: &BodyPhysicsConfig, room: Room) -> Option<f32> {
         if unsafe { Layout::read(skel) } != Some(self.layout) {
             return None;
@@ -1210,7 +1381,47 @@ impl Set {
                 c.dist(mid) < r + reach
             });
         }
-        let bones = (!again && close.contains(&true)).then(|| unsafe { self.skin_bones(&pose, &at) });
+        let mut bones = (!again && close.contains(&true)).then(|| unsafe { self.skin_bones(&pose, &at) });
+        // How far each breast swings freely before it eases into its limit (as shown below).
+        let limits = [0, 1].map(|i| match at[i] {
+            _ if room.layered => (SOFT_START * MAX_OFF_LAYERED, MAX_OFF_LAYERED),
+            Some(p) => {
+                let most = MAX_OFF * (1.0 + BIG_FURTHER * p.big) * Ways::of(p.points, swing_ranges).widest();
+                (SOFT_START * most, most)
+            }
+            None => (0.0, 0.0),
+        });
+        let (meet, touches) =
+            unsafe { self.meet(&pose, &at, &mut bones, bounce * (1.0 - hold.still), breast, hold.still, weight, limits, dt, fresh || again) };
+        let mut shown_off: [Option<Vec3>; 2] = [None; 2];
+        // The spring of each bone this pose (`touch`: what a breast feels of the other).
+        let pull_of = |i: usize, p: &Placed, touch: Option<Touch>| {
+            let (k, c) = if i < 2 { heavier(stiller(sized(breast, p.big), hold.still), weight) } else { butt };
+            let amount = if i < 2 { bounce * (1.0 - hold.still) } else { cfg.butt };
+            // Where its free limit starts to ease in, in the spring's own measure (what is shown is `amount` times it).
+            let free = match i {
+                0 | 1 if room.layered => MAX_OFF_LAYERED,
+                0 | 1 => MAX_OFF * (1.0 + BIG_FURTHER * p.big),
+                _ if room.butt < 1.0 => MAX_OFF_COVERED,
+                _ => MAX_OFF,
+            };
+            // Her own ranges of swing (or the top's): the limits go as far as the widest.
+            let ways = if i < 2 { Ways::of(p.points, swing_ranges) } else { Ways::SAME };
+            let free = free * ways.widest();
+            let fine = if i < 2 { (1.0 / weight as f64).max(1.0).ceil() } else { 1.0 };
+            let wall_k = if i < 2 { k * weight.min(1.0) } else { k };
+            let heavy = if i < 2 { weight.max(1.0) } else { 1.0 };
+            Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), wall_k, heavy, up: DOWN.scale(-1.0), ways, fine, touch }
+        };
+        // No hand near either breast: they swing together, each feeling the other where it really is in every step.
+        // With a hand on one, each feels the other as it was moving at the start of the pose.
+        let paired = touches[0].is_some() && !close[0] && !close[1];
+        if let (true, Some(touch), [Some(pl), Some(pr), ..]) = (paired, touches[0], at) {
+            let pulls = [pull_of(0, &pl, None), pull_of(1, &pr, None)];
+            if let [Some(a), Some(b), ..] = &mut self.springs {
+                swing_pair([a, b], [pl.target, pr.target], pulls, &touch, dt);
+            }
+        }
 
         let mut out = [Vec3::ZERO; 4];
         let mut largest = 0.0f32;
@@ -1226,7 +1437,6 @@ impl Set {
             }
             // Big breasts are heavy on a soft spring: slower, longer swing that settles later (`sized`).
             // Firm breasts and push-up tops hold them still: a stiffer spring and less of its swing shown.
-            let (k, c) = if i < 2 { heavier(stiller(sized(breast, p.big), hold.still), weight) } else { butt };
             let amount = if i < 2 { bounce * (1.0 - hold.still) } else { cfg.butt };
             // A resting offset on top of the spring: it never adds momentum.
             let lift = if i >= 2 { Vec3::new(0.0, 0.0, rear) } else { p.hang };
@@ -1297,19 +1507,8 @@ impl Set {
             let most_touched = if i >= 2 && room.butt < 1.0 { push_most.min(MAX_OFF_COVERED) } else { push_most };
             let mut touched = 0u64;
             // Where its free limit starts to ease in, in the spring's own measure (what is shown is `amount` times it).
-            let free = match i {
-                0 | 1 if room.layered => MAX_OFF_LAYERED,
-                0 | 1 => MAX_OFF * (1.0 + BIG_FURTHER * p.big),
-                _ if room.butt < 1.0 => MAX_OFF_COVERED,
-                _ => MAX_OFF,
-            };
-            // Her own ranges of swing (or the top's): the limits go as far as the widest.
-            let ways = if i < 2 { Ways::of(p.points, swing_ranges) } else { Ways::SAME };
-            let free = free * ways.widest();
-            let fine = if i < 2 { (1.0 / weight as f64).max(1.0).ceil() } else { 1.0 };
-            let wall_k = if i < 2 { k * weight.min(1.0) } else { k };
-            let heavy = if i < 2 { weight.max(1.0) } else { 1.0 };
-            let pull = Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), wall_k, heavy, up: DOWN.scale(-1.0), ways, fine };
+            let pull = pull_of(i, &p, if i < 2 { touches[i] } else { None });
+            let ways = pull.ways;
             // How far hands may push the shown skin in during this pose (`PUSH_SPEED`).
             let mut budget = PUSH_SPEED * dt as f32;
             match surface {
@@ -1318,6 +1517,8 @@ impl Set {
                         s, target, lift, &pull, dt, sf, near, amount, cfg.hand_grip, most_touched, &mut budget,
                     );
                 }
+                // Both breasts already swung together, feeling each other in every step.
+                _ if paired && i < 2 => {}
                 _ => swing(s, target, &pull, dt),
             }
             let mut swung = s.x.sub(target).scale(amount);
@@ -1389,9 +1590,7 @@ impl Set {
                 }
             } else if len > SOFT_START * most {
                 // A free swing eases into its limit instead of hitting a wall.
-                let start = SOFT_START * most;
-                let room_left = most - start;
-                off = off.scale((start + room_left * ((len - start) / room_left).tanh()) / len);
+                off = breast_meet::eased_limit(off, SOFT_START * most, most);
             }
             let shown = off.len();
             // The tip lags behind its root: the bone tilts with a free swing as well as moving.
@@ -1410,7 +1609,11 @@ impl Set {
             out[i] = off.sub(p.press).add(p.turned).add(tilt);
             largest = largest.max(shown);
             unsafe { pose.set_local_t(p.slot, s.local.put(into_parent(off, p.pq, p.ps))) };
+            if i < 2 {
+                shown_off[i] = Some(off);
+            }
         }
+        unsafe { self.press_breasts(&pose, &at, meet, shown_off, &room, dt, again) };
         let both = out[0].add(out[1]).scale(0.5);
         for f in &mut self.followers {
             let (Some(slot), Some(pslot)) = (unsafe { pose.slot(f.bone) }, unsafe { pose.slot(f.parent) }) else {
@@ -1501,6 +1704,9 @@ fn log_touches(now: f64) {
         return;
     }
     *w = Some((now, touches, pieces));
+    if let Some(line) = breast_meet::line(now - at) {
+        tracing::info!("{line}");
+    }
     let deepest = WINDOW_DEEPEST.swap(0, Ordering::Relaxed);
     // Counters set back at a new bind: start again from there.
     if touches.iter().zip(&t0).any(|(n, o)| n < o) {
@@ -3139,5 +3345,260 @@ mod tests {
             peak = peak.max(dist(f.object(2), rest));
         }
         assert!(peak <= MAX_OFF + 1e-5 && peak > SOFT_START * MAX_OFF, "{peak}");
+    }
+    /// The inner side of each test ball (the side that faces the other breast), as `breast_inner` has the game's.
+    fn inner_of(ball: Soft, toward: f32) -> &'static [crate::soft_points::SkinPoint] {
+        let pts: Vec<_> = ball.0.iter().filter(|p| p[0].3[0] * toward > 0.6).step_by(2).take(16).copied().collect();
+        Box::leak(pts.into_boxed_slice())
+    }
+
+    /// The hand test body with the inner skin of its balls; the balls touch at rest (2 mm into each other).
+    fn mfake() -> (Fake, Set) {
+        let (f, mut set) = hfake();
+        let s = soft();
+        set.inner = [inner_of(s[0], 1.0), inner_of(s[1], -1.0)];
+        (f, set)
+    }
+
+    fn local_size(f: &Fake, bone: usize) -> [f32; 3] {
+        let o = f.slot(bone) * 12 + 8;
+        [f.buf[o], f.buf[o + 1], f.buf[o + 2]]
+    }
+
+    /// The breasts swing at each other (left at `left`, right at `right` m/s along the way between them, in the spring's
+    /// measure) after a still second. Per pose: how far they are pressed (m), the left bone's size across, both bones'
+    /// place across (object x), and whether anything differs from the same run without their inner skin.
+    struct Clap {
+        pressed: Vec<f32>,
+        across: Vec<f32>,
+        x: Vec<[f32; 2]>,
+    }
+
+    fn clap(cfg: &BodyPhysicsConfig, room: Room, left: f32, right: f32, inner: bool) -> Clap {
+        let (mut f, mut set) = if inner { mfake() } else { hfake() };
+        let mut t = 1.0;
+        let mut out = Clap { pressed: Vec::new(), across: Vec::new(), x: Vec::new() };
+        for n in 0..150 {
+            t += DT;
+            finger(&mut f, -1.5, 0.0);
+            f.game_pose(0.0, true);
+            f.size(2, 1.0);
+            f.size(3, 1.0);
+            if n == 60 {
+                for (i, v) in [(0, left), (1, right)] {
+                    set.springs[i].as_mut().unwrap().v = Vec3::new(v, 0.0, 0.0);
+                }
+            }
+            unsafe { set.pose(f.at(), t, cfg, room) };
+            out.pressed.push(set.pressed);
+            out.across.push(local_size(&f, 2)[0]);
+            out.x.push([f.object(2)[0], f.object(3)[0]]);
+        }
+        out
+    }
+
+    #[test]
+    fn breasts_that_touch_at_rest_are_not_pressed() {
+        let a = clap(&still(), NONE, 0.0, 0.0, true);
+        let b = clap(&still(), NONE, 0.0, 0.0, false);
+        assert!(a.pressed.iter().all(|p| *p == 0.0));
+        assert_eq!(a.x, b.x, "standing still, the touch at rest changes nothing");
+        assert_eq!(a.across, b.across);
+    }
+
+    #[test]
+    fn breasts_that_do_not_come_closer_are_left_exactly_as_they_were() {
+        // The test breasts touch at rest. Swinging away from each other, nothing changes until they come back.
+        let a = clap(&still(), NONE, -0.4, 0.4, true);
+        let b = clap(&still(), NONE, -0.4, 0.4, false);
+        let back = b.x.iter().position(|x| x[1] - x[0] < b.x[0][1] - b.x[0][0] - 1e-5).unwrap();
+        assert!(back > 62 && a.pressed[..back].iter().all(|p| *p == 0.0));
+        assert_eq!(a.x[..back], b.x[..back]);
+        assert_eq!(a.across[..back], b.across[..back]);
+        // Both bouncing up and down (or forward) together: they slide along each other, never pressed.
+        for v in [Vec3::new(0.0, 0.0, 0.8), Vec3::new(0.0, 0.8, 0.0)] {
+            let run = |inner: bool| {
+                let (mut f, mut set) = if inner { mfake() } else { hfake() };
+                let (mut t, mut out) = (1.0, Vec::new());
+                for n in 0..120 {
+                    t += DT;
+                    finger(&mut f, -1.5, 0.0);
+                    f.game_pose(0.0, true);
+                    if n == 60 {
+                        set.springs[0].as_mut().unwrap().v = v;
+                        set.springs[1].as_mut().unwrap().v = v;
+                    }
+                    unsafe { set.pose(f.at(), t, &still(), NONE) };
+                    assert_eq!(set.pressed, 0.0, "{v:?} pose {n}");
+                    out.push((f.object(2), f.object(3), local_size(&f, 2)));
+                }
+                out
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+
+    fn deepest(c: &Clap) -> f32 {
+        c.pressed.iter().fold(0.0f32, |m, p| m.max(*p))
+    }
+
+    fn flattest(c: &Clap) -> f32 {
+        c.across.iter().fold(1.0f32, |m, p| m.min(*p))
+    }
+
+    /// How much closer the two bones came than at rest (m), and how far the right one went out past its place.
+    fn closer(c: &Clap) -> f32 {
+        c.x.iter().map(|x| x[0] - x[1]).fold(f32::MIN, f32::max) - (c.x[0][0] - c.x[0][1])
+    }
+
+    fn right_out(c: &Clap) -> f32 {
+        c.x.iter().skip(60).take(30).map(|x| x[1] - c.x[59][1]).fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn a_clap_stops_both_presses_them_flat_and_they_part_softly() {
+        let free = clap(&still(), NONE, 0.8, -0.8, false);
+        let met = clap(&still(), NONE, 0.8, -0.8, true);
+        // Without the contact they swing 40 mm into each other; with it they stop once the skin meets (13 mm apart on
+        // the test body) and a few mm of press.
+        assert!(closer(&met) < 0.6 * closer(&free), "bones came {} mm closer, {} without", closer(&met) * 1e3, closer(&free) * 1e3);
+        assert!(deepest(&met) > 0.002 && deepest(&met) < 0.03, "pressed {} mm", deepest(&met) * 1e3);
+        assert!(flattest(&met) < 0.95 && flattest(&met) >= 0.7, "squashed to {}", flattest(&met));
+        // They part softly: each bounces back out less far than it swings out on its own.
+        assert!(right_out(&met) < 0.7 * right_out(&free), "{} mm out, {} alone", right_out(&met) * 1e3, right_out(&free) * 1e3);
+        // From the flattest pose on the size only grows back, never by more than a few percent a pose: no trembling,
+        // no snap.
+        let low = met.across.iter().position(|a| *a == flattest(&met)).unwrap();
+        for w in met.across[low..].windows(2) {
+            assert!(w[1] >= w[0] && w[1] - w[0] < 0.07, "{:?}", &met.across[low..low + 12]);
+        }
+        // And all back as it was a second later.
+        assert_eq!(*met.pressed.last().unwrap(), 0.0);
+        assert_eq!(*met.across.last().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn a_harder_clap_presses_flatter_and_heavier_breasts_flatter_still() {
+        let soft = clap(&still(), NONE, 0.5, -0.5, true);
+        let hard = clap(&still(), NONE, 1.2, -1.2, true);
+        let heavy = clap(&BodyPhysicsConfig { breast_weight: 3.0, ..still() }, NONE, 1.2, -1.2, true);
+        let light = clap(&BodyPhysicsConfig { breast_weight: 0.5, ..still() }, NONE, 1.2, -1.2, true);
+        assert!(deepest(&soft) > 0.0 && deepest(&hard) > 2.0 * deepest(&soft), "{} {}", deepest(&soft), deepest(&hard));
+        assert!(flattest(&hard) < flattest(&soft));
+        assert!(deepest(&heavy) > 1.3 * deepest(&hard) && deepest(&light) < 0.8 * deepest(&hard));
+        // Heavier ones stay pressed together longer.
+        let long = |c: &Clap| c.pressed.iter().filter(|p| **p > 0.0005).count();
+        assert!(long(&heavy) > long(&hard) && long(&hard) > long(&light), "{} {} {}", long(&light), long(&hard), long(&heavy));
+    }
+
+    #[test]
+    fn a_breast_that_swings_into_a_still_one_pushes_it_along() {
+        let met = clap(&still(), NONE, 1.6, 0.0, true);
+        let free = clap(&still(), NONE, 1.6, 0.0, false);
+        assert!(right_out(&met) > 0.005 && right_out(&free) < 1e-6, "pushed {} mm", right_out(&met) * 1e3);
+        // The hit slows the one that swung in: it comes less far than alone.
+        assert!(closer(&met) < 0.7 * closer(&free));
+    }
+
+    #[test]
+    fn under_a_top_the_press_grows_less_into_the_other_ways() {
+        let top = Room { support: 0.5, ..NONE };
+        let bare = flattest(&clap(&still(), NONE, 1.2, -1.2, true));
+        let worn = flattest(&clap(&still(), top, 1.2, -1.2, true));
+        assert!(bare < 1.0 && worn < 1.0, "{bare} {worn}");
+        let up = |room: Room| {
+            let (mut f, mut set) = mfake();
+            let mut t = 1.0;
+            let mut most = 0.0f32;
+            for n in 0..100 {
+                t += DT;
+                finger(&mut f, -1.5, 0.0);
+                f.game_pose(0.0, true);
+                if n == 60 {
+                    set.springs[0].as_mut().unwrap().v = Vec3::new(1.2, 0.0, 0.0);
+                    set.springs[1].as_mut().unwrap().v = Vec3::new(-1.2, 0.0, 0.0);
+                }
+                unsafe { set.pose(f.at(), t, &still(), room) };
+                most = most.max(local_size(&f, 2)[2]);
+            }
+            most
+        };
+        let (bare_up, worn_up) = (up(NONE), up(top));
+        assert!(bare_up > 1.0 && worn_up > 1.0 && worn_up - 1.0 < 0.5 * (bare_up - 1.0), "{bare_up} {worn_up}");
+    }
+
+    #[test]
+    fn the_press_works_with_sides_set_apart_and_with_a_hand_on_the_breast() {
+        let sides = BodyPhysicsConfig { swing_up: 2.0, swing_down: 0.5, swing_forward: 1.5, swing_back: 0.25, swing_left_right: 1.5, ..still() };
+        let c = clap(&sides, NONE, 1.2, -1.2, true);
+        assert!(deepest(&c) > 0.0 && c.x.iter().flatten().all(|v| v.is_finite()));
+        assert_eq!(*c.across.last().unwrap(), 1.0);
+        // No swing to the sides: they cannot clap.
+        let none = clap(&BodyPhysicsConfig { swing_left_right: 0.0, ..still() }, NONE, 1.2, -1.2, true);
+        assert!(none.pressed.iter().all(|p| *p == 0.0));
+        // A hand resting on the left breast while they meet.
+        let (mut f, mut set) = mfake();
+        let mut t = 1.0;
+        let mut most = 0.0f32;
+        for n in 0..120 {
+            t += DT;
+            finger(&mut f, front() - FINGER_R + 0.005, 0.0);
+            f.game_pose(0.0, true);
+            if n == 60 {
+                set.springs[0].as_mut().unwrap().v = Vec3::new(1.2, 0.0, 0.0);
+                set.springs[1].as_mut().unwrap().v = Vec3::new(-1.2, 0.0, 0.0);
+            }
+            unsafe { set.pose(f.at(), t, &still(), NONE) };
+            most = most.max(set.pressed);
+            assert!(f.object(2).iter().chain(&f.object(3)).all(|v| v.is_finite()));
+        }
+        assert!(most > 0.0);
+    }
+
+    #[test]
+    fn the_press_is_held_off_on_a_second_pass_and_shows_the_same() {
+        let (mut f, mut set) = mfake();
+        let mut t = 1.0;
+        for n in 0..63 {
+            t += DT;
+            finger(&mut f, -1.5, 0.0);
+            f.game_pose(0.0, true);
+            if n == 60 {
+                set.springs[0].as_mut().unwrap().v = Vec3::new(1.2, 0.0, 0.0);
+                set.springs[1].as_mut().unwrap().v = Vec3::new(-1.2, 0.0, 0.0);
+            }
+            unsafe { set.pose(f.at(), t, &still(), NONE) };
+        }
+        assert!(set.pressed > 0.0);
+        let (size, place) = (local_size(&f, 2), f.local(2));
+        f.game_pose(0.0, true);
+        unsafe { set.pose(f.at(), t + 0.0005, &still(), NONE) };
+        assert_eq!((local_size(&f, 2), f.local(2)), (size, place), "the same press again within the frame");
+    }
+
+    /// Cost of a pose while the breasts swing into each other, against the same without their inner skin (run with
+    /// --ignored; timing, not a check).
+    #[test]
+    #[ignore]
+    fn timing_of_poses_with_the_breasts_meeting() {
+        for inner in [false, true] {
+            let (mut f, mut set) = if inner { mfake() } else { hfake() };
+            let mut t = 1.0;
+            let runs = 20_000;
+            let mut spent = std::time::Duration::ZERO;
+            for n in 0..runs {
+                t += DT;
+                finger(&mut f, -1.5, 0.0);
+                f.game_pose(0.0, true);
+                if n % 30 == 0 {
+                    set.springs[0].as_mut().unwrap().v = Vec3::new(1.2, 0.0, 0.0);
+                    set.springs[1].as_mut().unwrap().v = Vec3::new(-1.2, 0.0, 0.0);
+                }
+                let start = std::time::Instant::now();
+                unsafe { set.pose(f.at(), t, &still(), NONE) };
+                spent += start.elapsed();
+            }
+            eprintln!("inner {inner}: {:.2} us a pose", spent.as_secs_f64() * 1e6 / runs as f64);
+        }
     }
 }

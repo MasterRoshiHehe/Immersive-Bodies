@@ -98,6 +98,7 @@ const MOST_TOP_WAY: f32 = 0.1;
 /// Top Press wrote her mesh: `places` as made and how far each was moved (empty: nothing moved any more). The breast
 /// points take the way of the place they lie on, so her hands meet the skin where it is shown.
 pub(crate) fn top_ways(places: &[([f32; 3], [f32; 3])], way: &[[f32; 3]]) {
+    crate::breast_meet::top_ways(places, way);
     let ways = nearest_ways(places, way);
     for (cell, w) in TOP_WAYS.iter().zip(ways) {
         for (c, x) in cell.iter().zip(w) {

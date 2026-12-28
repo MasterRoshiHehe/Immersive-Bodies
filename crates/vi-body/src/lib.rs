@@ -25,6 +25,8 @@ mod face_mesh;
 mod female_skin_table;
 mod hair_makeup;
 mod hand_contact;
+mod breast_inner;
+mod breast_meet;
 mod soft_points;
 mod physics_presets;
 mod jiggle;
