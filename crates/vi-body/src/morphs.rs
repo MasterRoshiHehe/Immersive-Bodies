@@ -248,7 +248,16 @@ fn rig_component(ent_tbl: usize) -> Option<usize> {
 
 /// Applies all 36 native in-game `GC*` body shape expression + rig channels from `preset` onto any
 /// humanoid `ped` (player, story NPC, stripper, or ambient street/beach NPC).
+/// The value written for one channel: the preset's, inside its range, with Breast Height lowered by breast sag
+/// (`sag_shape`) for the people it is set for.
+fn channel_value(ch: &body_core::NativeMorphChannel, preset: &BodyPreset, sag_drop: f32) -> f32 {
+    let (lo, hi) = if preset.uncapped { (ch.ext_min, ch.ext_max) } else { (ch.std_min, ch.std_max) };
+    let val = preset.get_morph(ch.id).clamp(lo, hi);
+    if ch.id == "gcbreastheight" { crate::sag_shape::lowered(val, sag_drop).max(ch.ext_min) } else { val }
+}
+
 pub fn apply_morphs_to_ped_by_gender(ped: usize, is_male: bool, preset: &BodyPreset) -> (bool, bool) {
+    let sag_drop = if is_male { 0.0 } else { crate::sag_shape::get(ped) };
     let b = base();
     if b == 0 || !is_valid_ptr(ped) {
         return (false, false);
@@ -276,13 +285,7 @@ pub fn apply_morphs_to_ped_by_gender(ped: usize, is_male: bool, preset: &BodyPre
                 if (is_male && !ch.male) || (!is_male && !ch.female) {
                     continue;
                 }
-                let raw = preset.get_morph(ch.id);
-                let (lo, hi) = if preset.uncapped {
-                    (ch.ext_min, ch.ext_max)
-                } else {
-                    (ch.std_min, ch.std_max)
-                };
-                let val = raw.clamp(lo, hi);
+                let val = channel_value(ch, preset, sag_drop);
                 let key64 = (NS_BODY_EXPR << 32) | u64::from(ch.expr_hash);
                 unsafe { set_expr(store, key64, val, 2) };
             }
@@ -298,13 +301,7 @@ pub fn apply_morphs_to_ped_by_gender(ped: usize, is_male: bool, preset: &BodyPre
             if (is_male && !ch.male) || (!is_male && !ch.female) {
                 continue;
             }
-            let raw = preset.get_morph(ch.id);
-            let (lo, hi) = if preset.uncapped {
-                (ch.ext_min, ch.ext_max)
-            } else {
-                (ch.std_min, ch.std_max)
-            };
-            let val = raw.clamp(lo, hi);
+            let val = channel_value(ch, preset, sag_drop);
             if val >= 0.0 {
                 unsafe { set_rig(rig_comp, ch.pos_rig_hash, val) };
                 if let Some(neg) = ch.neg_rig_hash {
@@ -411,7 +408,7 @@ unsafe extern "system" fn hook_apply_bodyshape(ped_cloth_comp: usize, apply_shap
     ) else {
         return;
     };
-    if !has_shape_morphs(&preset, is_male) {
+    if !has_shape_morphs(&preset, is_male) && crate::sag_shape::get(ped) <= 0.0 {
         return;
     }
 

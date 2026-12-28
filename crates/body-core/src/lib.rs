@@ -3906,7 +3906,8 @@ pub struct BodyPhysicsConfig {
     /// How much a hand sliding over a breast takes it along (`0.0` = slides off, `1.0` = holds it).
     pub hand_grip: f32,
     /// How far the breasts hang with gravity at rest (`0.0` = the game's shape, `1.0` = the most that keeps the skin
-    /// whole). Clothes hold part of it up (`breast_support.json`).
+    /// whole): Breast Height lowered by up to 1.25 (not below -0.5) and the breast bone turned toward the ground by up
+    /// to 15 degrees. Clothes hold part of it up (`breast_support.json`).
     pub sag: f32,
 }
 

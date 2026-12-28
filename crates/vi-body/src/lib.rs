@@ -50,6 +50,7 @@ mod wardrobe_studio;
 mod workout;
 mod game_script;
 mod breast_support;
+mod sag_shape;
 mod garment_fixes;
 mod sun_exposure;
 mod tan;
@@ -943,6 +944,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 row.story_slot,
             );
             // Body physics: only the adult woman you play, and her stand-in in the wardrobe.
+            let mut reshape = false;
             if (is_player || is_preview) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
                 let worn = wardrobe_naked::worn_pieces(row.ped);
                 let slots: Vec<u32> = worn.iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
@@ -959,6 +961,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
                 }
                 room.support = breast_support::support(&worn);
+                reshape = sag_shape::set(row.ped, sag_shape::drop_for(jiggle::config().sag, room.support));
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 
@@ -991,11 +994,17 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 dyn_tan_bits: u64::MAX,
             });
             let mut next = prev_st;
+            if reshape {
+                // Breast sag or the worn clothes' support changed: the lowered Breast Height must be written again.
+                next.applied_gen = u64::MAX;
+            }
 
             // Face, detail and bone-only edits must not zero the game's body shape.
             next.sync_shape(
                 cur_gen,
-                desired.as_ref().filter(|p| morphs::has_shape_morphs(p, row.is_male)),
+                desired
+                    .as_ref()
+                    .filter(|p| morphs::has_shape_morphs(p, row.is_male) || sag_shape::get(row.ped) > 0.0),
                 |preset| {
                     let (e_ok, r_ok) =
                         morphs::apply_morphs_to_ped_by_gender(row.ped, row.is_male, preset);
