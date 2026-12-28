@@ -35,9 +35,29 @@ pub struct Room {
     pub layered: bool,
     /// How much the clothes hold the breasts up against their hang, 0..1 (`breast_support`).
     pub support: f32,
+    pub motion: Motion,
 }
 
-pub const NONE: Room = Room { breasts: 1.0, butt: 1.0, layered: false, support: 0.0 };
+/// What a worn top sets for the breasts' own motion, in place of physics.json.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Motion {
+    pub bounce: Option<f32>,
+    pub softness: Option<f32>,
+    pub settling: Option<f32>,
+    /// Taken as it is: no clothes hold it up.
+    pub sag: Option<f32>,
+}
+
+const HERS: Motion = Motion { bounce: None, softness: None, settling: None, sag: None };
+
+pub const NONE: Room = Room { breasts: 1.0, butt: 1.0, layered: false, support: 0.0, motion: HERS };
+
+impl Room {
+    /// Sag, and how much of it the clothes hold up.
+    pub fn sag(&self, body: f32) -> (f32, f32) {
+        self.motion.sag.map_or((body, self.support), |own| (own, 0.0))
+    }
+}
 
 /// Pieces over the chest, one for each slot.
 fn layers(slots: &[u32]) -> usize {
@@ -55,7 +75,7 @@ pub fn for_clothes(slots: &[u32], preset: Option<&BodyPreset>, refit: &GarmentRe
         breasts: if any(&TOPS) { 1.0 - (1.0 - breasts) * share } else { 1.0 },
         butt: if any(&BOTTOMS) { BUTT } else { 1.0 },
         layered,
-        support: 0.0,
+        ..NONE
     }
 }
 
@@ -75,9 +95,9 @@ mod tests {
         let (on, big) = (GarmentRefitConfig::default(), body(2.2));
         let (shirt, skirt, dress, shoes) = (0xB717_4333, 0xA0E3_AB7F, 0xE067_789F, 0xD7C6_BADD);
         let at = |slots: &[u32]| for_clothes(slots, Some(&big), &on);
-        assert_eq!(at(&[shirt, shoes]), Room { breasts: BREASTS, butt: 1.0, layered: false, support: 0.0 });
-        assert_eq!(at(&[skirt]), Room { breasts: 1.0, butt: BUTT, layered: false, support: 0.0 });
-        assert_eq!(at(&[dress]), Room { breasts: BREASTS, butt: BUTT, layered: false, support: 0.0 });
+        assert_eq!(at(&[shirt, shoes]), Room { breasts: BREASTS, butt: 1.0, layered: false, ..NONE });
+        assert_eq!(at(&[skirt]), Room { breasts: 1.0, butt: BUTT, layered: false, ..NONE });
+        assert_eq!(at(&[dress]), Room { breasts: BREASTS, butt: BUTT, layered: false, ..NONE });
         assert_eq!((at(&[]), at(&[shoes])), (NONE, NONE));
     }
 
@@ -87,12 +107,12 @@ mod tests {
         let (shirt, jacket, dress, shorts) = (0xB717_4333, 0xB82D_0DBA, 0xE067_789F, 0x9173_11A8);
         let at = |slots: &[u32], b: &BodyPreset, c: &GarmentRefitConfig| for_clothes(slots, Some(b), c);
         for worn in [[jacket, shirt, shorts], [shirt, shorts, jacket], [dress, jacket, shorts]] {
-            assert_eq!(at(&worn, &big, &on), Room { breasts: BREASTS_LAYERED, butt: BUTT, layered: true, support: 0.0 });
+            assert_eq!(at(&worn, &big, &on), Room { breasts: BREASTS_LAYERED, butt: BUTT, layered: true, ..NONE });
         }
         assert!(!at(&[jacket, shorts], &big, &on).layered && !at(&[shirt, shirt], &big, &on).layered);
         assert_eq!(at(&[jacket, shirt], &body(1.0), &on), NONE, "the game's own range fits its own jackets");
         let off = GarmentRefitConfig { jacket_room: false, ..on };
-        assert_eq!(at(&[jacket, shirt], &big, &off), Room { breasts: BREASTS, butt: 1.0, layered: false, support: 0.0 });
+        assert_eq!(at(&[jacket, shirt], &big, &off), Room { breasts: BREASTS, butt: 1.0, layered: false, ..NONE });
     }
 
     #[test]

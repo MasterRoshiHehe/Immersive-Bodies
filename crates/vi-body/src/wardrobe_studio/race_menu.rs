@@ -374,12 +374,20 @@ fn motion(row: WardrobeRowKind, c: &mut BodyPhysicsConfig) -> Option<(&mut f32, 
         W::ButtBounce => (&mut c.butt, 0.0, 2.0),
         W::BreastSoftness => (&mut c.softness, 0.0, 1.0),
         W::BreastSettling => (&mut c.settling, 0.0, 1.0),
-        W::BreastSag => (&mut c.sag, 0.0, 1.0),
+        W::BreastSag => (&mut c.sag, jiggle::SAG_RANGE.0, jiggle::SAG_RANGE.1),
         W::ButtSoftness => (&mut c.butt_softness, 0.0, 1.0),
         W::ButtSettling => (&mut c.butt_settling, 0.0, 1.0),
         W::ButtHeight => (&mut c.butt_height_mm, -25.0, 25.0),
         _ => return None,
     })
+}
+
+/// What the two ends of a slider are, where its name does not say which way is which.
+fn ends(row: Row) -> &'static str {
+    match row {
+        Row::Studio(_, WardrobeRowKind::BreastSag) => "Firm|Saggy",
+        _ => "",
+    }
 }
 
 fn number(row: Row, d: &mut BodyPreset) -> Option<Number> {
@@ -841,6 +849,8 @@ struct Wire {
 
 static WIRE: Mutex<Option<Wire>> = Mutex::new(None);
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// The race menu itself, not the outfit menu.
+static BODY_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn wire() -> MutexGuard<'static, Option<Wire>> {
     WIRE.lock().unwrap_or_else(|e| e.into_inner())
@@ -848,6 +858,25 @@ fn wire() -> MutexGuard<'static, Option<Wire>> {
 
 pub(crate) fn is_open() -> bool {
     OPEN.load(Ordering::Acquire)
+}
+
+/// Her own body is being edited, here or on another page.
+pub(crate) fn is_editing_body() -> bool {
+    BODY_OPEN.load(Ordering::Acquire) || state::has_ingame_draft(CharacterSlot::Lucia)
+}
+
+/// The slider of a row and the values it has in this preset and these settings.
+pub(super) struct Slider {
+    pub(super) value: f32,
+    pub(super) min: f32,
+    pub(super) max: f32,
+    pub(super) steps: [f32; 3],
+    pub(super) ends: &'static str,
+}
+
+pub(super) fn slider(kind: WardrobeRowKind, d: &mut BodyPreset) -> Option<Slider> {
+    let row = Row::Studio(0, kind);
+    number(row, d).map(|n| Slider { value: n.value, min: n.min, max: n.max, steps: n.steps(), ends: ends(row) })
 }
 
 /// Script thread, every tick. `true`: the menu is open and the wardrobe has nothing to do.
@@ -936,6 +965,7 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
         notice = (notice.0 + 1, said);
     }
     OPEN.store(open || outfit.is_some(), Ordering::Release);
+    BODY_OPEN.store(open, Ordering::Release);
     let none = !open && outfit.is_none();
     let wardrobe = none && outfit_menu::can_open(now, in_wardrobe);
     let text = (busy || none || now >= next_read).then(|| write_state(menu.as_ref(), outfit.as_deref(), wardrobe, &notice));
@@ -1830,7 +1860,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
         );
         if let Some(n) = n {
             let was = was.unwrap_or(n.value);
-            let _ = write!(out, "\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{was:.5}", n.value, n.min, n.max, n.base);
+            let _ = write!(out, "\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{was:.5}\t{}", n.value, n.min, n.max, n.base, ends(row));
         }
         out.push('\n');
     }

@@ -3379,7 +3379,8 @@ fn format_row_label(row: WardrobeRowKind, view: &LabelView, draft: &BodyPreset) 
         }
         WardrobeRowKind::BreastSag => {
             let v = jiggle::config().sag;
-            format!("Breast Sag: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
+            let (lo, hi) = jiggle::SAG_RANGE;
+            format!("Breast Sag: {} {:.0}%", slider_bar(v, lo, hi), v * 100.0)
         }
         WardrobeRowKind::ButtSoftness => {
             let v = jiggle::config().butt_softness;
@@ -5206,16 +5207,17 @@ pub(crate) fn is_face_groom_category(cat: GroomCategory) -> bool {
 
 /// One step of a body physics row (same step sizes as the bone sliders).
 fn step_physics(mut c: BodyPhysicsConfig, row: WardrobeRowKind, dir: f32, fine: bool) -> BodyPhysicsConfig {
-    let step = |v: f32, hi: f32| {
+    let within = |v: f32, lo: f32, hi: f32| {
         let d = if fine { 0.02 } else { 0.10 } * dir;
-        ((v + d).clamp(0.0, hi) * 100.0).round() / 100.0
+        ((v + d).clamp(lo, hi) * 100.0).round() / 100.0
     };
+    let step = |v: f32, hi: f32| within(v, 0.0, hi);
     match row {
         WardrobeRowKind::BreastBounce => c.breast = step(c.breast, 2.0),
         WardrobeRowKind::ButtBounce => c.butt = step(c.butt, 2.0),
         WardrobeRowKind::BreastSoftness => c.softness = step(c.softness, 1.0),
         WardrobeRowKind::BreastSettling => c.settling = step(c.settling, 1.0),
-        WardrobeRowKind::BreastSag => c.sag = step(c.sag, 1.0),
+        WardrobeRowKind::BreastSag => c.sag = within(c.sag, jiggle::SAG_RANGE.0, jiggle::SAG_RANGE.1),
         WardrobeRowKind::ButtSoftness => c.butt_softness = step(c.butt_softness, 1.0),
         WardrobeRowKind::ButtSettling => c.butt_settling = step(c.butt_settling, 1.0),
         WardrobeRowKind::ButtHeight => {

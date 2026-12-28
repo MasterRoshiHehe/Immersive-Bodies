@@ -37,6 +37,21 @@ const RVA_REQ_INIT: usize = 0x01AA_B2B0;
 const RVA_REQ_ATTACH: usize = 0x01AD_8A60;
 pub(crate) const RVA_REQ_REMOVE: usize = 0x0277_7040;
 pub(crate) const RVA_REQ_ADD: usize = 0x01D8_E120;
+
+/// Pieces that the game would not even take into a request: it has no clothes for them.
+static REFUSED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_refused(item: u32, refused: bool) {
+    let mut all = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|i| *i != item);
+    if refused {
+        all.push(item);
+    }
+}
+
+pub(crate) fn was_refused(item: u32) -> bool {
+    REFUSED.lock().is_ok_and(|all| all.contains(&item))
+}
 pub(crate) const RVA_REQ_SUBMIT: usize = 0x0279_93D0;
 pub(crate) const RVA_CB1_INVOKE: usize = 0x0279_9230;
 const RVA_CB1_COPY: usize = 0x0236_C450;
@@ -722,6 +737,7 @@ fn submit_pieces(ped: usize, steps: &[Step], source: RequestSource<'_>) -> Resul
             }
             let pair = [s.item, s.variant];
             let mut ok = req_add(&pair, req_id, 0, 0);
+            note_refused(s.item, false);
             if ok == 0 {
                 // `req_add` returns 0 when the piece is already worn with the same variant and
                 // was not removed (e.g. `refresh_body_normals_on_ped` re-submitting body pieces).
@@ -734,6 +750,7 @@ fn submit_pieces(ped: usize, steps: &[Step], source: RequestSource<'_>) -> Resul
                     whitelist_nude_token_locked(b, s.item, s.variant);
                     ok = req_add(&pair, req_id, 0, 0);
                     if ok == 0 {
+                        note_refused(s.item, true);
                         if matches!(source, RequestSource::OBody(_)) {
                             // Stop at the first rejected item. The
                             // final native list below is authoritative.

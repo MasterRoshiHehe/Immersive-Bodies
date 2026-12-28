@@ -248,16 +248,16 @@ fn rig_component(ent_tbl: usize) -> Option<usize> {
 
 /// Applies all 36 native in-game `GC*` body shape expression + rig channels from `preset` onto any
 /// humanoid `ped` (player, story NPC, stripper, or ambient street/beach NPC).
-/// The value written for one channel: the preset's, inside its range, with Breast Height lowered by breast sag
-/// (`sag_shape`) for the people it is set for.
-fn channel_value(ch: &body_core::NativeMorphChannel, preset: &BodyPreset, sag_drop: f32) -> f32 {
+/// The value written for one channel: the preset's, inside its range, with Breast Height lowered or raised by breast
+/// sag and support (`sag_shape`) for the people it is set for.
+fn channel_value(ch: &body_core::NativeMorphChannel, preset: &BodyPreset, (height, floor): (f32, f32)) -> f32 {
     let (lo, hi) = if preset.uncapped { (ch.ext_min, ch.ext_max) } else { (ch.std_min, ch.std_max) };
     let val = preset.get_morph(ch.id).clamp(lo, hi);
-    if ch.id == "gcbreastheight" { crate::sag_shape::lowered(val, sag_drop).max(ch.ext_min) } else { val }
+    if ch.id == "gcbreastheight" { crate::sag_shape::lowered(val, height, floor).clamp(ch.ext_min, ch.ext_max) } else { val }
 }
 
 pub fn apply_morphs_to_ped_by_gender(ped: usize, is_male: bool, preset: &BodyPreset) -> (bool, bool) {
-    let sag_drop = if is_male { 0.0 } else { crate::sag_shape::get(ped) };
+    let sag_drop = if is_male { (0.0, crate::sag_shape::FLOOR) } else { crate::sag_shape::get(ped) };
     let b = base();
     if b == 0 || !is_valid_ptr(ped) {
         return (false, false);
@@ -408,7 +408,7 @@ unsafe extern "system" fn hook_apply_bodyshape(ped_cloth_comp: usize, apply_shap
     ) else {
         return;
     };
-    if !has_shape_morphs(&preset, is_male) && crate::sag_shape::get(ped) <= 0.0 {
+    if !has_shape_morphs(&preset, is_male) && crate::sag_shape::get(ped).0 == 0.0 {
         return;
     }
 

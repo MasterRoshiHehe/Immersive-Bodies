@@ -305,7 +305,7 @@ impl Names {
     }
 
     /// What it is, without its colour.
-    fn product(&self, item: u32, text: &impl Fn(u32) -> Option<String>) -> Option<String> {
+    pub(super) fn product(&self, item: u32, text: &impl Fn(u32) -> Option<String>) -> Option<String> {
         self.labels(item).and_then(|[product, _]| text(product))
     }
 

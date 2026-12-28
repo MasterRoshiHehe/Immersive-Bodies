@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 use body_core::CharacterSlot;
 
 use crate::live_preview::{
-    SERVICE, clothes_in_request, locked, script_site, without_new_clothes, without_new_clothes_but,
+    SERVICE, clothes_in_request, locked, pieces_in_request, put_back, script_site, without_new_clothes,
+    without_new_clothes_but,
 };
-use crate::{detour, rva, state, underwear, wardrobe_naked, wardrobe_studio};
+use crate::{detour, layers, rva, state, underwear, wardrobe_naked, wardrobe_studio};
 
 const FILL: usize = 0x0277_2770;
 const FILL_CALL: usize = 0x0277_23f1;
@@ -207,10 +208,18 @@ extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const us
     let mut answer = 0;
     let chosen = asked_for(a);
     FILLING.set(true);
+    let before = pieces_in_request(base, id).unwrap_or_default();
     let taken = without_new_clothes_but(base, id, |item, slot| item == chosen || !is_default_clothes(item, slot), || {
         answer = original(id, ped, a, b, e, f)
     });
     FILLING.set(false);
+    let gone = layered_gone(&before, &pieces_in_request(base, id).unwrap_or_default());
+    if !gone.is_empty() {
+        let back = put_back(base, id, &gone);
+        if BACK_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::info!("vi_body [saved look]: the game took {gone:08x?} off, {back} put back below what is layered over it");
+        }
+    }
     if taken.as_ref().is_none_or(|t| !t.is_empty()) && FILL_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
         let from = ret.wrapping_sub(base);
         let player = rva::local_player_ped() == Some(ped);
@@ -220,6 +229,14 @@ extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const us
         );
     }
     0x100 | u32::from(answer)
+}
+
+static BACK_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// What went although the player had layered it with a piece that is still there.
+fn layered_gone(before: &[[u32; 2]], after: &[[u32; 2]]) -> Vec<[u32; 2]> {
+    let gone = before.iter().filter(|b| !after.iter().any(|a| a[0] == b[0]));
+    gone.filter(|g| after.iter().any(|a| layers::are_layered(a[0], g[0]))).copied().collect()
 }
 
 /// The game's last resort when an outfit can't be checked: three fixed items for Lucia or Jason (0x0277_4420).
@@ -549,5 +566,16 @@ mod tests {
         more.extend([(1, 0x7505_EF42), (2, 0x9925_C067), (3, 0xD49A_5421), (0xAD9D_1171, 0x768B_C00A), (4, 0x864B_03AE)]);
         assert!(!is_only_part(&all, &more), "a mask, a hat, shades, underwear and hair change nothing");
         assert!(!is_only_part(&[], &denim), "an empty outfit is left to the game");
+    }
+
+    #[test]
+    fn only_layered_pieces_come_back() {
+        let pair = |over, under| body_core::outfits::Layered { over, under, over_place: 1, under_place: 2 };
+        layers::keep(&[pair(0xF1, 0xF2)]);
+        let look = |items: &[u32]| items.iter().map(|&i| [i, 7]).collect::<Vec<_>>();
+        assert_eq!(layered_gone(&look(&[0xF1, 0xF2, 0xF3]), &look(&[0xF1])), [[0xF2, 7]]);
+        assert_eq!(layered_gone(&look(&[0xF1, 0xF2, 0xF3]), &look(&[0xF2])), [[0xF1, 7]]);
+        assert!(layered_gone(&look(&[0xF1, 0xF2]), &look(&[0xF3])).is_empty(), "both are gone");
+        assert!(layered_gone(&look(&[0xF1, 0xF3]), &look(&[0xF1])).is_empty());
     }
 }

@@ -3905,7 +3905,7 @@ pub struct BodyPhysicsConfig {
     pub hand_push_mm: f32,
     /// How much a hand sliding over a breast takes it along (`0.0` = slides off, `1.0` = holds it).
     pub hand_grip: f32,
-    /// How far the breasts hang with gravity at rest (`0.0` = the game's shape, `1.0` = the most that keeps the skin
+    /// How far the breasts hang with gravity at rest ([`Self::SAG_RANGE`]; `0.0` = the game's shape, `1.0` = the most that keeps the skin
     /// whole): Breast Height lowered by up to 1.25 (not below -0.5) and the breast bone turned toward the ground by up
     /// to 15 degrees. Clothes hold part of it up (`breast_support.json`).
     pub sag: f32,
@@ -3932,6 +3932,9 @@ impl Default for BodyPhysicsConfig {
 }
 
 impl BodyPhysicsConfig {
+    /// From firm as implants, over the game's own shape at 0, to extremely saggy.
+    pub const SAG_RANGE: (f32, f32) = (-1.0, 2.0);
+
     fn not_given() -> f32 {
         f32::NAN
     }
@@ -3955,7 +3958,7 @@ impl BodyPhysicsConfig {
             forearm_contact: self.forearm_contact,
             hand_push_mm: fix(self.hand_push_mm, 0.0, 80.0, d.hand_push_mm),
             hand_grip: fix(self.hand_grip, 0.0, 1.0, d.hand_grip),
-            sag: fix(self.sag, 0.0, 1.0, d.sag),
+            sag: fix(self.sag, Self::SAG_RANGE.0, Self::SAG_RANGE.1, d.sag),
         }
     }
 }
@@ -4911,7 +4914,9 @@ mod tests {
         // A file from before the hang: the default hang. Out of range goes back in.
         assert_eq!(hands.sag, 0.5);
         fs::write(store.physics_path(), r#"{"sag": 3}"#).unwrap();
-        assert_eq!(store.load_physics().sag, 1.0);
+        assert_eq!(store.load_physics().sag, 2.0);
+        fs::write(store.physics_path(), r#"{"sag": -3}"#).unwrap();
+        assert_eq!(store.load_physics().sag, -1.0);
         let apart = BodyPhysicsConfig { softness: 0.9, butt_softness: 0.1, settling: 0.2, butt_settling: 0.8, ..Default::default() };
         store.save_physics(&apart).unwrap();
         assert_eq!(store.load_physics(), apart);

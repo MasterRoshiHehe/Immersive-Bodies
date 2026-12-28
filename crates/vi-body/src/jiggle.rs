@@ -25,8 +25,10 @@ use crate::hand_contact::{
     BoneAt, CAPSULES, Capsule, Frame, HAND_TAGS, PER_SIDE, PIECES, SKIN_TAGS, SOFT, Soft, Surface, capsule_name,
 };
 use crate::rva::{Vec3, bone_index_from_tag, is_valid_ptr, rd};
-use crate::skin_room::Room;
+use crate::skin_room::{Motion, Room};
 
+/// Of the sag slider and physics.json.
+pub const SAG_RANGE: (f32, f32) = BodyPhysicsConfig::SAG_RANGE;
 /// Metres a bone may leave its place.
 const MAX_OFF: f32 = 0.05;
 /// Largest swing of a butt that a skirt or trousers hold: their cloth takes about 60% of it.
@@ -55,7 +57,7 @@ const MAX_SKIN: usize = 64;
 const SIDE_MASK: u64 = (1 << PIECES.len()) - 1;
 /// Metres a hand piece may move in a frame and still only be looked at once in it.
 const SLOW_HAND: f32 = 0.01;
-/// Farthest a breast turns down at full hang (its skin stretches past about this, measured on her mesh).
+/// Turn of a breast at the old full sag (1); extreme sag goes to 25 degrees, a push-up top 5 up (`sag_shape::Hold`).
 const MAX_SAG_RAD: f32 = 15.0 * std::f32::consts::PI / 180.0;
 /// Time the hang takes to follow a change of clothes or setting.
 const SAG_EASE_S: f32 = 0.3;
@@ -131,9 +133,11 @@ static CONFIG: [AtomicU32; 12] = [const { AtomicU32::new(0) }; 12];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
 /// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), 1 for two layers over the chest, and
-/// how much the clothes hold the breasts up (`breast_support`, `f32` bits), for each of `SKELS`.
-static ROOMS: [[AtomicU32; 4]; MAX_SETS] = [const {
-    [AtomicU32::new(0x3F80_0000), AtomicU32::new(0x3F80_0000), AtomicU32::new(0), AtomicU32::new(0)]
+/// how much the clothes hold the breasts up (`breast_support`, `f32` bits), then the bounce, softness, settling and sag of
+/// the worn top (not a number: none of its own), for each of `SKELS`.
+static ROOMS: [[AtomicU32; 8]; MAX_SETS] = [const {
+    const NAN: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
+    [AtomicU32::new(0x3F80_0000), AtomicU32::new(0x3F80_0000), AtomicU32::new(0), AtomicU32::new(0), NAN, NAN, NAN, NAN]
 }; MAX_SETS];
 static SETS: [Mutex<Option<Set>>; MAX_SETS] = [const { Mutex::new(None) }; MAX_SETS];
 /// Pose passes and largest swing written (1/100 mm) since the last bind, for one line of proof in the log.
@@ -360,6 +364,12 @@ fn stiffness(softness: f32, settling: f32) -> (f32, f32) {
 /// The breasts' spring for their size (`big` 0..1): up to 35% slower and 30% less damped when big.
 fn sized((softness, settling): (f32, f32), big: f32) -> (f32, f32) {
     spring(softness, settling, big)
+}
+
+/// A spring held still by `still` (`0..1`): up to twice as fast and settling sooner.
+fn stiller((k, c): (f32, f32), still: f32) -> (f32, f32) {
+    let f = 1.0 + still.clamp(0.0, 1.0);
+    (k * f * f, c * f * (1.0 + 0.5 * still.clamp(0.0, 1.0)))
 }
 
 fn spring(softness: f32, settling: f32, big: f32) -> (f32, f32) {
@@ -766,7 +776,12 @@ impl Set {
         }
         let dt = if again { 0.0 } else { since.clamp(0.0, MAX_STEP_S) };
 
-        let breast = (cfg.softness, cfg.settling);
+        let own = room.motion;
+        let bounce = own.bounce.unwrap_or(cfg.breast);
+        let breast = (own.softness.unwrap_or(cfg.softness), own.settling.unwrap_or(cfg.settling));
+        // Sag and the clothes' support: the breast bone's turn and how still the breasts are held (`sag_shape`).
+        let (sag, support) = room.sag(cfg.sag);
+        let hold = crate::sag_shape::hold(sag, support);
         let butt = stiffness(cfg.butt_softness, cfg.butt_settling);
         // Never raise just one side.
         let both_butt = self.springs[2].is_some() && self.springs[3].is_some();
@@ -803,7 +818,7 @@ impl Set {
             // A breast hangs with gravity: turned down about its bone, as far as the clothes let it.
             let (mut hang, mut turned, mut points, mut put_q) = (Vec3::ZERO, Vec3::ZERO, None, None);
             if i < 2 && !again {
-                let want = cfg.sag * (1.0 - room.support.clamp(0.0, 1.0));
+                let want = hold.turn;
                 s.sag = if fresh { want } else { s.sag + (want - s.sag) * (1.0 - (-(dt as f32) / SAG_EASE_S).exp()) };
             }
             let raw = unsafe { pose.local_q_raw(slot) }.filter(|q| i < 2 && s.turn.take(*q));
@@ -824,7 +839,7 @@ impl Set {
                     let len = d.len();
                     // Pointing along gravity (lying on her back or front) it has nowhere to turn.
                     let angle = if len > 1e-4 { s.sag * MAX_SAG_RAD * (axis.len() / len).min(1.0) } else { 0.0 };
-                    if angle > 1e-4 && finite(d) {
+                    if angle.abs() > 1e-4 && finite(d) {
                         let r = Quat::from_axis_angle(axis, angle);
                         put = pq.conj().mul(r).mul(pq).mul(lq).normalize();
                         turned = r.rotate_vec(d).sub(d);
@@ -850,7 +865,7 @@ impl Set {
         let mut close = [false; 4];
         for (i, p) in at.iter().enumerate() {
             let (Some(p), Some(s)) = (p, &self.springs[i]) else { continue };
-            let swing = s.x.sub(p.target).len() * cfg.breast.max(cfg.butt).max(1.0) + push_most + 0.05;
+            let swing = s.x.sub(p.target).len() * bounce.max(cfg.butt).max(1.0) + push_most + 0.05;
             let (mid, reach) = s.shape.map_or((p.target, CLOSE), |(mid, reach)| (p.target.add(mid), reach + swing));
             close[i] = caps[..ncaps].iter().any(|cap| {
                 let (c, r) = cap.bounds();
@@ -872,8 +887,9 @@ impl Set {
                 s.touching = 0;
             }
             // Big breasts are heavy on a soft spring: slower, longer swing that settles later (`sized`).
-            let (k, c) = if i < 2 { sized(breast, p.big) } else { butt };
-            let amount = if i < 2 { cfg.breast } else { cfg.butt };
+            // Firm breasts and push-up tops hold them still: a stiffer spring and less of its swing shown.
+            let (k, c) = if i < 2 { stiller(sized(breast, p.big), hold.still) } else { butt };
+            let amount = if i < 2 { bounce * (1.0 - hold.still) } else { cfg.butt };
             // A resting offset on top of the spring: it never adds momentum.
             let lift = if i >= 2 { Vec3::new(0.0, 0.0, rear) } else { p.hang };
             // A second pass in the same frame finds the same skin.
@@ -1069,7 +1085,9 @@ pub fn on_pose(skel: usize) {
     let Some(i) = SKELS.iter().position(|s| s.load(Ordering::Acquire) == skel) else { return };
     let [breasts, butt] = [0, 1].map(|n| f32::from_bits(ROOMS[i][n].load(Ordering::Relaxed)));
     let layered = ROOMS[i][2].load(Ordering::Relaxed) != 0;
-    let room = Room { breasts, butt, layered, support: f32::from_bits(ROOMS[i][3].load(Ordering::Relaxed)) };
+    let own = |n: usize| Some(f32::from_bits(ROOMS[i][n].load(Ordering::Relaxed))).filter(|v| v.is_finite());
+    let motion = Motion { bounce: own(4), softness: own(5), settling: own(6), sag: own(7) };
+    let room = Room { breasts, butt, layered, support: f32::from_bits(ROOMS[i][3].load(Ordering::Relaxed)), motion };
     let mut guard = SETS[i].lock().unwrap_or_else(|e| e.into_inner());
     let Some(set) = guard.as_mut() else { return };
     if let Some(largest) = unsafe { set.pose(skel, now_s(), &config(), room) } {
@@ -1134,6 +1152,14 @@ fn refresh_with(skels: &[(usize, Room)], index_of: impl Fn(usize, u32) -> Option
         let [breasts, butt] = [(0, room.breasts), (1, room.butt)].map(|(n, v)| ROOMS[i][n].swap(v.to_bits(), Ordering::Relaxed) != v.to_bits());
         let layered = ROOMS[i][2].swap(room.layered.into(), Ordering::Relaxed) != u32::from(room.layered);
         let support = ROOMS[i][3].swap(room.support.to_bits(), Ordering::Relaxed) != room.support.to_bits();
+        let m = room.motion;
+        let motion = [m.bounce, m.softness, m.settling, m.sag].iter().zip(&ROOMS[i][4..]).fold(false, |new, (v, at)| {
+            let bits = v.unwrap_or(f32::NAN).to_bits();
+            at.swap(bits, Ordering::Relaxed) != bits || new
+        });
+        if motion && m != Motion::default() {
+            tracing::info!("vi_body [skin room]: skel={skel:#x} her top has its own {m:?}");
+        }
         if breasts || butt || layered || support {
             let jacket = if room.layered { ", jacket over a top" } else { "" };
             tracing::info!(
@@ -1524,7 +1550,7 @@ mod tests {
             let slot = p.slot(bone as i32).unwrap();
             (p.local_s(slot).unwrap(), p.object(slot).unwrap().2)
         };
-        let room = Room { breasts: 0.92, butt: 0.90, layered: false, support: 0.0 };
+        let room = Room { breasts: 0.92, butt: 0.90, ..NONE };
         // The game does not write the pose again in between: the size must not shrink more each time.
         for n in 0..50 {
             unsafe { set.pose(f.at(), 1.0 + f64::from(n) * DT, &cfg, room) }.unwrap();
@@ -2112,8 +2138,11 @@ mod tests {
 
     /// Left breast's sideways offset (object x) after a sideways step of the chest, for a breast `size` times as big.
     fn side_swing(size: f32) -> (Vec<f32>, Vec<f32>) {
+        side_swing_with(size, &still(), NONE)
+    }
+
+    fn side_swing_with(size: f32, cfg: &BodyPhysicsConfig, room: Room) -> (Vec<f32>, Vec<f32>) {
         let (mut f, mut set) = hfake();
-        let cfg = still();
         let mut t = 1.0;
         let (mut bone, mut tip) = (Vec::new(), Vec::new());
         for n in 0..120 {
@@ -2124,7 +2153,7 @@ mod tests {
             f.game_pose(0.0, true);
             f.size(2, size);
             let (rest, rest_tip) = (f.object(2), f.object(4));
-            unsafe { set.pose(f.at(), t, &cfg, NONE) };
+            unsafe { set.pose(f.at(), t, cfg, room) };
             bone.push(f.object(2)[0] - rest[0]);
             tip.push(f.object(4)[0] - rest_tip[0]);
         }
@@ -2145,6 +2174,47 @@ mod tests {
         assert!(peak(&big_tip) / peak(&big) > peak(&normal_tip) / peak(&normal));
         // And it comes to rest where the game put it.
         assert!(big[119].abs() < 1e-3 && big_tip[119].abs() < 1e-3, "{} {}", big[119], big_tip[119]);
+    }
+
+    #[test]
+    fn firm_breasts_and_push_up_tops_hold_the_bounce_still() {
+        let peak = |v: &[f32]| v.iter().skip(10).fold(0.0f32, |m, x| m.max(x.abs()));
+        // The breast's swing after the step, measured from where it rests at the end.
+        let swing = |cfg: &BodyPhysicsConfig, room: Room| {
+            let (bone, _) = side_swing_with(1.0, cfg, room);
+            let end = bone[119];
+            peak(&bone.iter().map(|x| x - end).collect::<Vec<_>>())
+        };
+        let normal = swing(&still(), NONE);
+        let firm = swing(&BodyPhysicsConfig { sag: -1.0, ..still() }, NONE);
+        let push_up = swing(&still(), Room { support: 2.0, ..NONE });
+        let held = swing(&still(), Room { support: 1.0, ..NONE });
+        // A top's own values take the place of the body's, and its sag is not held up.
+        let own = |motion| swing(&BodyPhysicsConfig { sag: 1.0, ..still() }, Room { support: 1.0, motion, ..NONE });
+        let top = own(Motion { sag: Some(-1.0), ..Default::default() });
+        assert!((top - firm).abs() < normal * 0.02, "a firm top {top}, a firm body {firm}");
+        let quiet = own(Motion { sag: Some(0.0), bounce: Some(0.1), ..Default::default() });
+        assert!(quiet < normal * 0.2, "{quiet}");
+        assert!(normal > 0.004, "{normal}");
+        assert!(firm < normal * 0.5, "firm {firm} normal {normal}");
+        assert!(push_up < normal * 0.4, "push-up {push_up} normal {normal}");
+        assert!((held - normal).abs() < normal * 0.02, "full support alone does not change the bounce: {held} {normal}");
+    }
+
+    #[test]
+    fn extreme_sag_turns_further_and_a_push_up_top_turns_the_breasts_up() {
+        let (mut f, mut set) = hfake();
+        let mid_rest = f.object(4);
+        let mut t = 1.0;
+        let drop = |f: &Fake| mid_rest[2] - f.object(4)[2];
+        hang_run(&mut f, &mut set, &BodyPhysicsConfig { sag: 2.0, ..still() }, NONE, 300, true, &mut t);
+        let extreme = drop(&f);
+        assert!((extreme - 0.0741 * 25f32.to_radians().sin()).abs() < 3e-4, "{extreme}");
+        hang_run(&mut f, &mut set, &BodyPhysicsConfig { sag: 1.0, ..still() }, Room { support: 2.0, ..NONE }, 300, true, &mut t);
+        let up = drop(&f);
+        assert!((up + 0.0741 * 5f32.to_radians().sin()).abs() < 3e-4, "{up}");
+        hang_run(&mut f, &mut set, &still(), NONE, 300, true, &mut t);
+        assert!(dist(f.object(4), mid_rest) < 1e-5);
     }
 
     #[test]

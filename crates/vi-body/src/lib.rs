@@ -27,6 +27,7 @@ mod hair_makeup;
 mod hand_contact;
 mod soft_points;
 mod jiggle;
+mod layers;
 mod mod_settings;
 mod morphs;
 mod obody_naked;
@@ -935,7 +936,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             let is_preview = morphs::is_shop_preview(
                 shop_menu_active, player_slot, player_model, row.story_slot, row.model_key,
             );
-            let desired = state::effective_preset_for_ped(
+            let mut desired = state::effective_preset_for_ped(
                 row.ped,
                 row.handle,
                 row.model_key,
@@ -948,6 +949,10 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             if (is_player || is_preview) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
                 let worn = wardrobe_naked::worn_pieces(row.ped);
                 let slots: Vec<u32> = worn.iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
+                breast_support::remember_body(desired.as_ref());
+                // While her body is being edited, it is shown as it is.
+                let fit = if wardrobe_studio::race_menu::is_editing_body() { Default::default() } else { breast_support::fit(&worn) };
+                fit.shape(&mut desired);
                 let mut refit = state::garment_refit();
                 if let Some(preset) = &desired {
                     open_chest::want(refit.skin_room && chest_fit::share(false, preset, &refit) > 0.0);
@@ -961,7 +966,10 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
                 }
                 room.support = breast_support::support(&worn);
-                reshape = sag_shape::set(row.ped, sag_shape::drop_for(jiggle::config().sag, room.support));
+                room.motion = fit.motion();
+                let (sag, support) = room.sag(jiggle::config().sag);
+                reshape = sag_shape::set(row.ped, sag_shape::hold(sag, support));
+                reshape |= breast_support::is_new_for(row.ped, &fit);
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 
@@ -995,7 +1003,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             });
             let mut next = prev_st;
             if reshape {
-                // Breast sag or the worn clothes' support changed: the lowered Breast Height must be written again.
+                // Breast sag, the worn clothes' support or their own breast sliders changed: the shape must be written again.
                 next.applied_gen = u64::MAX;
             }
 
@@ -1004,7 +1012,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 cur_gen,
                 desired
                     .as_ref()
-                    .filter(|p| morphs::has_shape_morphs(p, row.is_male) || sag_shape::get(row.ped) > 0.0),
+                    .filter(|p| morphs::has_shape_morphs(p, row.is_male) || sag_shape::get(row.ped).0 != 0.0),
                 |preset| {
                     let (e_ok, r_ok) =
                         morphs::apply_morphs_to_ped_by_gender(row.ped, row.is_male, preset);
@@ -1773,6 +1781,7 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
         accessory_guard::install(base);
         live_preview::install(base);
         saved_look::install(base);
+        layers::install(base);
         mod_settings::register_all();
         // Registration replays saved switches synchronously, before any ped can spawn.
         morphs::update_desired_tiers();

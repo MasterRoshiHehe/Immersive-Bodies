@@ -113,7 +113,7 @@ pub(crate) fn locked<T>(base: usize, f: impl FnOnce() -> T) -> T {
     result
 }
 
-type Pair = [u32; 2];
+pub(crate) type Pair = [u32; 2];
 
 // Caller holds the clothing lock. 142772490 verifies index and generation.
 // An attached request must be mutable. Combined requests may still be
@@ -204,6 +204,17 @@ pub(crate) fn without_new_clothes_but(
 pub(crate) fn clothes_in_request(base: usize, id: u32) -> Option<Vec<u32>> {
     let now = locked(base, || snapshot(base, id, None))?;
     Some(new_clothes(&[], &now, hair_makeup::item_def_slot_pub))
+}
+
+/// Everything in a request that is still being built.
+pub(crate) fn pieces_in_request(base: usize, id: u32) -> Option<Vec<Pair>> {
+    locked(base, || snapshot(base, id, None))
+}
+
+/// Adds pieces to a request that is still being built. How many it took.
+pub(crate) fn put_back(base: usize, id: u32, pieces: &[Pair]) -> usize {
+    let add: extern "win64" fn(*const Pair, u32, u32, u32) -> u8 = unsafe { std::mem::transmute(base + clothes::RVA_REQ_ADD) };
+    locked(base, || pieces.iter().filter(|&p| add(p, id, 0, 0) != 0).count())
 }
 
 fn new_clothes(before: &[Pair], after: &[Pair], slot: impl Fn(u32) -> Option<u32>) -> Vec<u32> {

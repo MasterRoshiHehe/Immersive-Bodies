@@ -129,14 +129,24 @@ fn same_items(a: &[u32], b: &[u32]) -> bool {
     a.iter().all(|i| b.contains(i)) && b.iter().all(|i| a.contains(i))
 }
 
+/// Two pieces that are worn together although the game takes `under` off for `over`, with the places on the body that they
+/// count as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Layered {
+    pub over: u32,
+    pub under: u32,
+    pub over_place: u32,
+    pub under_place: u32,
+}
+
 /// `outfits.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutfitBook {
     pub lucia: LeadOutfits,
     pub jason: LeadOutfits,
-    /// A second piece of the same kind goes on too, instead of taking the place of the first.
-    pub same_kind: bool,
+    /// What is layered in these outfits.
+    pub layered: Vec<Layered>,
     /// The lists show every piece of the wardrobe, not only what the lead owns.
     pub show_all: bool,
     /// The typed names, by the number that the save has for them. None is ever given a second time or taken out: an
@@ -301,7 +311,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("outfits-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("outfits.json");
-        let mut book = OutfitBook { same_kind: true, ..Default::default() };
+        let mut book = OutfitBook { show_all: true, ..Default::default() };
+        book.layered.push(Layered { over: 0x65A5_57A0, under: 2, over_place: 3, under_place: 4 });
         book.of_mut(CharacterSlot::Jason).last = Some(look(&[]));
         book.label_for("Gwen");
         book.save(&path).unwrap();

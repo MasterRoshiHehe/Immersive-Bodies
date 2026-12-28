@@ -635,6 +635,10 @@ pub fn set_ingame_draft(draft: Option<(CharacterSlot, BodyPreset)>) {
     bump_generation();
 }
 
+pub fn has_ingame_draft(slot: CharacterSlot) -> bool {
+    STATE.get().is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).ingame_draft.as_ref().is_some_and(|(s, _)| *s == slot))
+}
+
 pub fn get_ingame_draft() -> Option<(CharacterSlot, BodyPreset)> {
     STATE.get().and_then(|m| {
         let st = m.lock().unwrap_or_else(|e| e.into_inner());

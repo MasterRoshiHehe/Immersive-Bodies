@@ -19,10 +19,10 @@ use body_core::outfits::{self, Look, OUTFIT_LABEL, OutfitBook, Piece};
 
 use super::outfit_data::{self as data, CAT_MASKS, Catalogue, Names, ROW_SLOTS, SAVED_SLOTS, Saved};
 use super::outfit_trunk::{self as trunk, End, Run};
-use super::race_menu::clean;
+use super::race_menu::{self, Slider, clean};
 use super::*;
 use crate::hair_makeup::{item_def_slot_pub, lookup_shop_meta_label, way_to_wear, ways_to_wear};
-use crate::{breast_support, underwear};
+use crate::{breast_support, layers, underwear};
 use crate::wardrobe_naked::{self as clothes, Step};
 
 const SILENT_TICKS: u32 = 900;
@@ -44,6 +44,24 @@ const GONE_MS: u64 = 1_000;
 
 /// The hood that Spider-Gwen's suit brings itself.
 const OWN_HOOD: u32 = 0x65A5_57A0;
+/// Add-on clothes that are made after a piece of the game and still have the name of its colour.
+const NOT_THAT_COLOUR: [u32; 2] = [OWN_HOOD, 0xE578_C76E];
+
+/// The breast sliders of a top, in the order and with the names of the body menu.
+const SHAPE: [(&str, &str, WardrobeRowKind); breast_support::SLIDERS.len()] = [
+    (breast_support::SAG, "Breast Sag", WardrobeRowKind::BreastSag),
+    ("gcbreasts", "Breasts", WardrobeRowKind::Morph("gcbreasts", "Breasts")),
+    ("gcbreastheight", "Breast Height", WardrobeRowKind::Morph("gcbreastheight", "Breast Height")),
+    ("gcbreastspacing", "Breast Space", WardrobeRowKind::Morph("gcbreastspacing", "Breast Space")),
+    ("gccleavage", "Cleavage", WardrobeRowKind::Morph("gccleavage", "Cleavage")),
+    ("gcplasticbreasts", "Breast Round", WardrobeRowKind::Morph("gcplasticbreasts", "Breast Round")),
+    ("gcweightchest", "Chest Fullness", WardrobeRowKind::Morph("gcweightchest", "Chest Fullness")),
+    ("gcmusclechest", "Chest Muscle", WardrobeRowKind::Morph("gcmusclechest", "Chest Muscle")),
+    (breast_support::BONE, "Breast Bone", WardrobeRowKind::BreastBone),
+    (breast_support::BOUNCE, "Breast Bounce", WardrobeRowKind::BreastBounce),
+    (breast_support::SOFTNESS, "Breast Bounce Softness", WardrobeRowKind::BreastSoftness),
+    (breast_support::SETTLING, "Breast Bounce Settling", WardrobeRowKind::BreastSettling),
+];
 
 static BOOK: Mutex<Option<OutfitBook>> = Mutex::new(None);
 
@@ -58,7 +76,19 @@ fn with_book<T>(f: impl FnOnce(&mut OutfitBook) -> T) -> T {
 
 /// Writes the book, and tells the rest of the mod which looks are the player's own work.
 fn keep_book() {
-    let book = with_book(|b| b.clone());
+    let book = with_book(|b| {
+        let own = |l: &outfits::LeadOutfits| l.last.iter().chain(l.saved.values().map(|s| &s.look)).flat_map(layers::pairs_in).collect::<Vec<_>>();
+        let mut layered = [own(&b.lucia), own(&b.jason)].concat();
+        // One that can't be looked up now, an add-on piece that is not loaded, is still layered.
+        layered.extend(b.layered.iter().filter(|p| !layered.contains(p)).filter(|p| {
+            let has = |l: &Look| l.has(p.over) && l.has(p.under);
+            [&b.lucia, &b.jason].iter().any(|l| l.last.iter().any(has) || l.saved.values().any(|s| has(&s.look)))
+        }).copied().collect::<Vec<_>>());
+        layered.dedup();
+        b.layered = layered;
+        layers::keep(&b.layered);
+        b.clone()
+    });
     for lead in [CharacterSlot::Lucia, CharacterSlot::Jason] {
         underwear::set_own_looks(lead, book.of(lead).clone());
     }
@@ -81,7 +111,14 @@ pub(super) fn tick_always(now: u64, in_wardrobe: bool) {
         for lead in [CharacterSlot::Lucia, CharacterSlot::Jason] {
             underwear::set_own_looks(lead, book.of(lead).clone());
         }
-        tracing::info!("vi_body [outfits]: {} names, {} and {} outfits known", book.names.len(), book.lucia.saved.len(), book.jason.saved.len());
+        layers::keep(&book.layered);
+        tracing::info!(
+            "vi_body [outfits]: {} names, {} and {} outfits known, {} layered pairs",
+            book.names.len(),
+            book.lucia.saved.len(),
+            book.jason.saved.len(),
+            book.layered.len()
+        );
         *BOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(book);
     }
     let busy = in_wardrobe || active_shop_catalog() != 0 || super::race_menu::is_open() || clothes::is_naked_shown();
@@ -272,8 +309,8 @@ pub(super) struct Menu {
     handle: u32,
     tab: usize,
     search: String,
-    /// The page of the saved outfits is open, on the first tab.
-    in_saved: bool,
+    /// The page that is open below a tab: the saved outfits, or the breast sliders of a top.
+    page: Option<Row>,
     list: Catalogue,
     /// The clothes of the ready-made outfits.
     kits: HashMap<u32, Look>,
@@ -297,8 +334,8 @@ pub(super) struct Menu {
     kit: Option<u32>,
     /// Everything worn since the menu opened, so that it can go on again.
     seen: Vec<Piece>,
-    /// The support of the pieces when they were first shown.
-    support: RefCell<HashMap<u32, f32>>,
+    /// Breast sliders of the tops when they were first shown.
+    shapes: RefCell<HashMap<(u32, usize), f32>>,
     /// Hide Underwear.
     hidden: bool,
     /// Underwear in the look that the game put there. It is no part of an outfit, and goes when underwear is hidden.
@@ -463,7 +500,7 @@ impl Menu {
             handle,
             tab: 0,
             search: String::new(),
-            in_saved: false,
+            page: None,
             list,
             kits,
             names,
@@ -476,7 +513,7 @@ impl Menu {
             saved_at: now,
             start: look.clone(),
             seen: look.0.clone(),
-            support: RefCell::default(),
+            shapes: RefCell::default(),
             want: look,
             trial: None,
             tried: HashSet::new(),
@@ -560,7 +597,7 @@ impl Menu {
         let found = self
             .names
             .as_ref()
-            .and_then(|n| n.name(item, &data::text))
+            .and_then(|n| if NOT_THAT_COLOUR.contains(&item) { n.product(item, &data::text) } else { n.name(item, &data::text) })
             .or_else(|| lookup_shop_meta_label(item))
             .or_else(|| data::text(item));
         let title = found.unwrap_or_else(|| {
@@ -628,6 +665,7 @@ impl Menu {
         if is_new {
             self.fill_stock();
         }
+        layers::learn(&self.want);
         self.changed_at = now;
         self.trial = None;
         self.stand_in.start_over();
@@ -665,7 +703,7 @@ impl Menu {
                 let item = *self.stock.get(c)?.get(n.checked_sub(1)?)?;
                 self.look_of_row(if self.is_outfits(c) { Row::Kit(item) } else { Row::Wear(item) }, 0)
             }
-            Row::Wear(item) => Some(self.look_with(item)),
+            Row::Wear(item) => Some(self.look_with(item, false)),
             Row::Kit(kit) => Some(outfit(self.kits.get(&kit)?, None)),
             Row::Outfit(slot) => {
                 let own = with_book(|b| b.of(self.lead).of_slot(slot).map(|s| s.look.clone()));
@@ -730,18 +768,28 @@ impl Menu {
         Some(())
     }
 
-    /// The wanted look with this piece in the place of what is of its kind.
-    fn look_with(&self, item: u32) -> Look {
+    /// The wanted look with this piece, in the place of what is of its kind and of what the game takes off for it. As a
+    /// layer it takes nothing's place.
+    fn look_with(&self, item: u32, as_layer: bool) -> Look {
         let known = self.seen.iter().find(|p| p.item == item).map(|p| way_to_wear(item, p.variant));
         let variant = known.or_else(|| ways_to_wear(item).first().copied()).unwrap_or(clothes::BASE_VARIANT);
-        let keep_both = with_book(|b| b.same_kind);
+        let new = Piece { item, variant };
         let mut look = self.want.clone();
-        look.put_on(Piece { item, variant }, |i| !keep_both && same_kind(&self.list, i, item));
+        let goes: Vec<u32> = match as_layer {
+            true => Vec::new(),
+            false => look.0.iter().filter(|p| same_kind(&self.list, p.item, item) || layers::takes_off(new, **p)).map(|p| p.item).collect(),
+        };
+        look.put_on(new, |i| goes.contains(&i));
         look
     }
 
-    fn put_on(&mut self, item: u32, now: u64) {
-        let look = self.look_with(item);
+    fn put_on(&mut self, item: u32, as_layer: bool, now: u64) {
+        let look = self.look_with(item, as_layer);
+        let goes: Vec<_> = self.want.0.iter().filter(|p| !look.has(p.item)).map(|p| format!("{:08x}", p.item)).collect();
+        if as_layer || !goes.is_empty() {
+            let how = if as_layer { " as a layer" } else { "" };
+            tracing::info!("vi_body [outfits]: {item:08x} goes on{how}, off for it [{}]", goes.join(", "));
+        }
         self.games.remove(&item);
         self.change(self.title(item), now, |w| *w = look);
     }
@@ -751,7 +799,7 @@ impl Menu {
         if self.want.has(item) {
             self.change(self.title(item), now, |w| w.take_off(item));
         } else {
-            self.put_on(item, now);
+            self.put_on(item, false, now);
         }
     }
 
@@ -826,12 +874,17 @@ impl Menu {
             ("tab", _) => {
                 self.tab = a.parse::<usize>().unwrap_or(0).min(self.tabs().len() - 1);
                 self.search.clear();
-                self.in_saved = false;
+                self.page = None;
                 self.try_on(None);
             }
             ("page", Some(Row::Saved)) => {
                 self.try_on(None);
-                (self.tab, self.in_saved) = (0, true);
+                (self.tab, self.page) = (0, row);
+                self.search.clear();
+            }
+            ("page", Some(Row::Shape(item))) if self.shaped(item).is_some() => {
+                self.try_on(None);
+                (self.tab, self.page) = (self.tabs().len() - 1, row);
                 self.search.clear();
             }
             ("try", row) => self.try_on(row.and_then(|r| self.look_of_row(r, b.parse().unwrap_or(0)))),
@@ -866,21 +919,21 @@ impl Menu {
                 let variant = *styles.get(to)?;
                 self.change(format!("Style of {}", self.title(item)), now, |w| w.put_on(Piece { item, variant }, |_| false));
             }
-            ("step", Some(Row::Support(item))) => {
-                let step = [0.01, 0.05, 0.10][c.parse().unwrap_or(1).min(2)];
+            ("step", Some(Row::Slider(item, k))) => {
+                let (piece, s) = (self.shaped(item)?, self.slider(item, k)?);
+                let step = s.steps[c.parse().unwrap_or(1).min(2)];
                 let dir = if b.starts_with('-') { -1.0 } else { 1.0 };
-                let to = ((self.support_of(item)? + dir * step) / step).round() * step;
-                breast_support::set(item, Some(to));
+                self.shape(&piece, k, ((s.value + dir * step) / step).round() * step);
             }
-            ("set", Some(Row::Support(item))) => {
+            ("set", Some(Row::Slider(item, k))) => {
                 let to: f32 = b.parse().ok().filter(|v: &f32| v.is_finite())?;
-                self.support_of(item)?;
-                breast_support::set(item, Some((to * 100.0).round() / 100.0));
+                self.shape(&self.shaped(item)?, k, to);
             }
-            ("reset", Some(Row::Support(item))) => breast_support::set(item, None),
-            ("step", Some(Row::Act(Act::SameKind))) => {
-                with_book(|b| b.same_kind = !b.same_kind);
-                keep_book();
+            ("reset", Some(Row::Slider(item, k))) => breast_support::set(&self.shaped(item)?, SHAPE[k].0, None),
+            ("act", Some(Row::HerOwn(item))) => breast_support::clear(item),
+            ("layer", Some(Row::Wear(item))) if !self.want.has(item) && !self.list.category_of(item).is_some_and(|c| self.is_outfits(c)) => {
+                self.put_on(item, true, now);
+                return Some(format!("{} is on as a layer.", self.title(item)));
             }
             ("step", Some(Row::Act(Act::ShowAll))) => {
                 let all = with_book(|b| {
@@ -933,7 +986,7 @@ impl Menu {
                 self.leave(Leaving::ToPage, now);
                 None
             }
-            Act::SameKind | Act::ShowAll | Act::HideUnderwear => None,
+            Act::ShowAll | Act::HideUnderwear => None,
         }
     }
 
@@ -1182,7 +1235,13 @@ impl Menu {
         let wrong_style: Vec<_> = lost.iter().filter(|p| worn.has(p.item)).copied().collect();
         let off: Vec<_> = lost.iter().filter(|p| !worn.has(p.item)).copied().collect();
         if !off.is_empty() {
-            said.push(format!("The game does not put {} on with the rest.", names(&off)));
+        let (unknown, off): (Vec<Piece>, Vec<Piece>) = off.into_iter().partition(|p| clothes::was_refused(p.item));
+            if !unknown.is_empty() {
+                said.push(format!("The game did not load {} this time. Restart the game to wear it.", names(&unknown)));
+            }
+            if !off.is_empty() {
+                said.push(format!("The game does not put {} on with the rest.", names(&off)));
+            }
         }
         if !wrong_style.is_empty() {
             said.push(format!("This style of {} does not show.", names(&wrong_style)));
@@ -1307,13 +1366,18 @@ impl Menu {
         put("tabs", &self.tabs().iter().map(|t| t.replace('|', " ")).collect::<Vec<_>>().join("|"));
         put("tab", &self.tab.to_string());
         put("find", &self.search);
-        put("page", if self.in_saved && self.search.is_empty() && self.tab == 0 { "Saved Outfits" } else { "" });
+        put("page", match self.open_page() {
+            Some(Row::Saved) => SAVED_OUTFITS,
+            Some(_) => BREAST_SHAPE,
+            None => "",
+        });
         let worn = self.want.0.iter().map(|p| p.item).chain(self.worn_kit());
         put("worn", &worn.map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" "));
         let styled = self.want.0.iter().filter(|p| ways_to_wear(p.item).len() > 1);
         put("styled", &styled.map(|p| format!("{:08x}", p.item)).collect::<Vec<_>>().join(" "));
         put("all", if with_book(|b| b.show_all) { "1" } else { "0" });
-        put("both", if with_book(|b| b.same_kind) { "1" } else { "0" });
+        let shaped = self.want.0.iter().filter(|p| self.shaped(p.item).is_some());
+        put("shaped", &shaped.map(|p| format!("{:08x}", p.item)).collect::<Vec<_>>().join(" "));
         put("hidden", if self.hidden { "1" } else { "0" });
         put("changed", if self.want.is_same(&self.start) { "0" } else { "1" });
         let busy = if self.trunk.is_some() {
@@ -1338,6 +1402,9 @@ impl Menu {
             );
             if let Some(n) = r.number {
                 n.iter().for_each(|v| _ = write!(out, "\t{v:.5}"));
+                if !r.ends.is_empty() {
+                    let _ = write!(out, "\t{}", r.ends);
+                }
             }
             out.push('\n');
         }
@@ -1349,9 +1416,19 @@ impl Menu {
             self.found(&mut out);
             return out;
         }
+        match self.open_page() {
+            Some(Row::Shape(item)) => {
+                self.shape_rows(&mut out, item);
+                return out;
+            }
+            Some(_) => {
+                self.saved_rows(&mut out);
+                return out;
+            }
+            None => {}
+        }
         let tabs = self.tabs();
         match self.tab {
-            0 if self.in_saved => self.saved_rows(&mut out),
             0 => self.outfit_rows(&mut out, &tabs[0]),
             t if t + 1 == tabs.len() => self.worn_rows(&mut out, t),
             t => out.extend((0..self.stock.len()).filter(|&c| self.tab_of(c) == t).filter_map(|c| self.category_row(c, &tabs[t]))),
@@ -1381,21 +1458,63 @@ impl Menu {
         Line::new(Row::Wear(item), tab, heading, self.title(item), if on { "ON" } else { "OFF" }.to_owned(), 't', flags)
     }
 
-    /// `None` for what is not worn or does not hold the chest, and for Jason.
-    fn support_of(&self, item: u32) -> Option<f32> {
-        let p = self.want.0.iter().find(|p| p.item == item && !self.lead.is_male())?;
-        let slot = item_def_slot_pub(item).unwrap_or(0);
-        breast_support::support_of(&clothes::WornPiece { item, variant: p.variant, slot })
+    fn open_page(&self) -> Option<Row> {
+        self.page.filter(|_| self.search.is_empty()).filter(|p| match p {
+            Row::Shape(item) => self.tab + 1 == self.tabs().len() && self.shaped(*item).is_some(),
+            _ => self.tab == 0,
+        })
     }
 
-    fn support_row(&self, item: u32, tab: usize) -> Option<Line> {
-        let is = self.support_of(item)?;
-        let was = *self.support.borrow_mut().entry(item).or_insert(is);
-        let base = breast_support::default_support(item_def_slot_pub(item).unwrap_or(0), item);
-        let flags = if (was - is).abs() > 1e-5 { "c" } else { "" };
-        let mut line = Line::new(Row::Support(item), tab, "Pieces", "Breast Support", format!("{:.0}%", is * 100.0), 'n', flags);
-        line.number = Some([is, 0.0, 1.0, base, was]);
-        Some(line)
+    /// A worn piece over the chest, which can have breast sliders of its own. Not for Jason.
+    fn shaped(&self, item: u32) -> Option<clothes::WornPiece> {
+        let p = self.want.0.iter().find(|p| p.item == item && !self.lead.is_male())?;
+        let piece = clothes::WornPiece { item, variant: p.variant, slot: item_def_slot_pub(item).unwrap_or(0) };
+        breast_support::support_of(&piece).map(|_| piece)
+    }
+
+    /// The slider of a top as it is now, and with `her`, as her body has it.
+    fn slider_or(&self, item: u32, k: usize, her: bool) -> Option<Slider> {
+        let (key, _, kind) = SHAPE[k];
+        let piece = self.shaped(item)?;
+        let mut s = race_menu::slider(kind, &mut breast_support::body())?;
+        if key == breast_support::SAG {
+            let support = if her { breast_support::default_support(piece.slot, item) } else { breast_support::support_of(&piece)? };
+            s.value = breast_support::held_sag(s.value, support);
+        }
+        if !her && let Some(own) = breast_support::slider_of(&piece, key) {
+            s.value = own;
+        }
+        Some(s)
+    }
+
+    fn slider(&self, item: u32, k: usize) -> Option<Slider> {
+        self.slider_or(item, k, false)
+    }
+
+    fn shape(&self, piece: &clothes::WornPiece, k: usize, to: f32) {
+        if let Some(s) = self.slider(piece.item, k) {
+            let to = (to.clamp(s.min, s.max) * 1_000.0).round() / 1_000.0;
+            // No minus zero.
+            breast_support::set(piece, SHAPE[k].0, Some(to + 0.0));
+        }
+    }
+
+    /// The page with the breast sliders of a top.
+    fn shape_rows(&self, out: &mut Vec<Line>, item: u32) {
+        let (tab, title) = (self.tab, self.title(item));
+        for (k, (_, name, kind)) in SHAPE.iter().enumerate() {
+            let (Some(s), Some(her)) = (self.slider(item, k), self.slider_or(item, k, true)) else { continue };
+            let was = *self.shapes.borrow_mut().entry((item, k)).or_insert(s.value);
+            let percent = s.value * 100.0 + 0.0;
+            let is_morph = matches!(kind, WardrobeRowKind::Morph(..));
+            let value = if is_morph { format!("{percent:+.0}%") } else { format!("{percent:.0}%") };
+            let flags = if (was - s.value).abs() > 1e-5 { "c" } else { "" };
+            let mut line = Line::new(Row::Slider(item, k), tab, &title, *name, value, 'n', flags);
+            line.number = Some([s.value, s.min, s.max, her.value, was]);
+            line.ends = s.ends;
+            out.push(line);
+        }
+        out.push(Line::new(Row::HerOwn(item), tab, &title, "Same as Her Body", String::new(), 'a', ""));
     }
 
     fn worn_rows(&self, out: &mut Vec<Line>, tab: usize) {
@@ -1413,12 +1532,16 @@ impl Menu {
                     out.push(Line::new(Row::Style(item), tab, "Pieces", format!("Style of {}", self.title(item)), value, 's', ""));
                 }
             }
-            out.extend(self.support_row(item, tab));
+            if let Some(piece) = self.shaped(item) {
+                let value = match breast_support::set_in(&piece) {
+                    0 => "Her body".to_owned(),
+                    n => format!("{n} set"),
+                };
+                out.push(Line::new(Row::Shape(item), tab, "Pieces", BREAST_SHAPE, value, 'p', ""));
+            }
         }
-        let both = with_book(|b| b.same_kind);
-        out.push(Line::new(Row::Act(Act::SameKind), tab, "Layers", "Same Kind Twice", if both { "ON" } else { "OFF" }.to_owned(), 't', ""));
-        out.push(Line::new(Row::Act(Act::Bare), tab, "Layers", "Take Everything Off", String::new(), 'a', ""));
-        out.push(Line::new(Row::Act(Act::Back), tab, "Layers", "Back to How It Was", String::new(), 'a', ""));
+        out.push(Line::new(Row::Act(Act::Bare), tab, "All of It", "Take Everything Off", String::new(), 'a', ""));
+        out.push(Line::new(Row::Act(Act::Back), tab, "All of It", "Back to How It Was", String::new(), 'a', ""));
         let all = if with_book(|b| b.show_all) { "ON" } else { "OFF" };
         out.push(Line::new(Row::Act(Act::ShowAll), tab, "Clothes", "Show All Clothing", all.to_owned(), 't', ""));
         let hidden = if self.hidden { "ON" } else { "OFF" };
@@ -1519,7 +1642,7 @@ impl Menu {
         self.saved_rows(&mut fixed);
         self.worn_rows(&mut fixed, tabs.len() - 1);
         fixed.retain(|l| !matches!(l.row, Row::Category(_)));
-        out.extend(fixed.into_iter().filter(|l| !matches!(l.row, Row::Wear(_) | Row::Style(_) | Row::Support(_))).filter(|l| fits(format!("{} {}", l.heading, l.name))));
+        out.extend(fixed.into_iter().filter(|l| !matches!(l.row, Row::Wear(_) | Row::Style(_) | Row::Shape(_))).filter(|l| fits(format!("{} {}", l.heading, l.name))));
         for c in 0..self.stock.len() {
             let name = self.category_name(c);
             if fits(name.clone()) {
@@ -1541,6 +1664,7 @@ impl Menu {
 }
 
 const SAVED_OUTFITS: &str = "Saved Outfits";
+const BREAST_SHAPE: &str = "Breast Shape";
 
 /// A row of the menu as it is sent.
 struct Line {
@@ -1553,11 +1677,13 @@ struct Line {
     flags: String,
     /// Of a slider: where it is, least, most, what is usual, and what it was.
     number: Option<[f32; 5]>,
+    /// What its two ends are, `least|most`, where the name does not say it.
+    ends: &'static str,
 }
 
 impl Line {
     fn new(row: Row, tab: usize, heading: &str, name: impl Into<String>, value: String, kind: char, flags: &str) -> Self {
-        Self { row, tab, heading: heading.to_owned(), name: name.into(), value, kind, flags: flags.to_owned(), number: None }
+        Self { row, tab, heading: heading.to_owned(), name: name.into(), value, kind, flags: flags.to_owned(), number: None, ends: "" }
     }
 }
 
@@ -1567,18 +1693,16 @@ enum Act {
     Bare,
     Back,
     Game,
-    SameKind,
     ShowAll,
     HideUnderwear,
 }
 
 impl Act {
-    const ALL: [(Self, &str); 7] = [
+    const ALL: [(Self, &str); 6] = [
         (Self::New, "new"),
         (Self::Bare, "bare"),
         (Self::Back, "back"),
         (Self::Game, "game"),
-        (Self::SameKind, "both"),
         (Self::ShowAll, "all"),
         (Self::HideUnderwear, "underwear"),
     ];
@@ -1590,8 +1714,10 @@ enum Row {
     Category(usize),
     Wear(u32),
     Style(u32),
-    /// How much the piece holds the breasts up.
-    Support(u32),
+    /// The page with the breast sliders of a top, one of them by its place in [`SHAPE`], and the button that lets go of all.
+    Shape(u32),
+    Slider(u32, usize),
+    HerOwn(u32),
     Outfit(u32),
     /// The page of the saved outfits.
     Saved,
@@ -1608,7 +1734,9 @@ impl Row {
             Self::Category(c) => format!("c{c}"),
             Self::Wear(i) => format!("w{i:08x}"),
             Self::Style(i) => format!("v{i:08x}"),
-            Self::Support(i) => format!("s{i:08x}"),
+            Self::Shape(i) => format!("p{i:08x}"),
+            Self::Slider(i, k) => format!("s{i:08x}.{k}"),
+            Self::HerOwn(i) => format!("h{i:08x}"),
             Self::Outfit(s) => format!("o{s:08x}"),
             Self::Saved => "psaved".to_owned(),
             Self::Kit(k) => format!("k{k:08x}"),
@@ -1624,9 +1752,14 @@ impl Row {
             "c" => Self::Category(rest.parse().ok()?),
             "w" => Self::Wear(hex()?),
             "v" => Self::Style(hex()?),
-            "s" => Self::Support(hex()?),
+            "s" => {
+                let (item, k) = rest.split_once('.')?;
+                Self::Slider(u32::from_str_radix(item, 16).ok()?, k.parse().ok().filter(|k| *k < SHAPE.len())?)
+            }
+            "h" => Self::HerOwn(hex()?),
             "o" => Self::Outfit(hex()?),
-            "p" => (rest == "saved").then_some(Self::Saved)?,
+            "p" if rest == "saved" => Self::Saved,
+            "p" => Self::Shape(hex()?),
             "k" => Self::Kit(hex()?),
             "m" => Self::Mask(hex()?),
             "x" => Self::Act(Act::ALL.iter().find(|(_, n)| *n == rest)?.0),
@@ -1698,37 +1831,60 @@ mod tests {
 
     #[test]
     fn rows_have_ids_that_come_back() {
-        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Support(0xFF00_0001), Row::Outfit(SLOT), Row::Saved, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
+        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::HerOwn(5), Row::Outfit(SLOT), Row::Saved, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
             assert_eq!(Row::from_id(&row.id()), Some(row));
         }
-        assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot")), (None, None, None, None, None));
+        assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot"), Row::from_id("s000000c8.12"), Row::from_id("s000000c8")), (None, None, None, None, None, None, None));
     }
 
     #[test]
-    fn a_top_has_its_support_below_it() {
+    fn a_top_has_a_page_with_her_breast_sliders() {
         let _g = alone();
         let mut h = Heap::default();
         let m = &mut menu(&mut h);
-        do_it(m, &format!("tab\t{}", m.tabs().len() - 1));
-        assert_eq!(line(m, "s000000c8"), "", "what does not hold the chest has none");
-        breast_support::set(200, Some(0.5));
-        let row = |at: &str, percent: u32, c: &str| format!("r\ts000000c8\t3\tPieces\tBreast Support\t{percent}%\tn\t{c}\t{at}\t0.00000\t1.00000\t0.00000\t0.50000");
-        assert_eq!(line(m, "s000000c8"), row("0.50000", 50, ""));
-        do_it(m, "step\ts000000c8\t1\t1");
-        assert_eq!(line(m, "s000000c8"), row("0.55000", 55, "c"));
-        do_it(m, "step\ts000000c8\t-1\t0");
-        assert_eq!(line(m, "s000000c8"), row("0.54000", 54, "c"));
-        do_it(m, "set\ts000000c8\t7");
-        assert_eq!(line(m, "s000000c8"), row("1.00000", 100, "c"));
-        do_it(m, "set\ts000000c8\tnan");
-        do_it(m, "find\tsupport");
-        assert!(!state(m).contains("Breast Support"));
+        let worn = m.tabs().len() - 1;
+        do_it(m, &format!("tab\t{worn}"));
+        assert_eq!(line(m, "p000000c8"), "", "what is not over the chest has none");
+        do_it(m, "page\tp000000c8");
+        assert!(state(m).contains("\npage\t\n"));
+        // An old file with nothing but a support.
+        breast_support::tests::support(200, 0.5);
+        assert_eq!(line(m, "p000000c8"), "r\tp000000c8\t3\tPieces\tBreast Shape\tHer body\tp\t");
+        assert!(state(m).contains("\nshaped\t000000c8\n"));
+        do_it(m, "tab\t0");
+        do_it(m, "page\tp000000c8");
+        assert_eq!((m.tab, state(m).contains("\npage\tBreast Shape\n")), (worn, true));
+        let rows = m.rows();
+        assert_eq!((rows.len(), rows[0].name.as_str(), rows.last().unwrap().name.as_str()), (SHAPE.len() + 1, "Breast Sag", "Same as Her Body"));
+        for (_, name, kind) in SHAPE {
+            assert!(!name.is_empty() && race_menu::slider(kind, &mut breast_support::body()).is_some(), "{name}");
+        }
+        let breasts = |at: &str, percent: &str, c: &str| {
+            let (lo, hi) = morph_bounds("gcbreasts", false);
+            format!("r\ts000000c8.1\t3\tT-Shirts 1\tBreasts\t{percent}%\tn\t{c}\t{at}\t{lo:.5}\t{hi:.5}\t0.00000\t0.00000")
+        };
+        assert_eq!(line(m, "s000000c8.1"), breasts("0.00000", "+0", ""));
+        do_it(m, "set\ts000000c8.1\t0.5");
+        assert_eq!(line(m, "s000000c8.1"), breasts("0.50000", "+50", "c"));
+        do_it(m, "set\ts000000c8.1\tnan");
+        do_it(m, "step\ts000000c8.1\t-1\t0");
+        assert!(line(m, "s000000c8.1").contains("\t+4"), "{}", line(m, "s000000c8.1"));
+        assert!(line(m, "s000000c8.0").ends_with("\tFirm|Saggy"));
+        do_it(m, "set\ts000000c8.0\t-9");
+        assert!(line(m, "s000000c8.0").contains("\t-100%\tn\tc\t-1.00000\t-1.00000\t2.00000\t"));
+        do_it(m, "tab\t3");
+        assert!(line(m, "p000000c8").contains("\tBreast Shape\t2 set\t"));
+        do_it(m, "page\tp000000c8");
+        do_it(m, "reset\ts000000c8.1");
+        assert_eq!(line(m, "s000000c8.1"), breasts("0.00000", "+0", ""));
+        do_it(m, "find\tbreast");
+        assert!(!state(m).contains("Breast Shape"));
         do_it(m, "find\t");
         do_it(m, "reset\tw000000c8");
-        assert_eq!(line(m, "s000000c8"), "", "not worn");
+        assert_eq!((m.open_page(), line(m, "s000000c8.0")), (None, String::new()), "not worn");
         do_it(m, "undo");
-        do_it(m, "reset\ts000000c8");
-        assert_eq!(line(m, "s000000c8"), "");
+        do_it(m, "act\th000000c8\t");
+        assert_eq!(m.open_page(), None, "this one is only known from the file");
         assert!(m.undo.is_empty(), "clothes only");
     }
 
@@ -1741,9 +1897,9 @@ mod tests {
         assert_eq!(list(m, "c1"), "c1\t1\tLucia.Clothes9EC1A181\tDenim|Denim>Biker Jacket|Leather\n1\tJackets 1\t1\t00000065\n2\tJackets 2\t3\t00000068\n3\tJackets 3\t1\t00000069\n");
         do_it(m, "wear\tc1\t2");
         assert_eq!(m.want.items(), [200, 104], "the shirt stays below");
-        do_it(m, "step\txboth\t1");
-        do_it(m, "wear\tc1\t3");
+        assert_eq!(do_it(m, "layer\tw00000069").as_deref(), Some("Jackets 3 is on as a layer."));
         assert_eq!(m.want.items(), [200, 104, 105], "two jackets");
+        assert_eq!(do_it(m, "layer\tw00000069"), None, "it is on");
         do_it(m, "tab\t1");
         assert_eq!(line(m, "c1"), "r\tc1\t1\tTops\tJackets\tJackets 3 and 1 more\to\tc");
         do_it(m, "wear\tc1\t3");
@@ -1758,6 +1914,38 @@ mod tests {
         assert_eq!(do_it(m, "undo"), None);
         assert_eq!(do_it(m, "redo").as_deref(), Some("Done again: Jackets 2"));
         assert_eq!(m.want.items(), [200, 104]);
+    }
+
+    #[test]
+    fn a_piece_takes_the_place_of_what_the_game_takes_off_for_it() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        // The game takes the shirt 201 off for the jacket 104, and not the other way round.
+        *layers::CLASHES.lock().unwrap() = vec![(104, 201), (104, 9_999)];
+        do_it(m, "wear\tc2\t2");
+        assert_eq!(m.want.items(), [201, 101]);
+        do_it(m, "try\tc1\t2");
+        assert_eq!(m.trial.as_ref().map(Look::items), Some(vec![104]), "shown as it will be");
+        do_it(m, "layer\tw00000068");
+        assert_eq!(m.want.items(), [201, 101, 104]);
+        assert!(layers::are_layered(201, 104) && !layers::are_layered(101, 104));
+        do_it(m, "undo");
+        do_it(m, "wear\tc1\t2");
+        assert_eq!(m.want.items(), [104]);
+        do_it(m, "wear\tc2\t2");
+        assert_eq!(m.want.items(), [104, 201], "the shirt takes nothing off");
+
+        // What is layered in an outfit goes into the file, and out again with the outfit.
+        with_book(|b| b.lucia.of_slot_mut(SLOT).look = look(&[104, 201]));
+        keep_book();
+        assert_eq!(with_book(|b| b.layered.iter().map(|p| (p.over, p.under)).collect::<Vec<_>>()), [(104, 201)]);
+        layers::CLASHES.lock().unwrap().clear();
+        keep_book();
+        assert_eq!(with_book(|b| b.layered.len()), 1, "not known at the moment");
+        with_book(|b| b.lucia.forget(SLOT));
+        keep_book();
+        assert_eq!(with_book(|b| b.layered.len()), 0);
     }
 
     #[test]
@@ -2032,6 +2220,13 @@ mod tests {
         let said = m.accept(&look(&[104, 105]), 0).unwrap();
         assert_eq!(said, "The game does not put T-Shirts 1 on with the rest. The game keeps Jackets 3 on.");
         assert_eq!(m.want.items(), [104, 105]);
+
+        // The same, but the game had no clothes for the piece at all.
+        do_it(m, "wear\tc2\t2");
+        clothes::note_refused(201, true);
+        let said = m.accept(&look(&[104, 105]), 0).unwrap();
+        assert_eq!(said, "The game did not load T-Shirts 2 this time. Restart the game to wear it.");
+        clothes::note_refused(201, false);
     }
 
     #[test]
@@ -2058,6 +2253,13 @@ mod tests {
             do_it(m, &format!("tab\t{t}"));
             write(format!("outfit-{t}.txt"), format!("open\t1\nnotice\t0 \n{}", state(m)));
         }
+        breast_support::tests::support(200, 0.5);
+        do_it(m, &format!("tab\t{}", m.tabs().len() - 1));
+        write("outfit-worn-top.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
+        do_it(m, "page\tp000000c8");
+        do_it(m, "set\ts000000c8.1\t0.5");
+        write("outfit-shape.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
+        breast_support::clear(200);
         do_it(m, "page\tpsaved");
         write("outfit-saved.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
         write("outfit-list.txt".to_owned(), list(m, "c1"));
