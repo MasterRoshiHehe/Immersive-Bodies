@@ -1,0 +1,77 @@
+//! Breasts and butt a little smaller while clothes cover them.
+//!
+//! Clothes hang on a few clothing bones, the skin on many more. Between those bones, and while the body swings, the
+//! cloth cannot follow the skin exactly, and skin comes through. Under cloth nobody sees the skin, so it can make
+//! room: the clothing bones, and with them the look of the clothes, stay where they are.
+
+use body_core::{BodyPreset, GarmentRefitConfig};
+
+use crate::chest_fit;
+
+/// Size of the breasts under a top, once `chest_fit` shapes that top.
+const BREASTS: f32 = 0.92;
+/// Size of the butt under a skirt, shorts, trousers or a one-piece.
+const BUTT: f32 = 0.90;
+
+/// T-shirts, tank tops, sweatshirts, sweaters, shirts, hoodies, jackets, body warmers, coats, vests, other tops.
+const TOPS: [u32; 11] = [
+    0xB717_4333, 0x3F50_F104, 0x690F_FEE0, 0x1F46_FAEE, 0x1B3E_549C, 0x70D4_BE6A, 0xB82D_0DBA, 0xAC64_1C9A, 0xE06D_30CE,
+    0x485E_E834, 0x96B7_9275,
+];
+/// Pants, shorts, skirts.
+const BOTTOMS: [u32; 3] = [0x1D4C_528A, 0x9173_11A8, 0xA0E3_AB7F];
+/// Dresses, full body clothes, jumpsuits, overalls, rompers, bodysuits.
+const ONE_PIECES: [u32; 7] =
+    [0xE067_789F, 0xA292_6F9B, 0xAC82_AD6B, 0x8024_7D56, 0xA90A_E93C, 0xBCFE_AD6C, 0xF2A8_5059];
+
+/// Sizes to put on the breast and butt bones, 1 = as the sliders say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+    pub breasts: f32,
+    pub butt: f32,
+}
+
+pub const NONE: Room = Room { breasts: 1.0, butt: 1.0 };
+
+/// Room for what is worn in these slots. Breasts within the game's own range fit the game's tops and stay as they are.
+pub fn for_clothes(slots: &[u32], preset: Option<&BodyPreset>, refit: &GarmentRefitConfig) -> Room {
+    let Some(preset) = preset.filter(|_| refit.enabled && refit.skin_room) else { return NONE };
+    let any = |list: &[u32]| slots.iter().any(|s| list.contains(s) || ONE_PIECES.contains(s));
+    Room {
+        breasts: if any(&TOPS) { 1.0 - (1.0 - BREASTS) * chest_fit::share(false, preset, refit) } else { 1.0 },
+        butt: if any(&BOTTOMS) { BUTT } else { 1.0 },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(breasts: f32) -> BodyPreset {
+        let mut p = BodyPreset::stock("x", body_core::BodyGender::Female);
+        p.uncapped = true;
+        p.set_morph("gcbreasts", breasts);
+        p
+    }
+
+    #[test]
+    fn only_what_is_covered_makes_room() {
+        let (on, big) = (GarmentRefitConfig::default(), body(2.2));
+        let (shirt, skirt, dress, shoes) = (0xB717_4333, 0xA0E3_AB7F, 0xE067_789F, 0xD7C6_BADD);
+        let at = |slots: &[u32]| for_clothes(slots, Some(&big), &on);
+        assert_eq!(at(&[shirt, shoes]), Room { breasts: BREASTS, butt: 1.0 });
+        assert_eq!(at(&[skirt]), Room { breasts: 1.0, butt: BUTT });
+        assert_eq!(at(&[dress]), Room { breasts: BREASTS, butt: BUTT });
+        assert_eq!((at(&[]), at(&[shoes])), (NONE, NONE));
+    }
+
+    #[test]
+    fn nothing_changes_within_the_games_range_or_when_switched_off() {
+        let on = GarmentRefitConfig::default();
+        assert_eq!(for_clothes(&[0xB717_4333], Some(&body(1.0)), &on), NONE);
+        assert_eq!(for_clothes(&[0xB717_4333], None, &on), NONE);
+        for off in [GarmentRefitConfig { skin_room: false, ..on.clone() }, GarmentRefitConfig { enabled: false, ..on }] {
+            assert_eq!(for_clothes(&[0xE067_789F], Some(&body(2.2)), &off), NONE);
+        }
+    }
+}

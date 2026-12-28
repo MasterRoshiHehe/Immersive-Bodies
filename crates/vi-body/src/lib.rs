@@ -30,8 +30,10 @@ mod obody_naked;
 mod obody_target;
 mod obody_ui;
 mod outfitters;
+mod pose_dump;
 mod runner_callback;
 mod saved_look;
+mod skin_room;
 mod rva;
 mod sdk;
 mod state;
@@ -553,7 +555,8 @@ fn answer_clip_report(root: &std::path::Path, nonce: &str) {
     let workout = slot.map(|s| {
         serde_json::json!({ "settings": state::workout(s), "progress": state::workout_progress(s), "summary": state::workout_summary(s) })
     });
-    let json = garment_fixes::report_json(nonce, slot, &pieces, &state::garment_refit(), workout);
+    let mut json = garment_fixes::report_json(nonce, slot, &pieces, &state::garment_refit(), workout);
+    json["pose"] = player.and_then(rva::entity_skeleton).and_then(pose_dump::dump).unwrap_or(serde_json::Value::Null);
     match garment_fixes::write_report(root, &json) {
         Ok(()) => tracing::info!("vi_body [clip report]: answered {nonce}: {:?}, {} pieces", slot.map(|s| s.display_name()), pieces.len()),
         Err(e) => tracing::warn!("vi_body [clip report]: could not write {}: {e}", garment_fixes::STATE_FILE),
@@ -805,7 +808,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         };
         let mut bone_entries: Vec<(usize, bool, BodyPreset, [f32; 6])> = Vec::new();
         let mut face_entries: Vec<(usize, usize, LipSculpt)> = Vec::new();
-        let mut physics_skels: Vec<usize> = Vec::new();
+        let mut physics_skels: Vec<(usize, skin_room::Room)> = Vec::new();
         if player.is_none() {
             face_mesh::aim(None);
         }
@@ -881,10 +884,6 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             let is_preview = morphs::is_shop_preview(
                 shop_menu_active, player_slot, player_model, row.story_slot, row.model_key,
             );
-            // Body physics: only the adult woman you play, and her stand-in in the wardrobe.
-            if (is_player || is_preview) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
-                physics_skels.extend(rva::entity_skeleton(row.ped));
-            }
             let desired = state::effective_preset_for_ped(
                 row.ped,
                 row.handle,
@@ -893,6 +892,12 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 is_player || is_preview,
                 row.story_slot,
             );
+            // Body physics: only the adult woman you play, and her stand-in in the wardrobe.
+            if (is_player || is_preview) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
+                let slots: Vec<u32> = wardrobe_naked::worn_pieces(row.ped).iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
+                let room = skin_room::for_clothes(&slots, desired.as_ref(), &state::garment_refit());
+                physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
+            }
 
             let prev = applied_map.lock().ok().and_then(|m| m.get(&key).copied());
             let prev_st = prev.unwrap_or(AppliedPedState {

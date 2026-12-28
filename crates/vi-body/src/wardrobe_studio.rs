@@ -329,8 +329,10 @@ enum WardrobeRowKind {
     CalfBone,
     BreastBounce,
     ButtBounce,
-    BounceSoftness,
-    BounceSettling,
+    BreastSoftness,
+    BreastSettling,
+    ButtSoftness,
+    ButtSettling,
     ButtHeight,
     PenisLength,
     PenisGirth,
@@ -465,9 +467,11 @@ const FEMALE_ROWS: &[WardrobeRowKind] = &[
     WardrobeRowKind::ThighBone,
     WardrobeRowKind::CalfBone,
     WardrobeRowKind::BreastBounce,
+    WardrobeRowKind::BreastSoftness,
+    WardrobeRowKind::BreastSettling,
     WardrobeRowKind::ButtBounce,
-    WardrobeRowKind::BounceSoftness,
-    WardrobeRowKind::BounceSettling,
+    WardrobeRowKind::ButtSoftness,
+    WardrobeRowKind::ButtSettling,
     WardrobeRowKind::ButtHeight,
     WardrobeRowKind::NormalTier,
     WardrobeRowKind::Cellulite,
@@ -707,8 +711,10 @@ const fn row_category(row: WardrobeRowKind) -> StudioCategory {
         | WardrobeRowKind::CalfBone
         | WardrobeRowKind::BreastBounce
         | WardrobeRowKind::ButtBounce
-        | WardrobeRowKind::BounceSoftness
-        | WardrobeRowKind::BounceSettling
+        | WardrobeRowKind::BreastSoftness
+        | WardrobeRowKind::BreastSettling
+        | WardrobeRowKind::ButtSoftness
+        | WardrobeRowKind::ButtSettling
         | WardrobeRowKind::ButtHeight
         | WardrobeRowKind::PenisLength
         | WardrobeRowKind::PenisGirth
@@ -3320,13 +3326,21 @@ fn format_row_label(row: WardrobeRowKind, view: &LabelView, draft: &BodyPreset) 
             let v = jiggle::config().butt;
             format!("Butt Bounce: {} {:.0}%", slider_bar(v, 0.0, 2.0), v * 100.0)
         }
-        WardrobeRowKind::BounceSoftness => {
+        WardrobeRowKind::BreastSoftness => {
             let v = jiggle::config().softness;
-            format!("Bounce Softness: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
+            format!("Breast Bounce Softness: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
         }
-        WardrobeRowKind::BounceSettling => {
+        WardrobeRowKind::BreastSettling => {
             let v = jiggle::config().settling;
-            format!("Bounce Settling: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
+            format!("Breast Bounce Settling: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
+        }
+        WardrobeRowKind::ButtSoftness => {
+            let v = jiggle::config().butt_softness;
+            format!("Butt Bounce Softness: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
+        }
+        WardrobeRowKind::ButtSettling => {
+            let v = jiggle::config().butt_settling;
+            format!("Butt Bounce Settling: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
         }
         WardrobeRowKind::ButtHeight => {
             let v = jiggle::config().butt_height_mm;
@@ -4425,8 +4439,10 @@ fn select_row(idx: usize, now_ms: u64) {
         // Body physics is saved with every step: nothing to commit, and no preset to write.
         WardrobeRowKind::BreastBounce
         | WardrobeRowKind::ButtBounce
-        | WardrobeRowKind::BounceSoftness
-        | WardrobeRowKind::BounceSettling
+        | WardrobeRowKind::BreastSoftness
+        | WardrobeRowKind::BreastSettling
+        | WardrobeRowKind::ButtSoftness
+        | WardrobeRowKind::ButtSettling
         | WardrobeRowKind::ButtHeight => refresh_all_labels(now_ms),
         WardrobeRowKind::WorkoutBody
         | WardrobeRowKind::WorkoutMuscular
@@ -4777,8 +4793,10 @@ fn step_row(idx: usize, dir: f32, fine: bool, now_ms: u64) {
         }
         WardrobeRowKind::BreastBounce
         | WardrobeRowKind::ButtBounce
-        | WardrobeRowKind::BounceSoftness
-        | WardrobeRowKind::BounceSettling
+        | WardrobeRowKind::BreastSoftness
+        | WardrobeRowKind::BreastSettling
+        | WardrobeRowKind::ButtSoftness
+        | WardrobeRowKind::ButtSettling
         | WardrobeRowKind::ButtHeight => {
             // Physics belongs to the character, not to a preset: saved at once, no draft touched.
             state::set_body_physics(step_physics(jiggle::config(), row, dir, fine));
@@ -5146,8 +5164,10 @@ fn step_physics(mut c: BodyPhysicsConfig, row: WardrobeRowKind, dir: f32, fine: 
     match row {
         WardrobeRowKind::BreastBounce => c.breast = step(c.breast, 2.0),
         WardrobeRowKind::ButtBounce => c.butt = step(c.butt, 2.0),
-        WardrobeRowKind::BounceSoftness => c.softness = step(c.softness, 1.0),
-        WardrobeRowKind::BounceSettling => c.settling = step(c.settling, 1.0),
+        WardrobeRowKind::BreastSoftness => c.softness = step(c.softness, 1.0),
+        WardrobeRowKind::BreastSettling => c.settling = step(c.settling, 1.0),
+        WardrobeRowKind::ButtSoftness => c.butt_softness = step(c.butt_softness, 1.0),
+        WardrobeRowKind::ButtSettling => c.butt_settling = step(c.butt_settling, 1.0),
         WardrobeRowKind::ButtHeight => {
             let d = if fine { 1.0 } else { 5.0 } * dir;
             c.butt_height_mm = (c.butt_height_mm + d).clamp(-25.0, 25.0).round();
@@ -5249,8 +5269,10 @@ fn reset_physics(mut c: BodyPhysicsConfig, row: WardrobeRowKind) -> BodyPhysicsC
     match row {
         WardrobeRowKind::BreastBounce => c.breast = d.breast,
         WardrobeRowKind::ButtBounce => c.butt = d.butt,
-        WardrobeRowKind::BounceSoftness => c.softness = d.softness,
-        WardrobeRowKind::BounceSettling => c.settling = d.settling,
+        WardrobeRowKind::BreastSoftness => c.softness = d.softness,
+        WardrobeRowKind::BreastSettling => c.settling = d.settling,
+        WardrobeRowKind::ButtSoftness => c.butt_softness = d.butt_softness,
+        WardrobeRowKind::ButtSettling => c.butt_settling = d.butt_settling,
         WardrobeRowKind::ButtHeight => c.butt_height_mm = d.butt_height_mm,
         _ => {}
     }
@@ -5378,8 +5400,10 @@ fn reset_single_row(idx: usize, now_ms: u64) {
         WardrobeRowKind::CalfBone => draft.bones.calf_bone_scale = 1.0,
         WardrobeRowKind::BreastBounce
         | WardrobeRowKind::ButtBounce
-        | WardrobeRowKind::BounceSoftness
-        | WardrobeRowKind::BounceSettling
+        | WardrobeRowKind::BreastSoftness
+        | WardrobeRowKind::BreastSettling
+        | WardrobeRowKind::ButtSoftness
+        | WardrobeRowKind::ButtSettling
         | WardrobeRowKind::ButtHeight => {
             state::set_body_physics(reset_physics(jiggle::config(), row));
             refresh_all_labels(now_ms);
@@ -8622,15 +8646,18 @@ mod tests {
     fn physics_rows_are_lucias_only_and_step_within_their_range() {
         use WardrobeRowKind::*;
         let is_physics = |r: &WardrobeRowKind| {
-            matches!(r, BreastBounce | ButtBounce | BounceSoftness | BounceSettling | ButtHeight)
+            matches!(
+                r,
+                BreastBounce | BreastSoftness | BreastSettling | ButtBounce | ButtSoftness | ButtSettling | ButtHeight
+            )
         };
-        assert_eq!(rows_for_slot(CharacterSlot::Lucia).iter().filter(|r| is_physics(r)).count(), 5);
+        assert_eq!(rows_for_slot(CharacterSlot::Lucia).iter().filter(|r| is_physics(r)).count(), 7);
         assert_eq!(rows_for_slot(CharacterSlot::Jason).iter().filter(|r| is_physics(r)).count(), 0);
         let d = BodyPhysicsConfig::default();
         assert_eq!(step_physics(d, BreastBounce, 1.0, false).breast, 1.1);
         assert_eq!(step_physics(d, ButtBounce, -1.0, true).butt, 0.98);
         assert_eq!(step_physics(d, ButtHeight, 1.0, false).butt_height_mm, 5.0);
-        for row in [BreastBounce, ButtBounce, BounceSoftness, BounceSettling, ButtHeight] {
+        for row in [BreastBounce, BreastSoftness, BreastSettling, ButtBounce, ButtSoftness, ButtSettling, ButtHeight] {
             for dir in [-1.0, 1.0] {
                 let mut c = d;
                 for _ in 0..60 {

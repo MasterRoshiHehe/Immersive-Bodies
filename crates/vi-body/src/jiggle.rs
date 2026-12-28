@@ -18,9 +18,12 @@ use body_core::BodyPhysicsConfig;
 
 use crate::bones::{Quat, compose_slot, get_bone_parent, joaat32};
 use crate::rva::{Vec3, bone_index_from_tag, is_valid_ptr, rd};
+use crate::skin_room::Room;
 
 /// Metres a bone may leave its place.
 const MAX_OFF: f32 = 0.05;
+/// Largest swing of a butt that a skirt or trousers hold: their cloth takes about 60% of it.
+const MAX_OFF_COVERED: f32 = 0.03;
 /// Further than this from its target and the spring starts from rest (teleport, cut).
 const RESET_DIST: f32 = 0.3;
 /// A pause or a loading screen: start from rest.
@@ -84,10 +87,12 @@ const FOLLOWERS: [(u32, usize, f32); 36] = [
     (joaat32("GM_U01_R_Thigh01_CB"), 3, 0.6),
 ];
 
-/// Breast, butt, softness, settling, butt height in mm (`f32` bits). Read on the posing thread without a lock.
-static CONFIG: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+/// Breast, butt, breast softness and settling, butt height in mm, butt softness and settling (`f32` bits). Read on the posing thread without a lock.
+static CONFIG: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
+/// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), for each of `SKELS`.
+static ROOMS: [[AtomicU32; 2]; MAX_SETS] = [const { [const { AtomicU32::new(0x3F80_0000) }; 2] }; MAX_SETS];
 static SETS: [Mutex<Option<Set>>; MAX_SETS] = [const { Mutex::new(None) }; MAX_SETS];
 /// Pose passes and largest swing written (1/100 mm) since the last bind, for one line of proof in the log.
 static HITS: AtomicU32 = AtomicU32::new(0);
@@ -101,13 +106,16 @@ pub fn config() -> BodyPhysicsConfig {
         softness: v(2),
         settling: v(3),
         butt_height_mm: v(4),
+        butt_softness: v(5),
+        butt_settling: v(6),
         ..BodyPhysicsConfig::default()
     }
 }
 
 pub fn set_config(cfg: BodyPhysicsConfig) {
     let c = cfg.sanitized();
-    for (cell, v) in CONFIG.iter().zip([c.breast, c.butt, c.softness, c.settling, c.butt_height_mm]) {
+    let all = [c.breast, c.butt, c.softness, c.settling, c.butt_height_mm, c.butt_softness, c.butt_settling];
+    for (cell, v) in CONFIG.iter().zip(all) {
         cell.store(v.to_bits(), Ordering::Relaxed);
     }
 }
@@ -174,6 +182,7 @@ struct Spring {
     bone: i32,
     parent: i32,
     local: Base,
+    size: Base,
     x: Vec3,
     v: Vec3,
     moving: bool,
@@ -197,6 +206,14 @@ struct Set {
     last_s: f64,
     bound_s: f64,
     proven: bool,
+}
+
+/// Pull and damping of a spring. Soft: slower swing. Settling 0 stops at once, 1 swings on.
+fn stiffness(softness: f32, settling: f32) -> (f32, f32) {
+    let hz = 6.0 - 3.5 * softness;
+    let zeta = 0.45 - 0.37 * settling;
+    let w = std::f32::consts::TAU * hz;
+    (w * w, 2.0 * zeta * w)
 }
 
 /// Damped spring towards `target` for `dt` seconds (semi-implicit Euler, 240 steps a second).
@@ -261,6 +278,20 @@ impl Pose {
         unsafe { rd::<[f32; 3]>(self.buf + slot * 0x30 + 0x10) }
     }
 
+    /// Turn, place and size of a slot, in `self.buf` (local) or `self.obj` (the skeleton's own space).
+    pub(crate) unsafe fn values(&self, base: usize, slot: usize) -> Option<[f32; 10]> {
+        let v = unsafe { rd::<[f32; 11]>(base + slot * 0x30) }?;
+        Some([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[8], v[9], v[10]])
+    }
+
+    unsafe fn local_s(&self, slot: usize) -> Option<[f32; 3]> {
+        unsafe { rd::<[f32; 3]>(self.buf + slot * 0x30 + 0x20) }
+    }
+
+    unsafe fn set_local_s(&self, slot: usize, s: [f32; 3]) {
+        unsafe { ((self.buf + slot * 0x30 + 0x20) as *mut [f32; 3]).write_unaligned(s) };
+    }
+
     pub(crate) unsafe fn set_local_t(&self, slot: usize, t: [f32; 3]) {
         unsafe { ((self.buf + slot * 0x30 + 0x10) as *mut [f32; 3]).write_unaligned(t) };
     }
@@ -280,6 +311,7 @@ impl Set {
                 bone,
                 parent,
                 local: Base::default(),
+                size: Base::default(),
                 x: Vec3::ZERO,
                 v: Vec3::ZERO,
                 moving: false,
@@ -337,7 +369,7 @@ impl Set {
     }
 
     /// One pose of this skeleton, after the game (and the bone sliders) finished it. Returns the largest swing.
-    unsafe fn pose(&mut self, skel: usize, now_s: f64, cfg: &BodyPhysicsConfig) -> Option<f32> {
+    unsafe fn pose(&mut self, skel: usize, now_s: f64, cfg: &BodyPhysicsConfig, room: Room) -> Option<f32> {
         if unsafe { Layout::read(skel) } != Some(self.layout) {
             return None;
         }
@@ -351,11 +383,8 @@ impl Set {
         }
         let dt = if again { 0.0 } else { since.clamp(0.0, MAX_STEP_S) };
 
-        // Soft: slower swing. Settling 0 stops at once, 1 swings on.
-        let hz = 6.0 - 3.5 * cfg.softness;
-        let zeta = 0.45 - 0.37 * cfg.settling;
-        let w = std::f32::consts::TAU * hz;
-        let (k, c) = (w * w, 2.0 * zeta * w);
+        let breast = stiffness(cfg.softness, cfg.settling);
+        let butt = stiffness(cfg.butt_softness, cfg.butt_settling);
         // Never raise just one side.
         let both_butt = self.springs[2].is_some() && self.springs[3].is_some();
         let rear = if both_butt { cfg.butt_height_mm * 0.001 } else { 0.0 };
@@ -383,6 +412,7 @@ impl Set {
                 s.v = Vec3::ZERO;
                 s.moving = true;
             }
+            let (k, c) = if i < 2 { breast } else { butt };
             swing(s, target, k, c, dt);
             let amount = if i < 2 { cfg.breast } else { cfg.butt };
             let mut off = s.x.sub(target).scale(amount);
@@ -395,12 +425,18 @@ impl Set {
                 off = Vec3::ZERO;
             }
             let len = off.len();
-            if len > MAX_OFF {
-                off = off.scale(MAX_OFF / len);
+            let most = if i >= 2 && room.butt < 1.0 { MAX_OFF_COVERED } else { MAX_OFF };
+            if len > most {
+                off = off.scale(most / len);
             }
             out[i] = off;
-            largest = largest.max(len.min(MAX_OFF));
+            largest = largest.max(len.min(most));
             unsafe { pose.set_local_t(slot, s.local.put(into_parent(off, pq, ps))) };
+            if unsafe { pose.local_s(slot) }.is_some_and(|size| s.size.take(size)) {
+                let by = if i < 2 { room.breasts } else { room.butt } - 1.0;
+                let [x, y, z] = s.size.base;
+                unsafe { pose.set_local_s(slot, s.size.put(Vec3::new(x * by, y * by, z * by))) };
+            }
         }
         for f in &mut self.followers {
             let (Some(slot), Some(pslot)) = (unsafe { pose.slot(f.bone) }, unsafe { pose.slot(f.parent) }) else {
@@ -434,32 +470,38 @@ pub fn on_pose(skel: usize) {
         return;
     }
     let Some(i) = SKELS.iter().position(|s| s.load(Ordering::Acquire) == skel) else { return };
+    let [breasts, butt] = [0, 1].map(|n| f32::from_bits(ROOMS[i][n].load(Ordering::Relaxed)));
+    let room = Room { breasts, butt };
     let mut guard = SETS[i].lock().unwrap_or_else(|e| e.into_inner());
     let Some(set) = guard.as_mut() else { return };
-    if let Some(largest) = unsafe { set.pose(skel, now_s(), &config()) } {
+    if let Some(largest) = unsafe { set.pose(skel, now_s(), &config(), room) } {
         HITS.fetch_add(1, Ordering::Relaxed);
         PEAK.fetch_max((largest * 100_000.0) as u32, Ordering::Relaxed);
     }
 }
 
 /// Script thread, every scan: the skeletons to put on springs (the played character and her wardrobe stand-in).
-pub fn refresh(skels: &[usize]) {
+pub fn refresh(skels: &[(usize, Room)]) {
     refresh_with(skels, bone_index_from_tag);
 }
 
-fn refresh_with(skels: &[usize], index_of: impl Fn(usize, u32) -> Option<i32>) {
+fn refresh_with(skels: &[(usize, Room)], index_of: impl Fn(usize, u32) -> Option<i32>) {
     for cell in &SKELS {
         let cur = cell.load(Ordering::Acquire);
-        if cur != 0 && !skels.contains(&cur) {
+        if cur != 0 && !skels.iter().any(|s| s.0 == cur) {
             cell.store(0, Ordering::Release);
         }
     }
-    for &skel in skels {
+    for &(skel, room) in skels {
         if !is_valid_ptr(skel) {
             continue;
         }
         let mine = SKELS.iter().position(|c| c.load(Ordering::Acquire) == skel);
         let Some(i) = mine.or_else(|| SKELS.iter().position(|c| c.load(Ordering::Acquire) == 0)) else { return };
+        let [breasts, butt] = [(0, room.breasts), (1, room.butt)].map(|(n, v)| ROOMS[i][n].swap(v.to_bits(), Ordering::Relaxed) != v.to_bits());
+        if breasts || butt {
+            tracing::info!("vi_body [skin room]: skel={skel:#x} under its clothes breasts {:.0}%, butt {:.0}%", room.breasts * 100.0, room.butt * 100.0);
+        }
         // Looked up outside the lock: the posing thread never waits for it. Bones of clothes can arrive late, so
         // the look-up is repeated and a fuller result replaces the old one.
         let Some(mut next) = (unsafe { Set::resolve(skel, |tag| index_of(skel, tag)) }) else { continue };
@@ -495,6 +537,7 @@ fn refresh_with(skels: &[usize], index_of: impl Fn(usize, u32) -> Option<i32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skin_room::NONE;
 
     const DT: f64 = 1.0 / 60.0;
     const ID: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -644,7 +687,7 @@ mod tests {
             let rest = f.object(2);
             let shirt = f.object(8);
             let arm = f.object(9);
-            let got = unsafe { set.pose(f.at(), t, &cfg) }.unwrap();
+            let got = unsafe { set.pose(f.at(), t, &cfg, NONE) }.unwrap();
             peak = peak.max(got);
             assert!(got <= MAX_OFF);
             let off = dist(f.object(2), rest);
@@ -656,9 +699,41 @@ mod tests {
         for _ in 0..600 {
             t += DT;
             f.game_pose(0.0, true);
-            unsafe { set.pose(f.at(), t, &cfg) };
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
         }
         assert!(dist(f.local(2), LOCAL[2]) < 1e-5);
+    }
+
+    #[test]
+    fn breasts_and_butt_have_their_own_softness_and_settling() {
+        // How far breast (2) and butt (5) are from their place over time after one jolt.
+        let run = |cfg: BodyPhysicsConfig| {
+            let mut f = Fake::new();
+            let mut set = f.set();
+            let mut t = 1.0;
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
+            let mut out = Vec::new();
+            for _ in 0..90 {
+                t += DT;
+                f.game_pose(0.02, true);
+                let rest = (f.object(2)[2], f.object(5)[2]);
+                unsafe { set.pose(f.at(), t, &cfg, NONE) };
+                out.push((f.object(2)[2] - rest.0, f.object(5)[2] - rest.1));
+            }
+            out
+        };
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        let split = |v: Vec<(f32, f32)>| v.into_iter().unzip::<f32, f32, Vec<_>, Vec<_>>();
+        let soft = BodyPhysicsConfig { softness: 1.0, settling: 1.0, butt_softness: 1.0, butt_settling: 1.0, ..Default::default() };
+        let (breast, butt) = split(run(soft));
+        assert!(same(&breast, &butt), "one value for both feels the same on both");
+        let (breast2, butt2) = split(run(BodyPhysicsConfig { butt_softness: 0.0, butt_settling: 0.0, ..soft }));
+        assert!(same(&breast, &breast2), "the butt's settings leave the breasts alone");
+        assert!(!same(&butt, &butt2));
+        let late = |v: &[f32]| v[60..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(late(&butt2) < 1e-4 && late(&butt) > 1e-3, "{} {}", late(&butt2), late(&butt));
+        let (breast3, butt3) = split(run(BodyPhysicsConfig { softness: 0.0, settling: 0.0, ..soft }));
+        assert!(same(&butt, &butt3) && !same(&breast, &breast3));
     }
 
     #[test]
@@ -666,10 +741,10 @@ mod tests {
         let mut f = Fake::new();
         let mut set = f.set();
         let cfg = BodyPhysicsConfig::default();
-        unsafe { set.pose(f.at(), 1.0, &cfg) };
+        unsafe { set.pose(f.at(), 1.0, &cfg, NONE) };
         f.game_pose(0.02, true);
         let rest = f.object(2);
-        unsafe { set.pose(f.at(), 1.0 + DT, &cfg) };
+        unsafe { set.pose(f.at(), 1.0 + DT, &cfg, NONE) };
         let now = f.object(2);
         assert!(now[2] < rest[2] - 0.005, "lags below: {rest:?} {now:?}");
         assert!((now[0] - rest[0]).abs() < 1e-5 && (now[1] - rest[1]).abs() < 1e-5);
@@ -684,7 +759,7 @@ mod tests {
         for i in 0..2000 {
             t += DT;
             f.game_pose(0.0, i == 0);
-            unsafe { set.pose(f.at(), t, &cfg) };
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
         }
         assert!(dist(f.local(2), LOCAL[2]) < 1e-5);
         assert!((f.local(5)[2] - (LOCAL[5][2] + 0.010)).abs() < 1e-5);
@@ -699,11 +774,11 @@ mod tests {
         for _ in 0..30 {
             t += DT;
             f.game_pose(bob(t), true);
-            unsafe { set.pose(f.at(), t, &cfg) };
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
             let first = f.object(2);
             for write in [true, false] {
                 f.game_pose(bob(t), write);
-                unsafe { set.pose(f.at(), t + 0.0005, &cfg) };
+                unsafe { set.pose(f.at(), t + 0.0005, &cfg, NONE) };
                 assert!(dist(f.object(2), first) < 1e-6);
             }
         }
@@ -720,13 +795,13 @@ mod tests {
             t += DT;
             f.game_pose(bob(t), true);
             let rest = f.object(2);
-            unsafe { set.pose(f.at(), t, &off) };
+            unsafe { set.pose(f.at(), t, &off, NONE) };
             assert!(dist(f.object(2), rest) < 1e-6);
             // Teleports, hitches, and movement far past what a body does.
             t += if i % 9 == 0 { 0.4 } else { DT };
             f.game_pose(if i % 5 == 0 { 7.0 } else { 0.25 * (i % 2) as f32 }, true);
             let rest = f.object(2);
-            let got = unsafe { set.pose(f.at(), t, &wild) }.unwrap();
+            let got = unsafe { set.pose(f.at(), t, &wild, NONE) }.unwrap();
             assert!(got.is_finite() && dist(f.object(2), rest) <= MAX_OFF + 1e-5);
         }
     }
@@ -737,7 +812,7 @@ mod tests {
         let mut set = f.set();
         let cfg = BodyPhysicsConfig { butt_height_mm: 20.0, ..Default::default() };
         unsafe { ((f.at() + 0x1D4) as *mut i32).write(9) };
-        assert!(unsafe { set.pose(f.at(), 1.0, &cfg) }.is_none());
+        assert!(unsafe { set.pose(f.at(), 1.0, &cfg, NONE) }.is_none());
         assert_eq!(f.local(5), LOCAL[5]);
         f.game_pose(0.0, true);
     }
@@ -747,8 +822,8 @@ mod tests {
         let mut f = Fake::new();
         let mut other = Fake::new();
         set_config(BodyPhysicsConfig { butt_height_mm: 20.0, ..Default::default() });
-        refresh_with(&[f.at()], |_, tag| index_of(tag));
-        refresh_with(&[f.at()], |_, tag| index_of(tag));
+        refresh_with(&[(f.at(), NONE)], |_, tag| index_of(tag));
+        refresh_with(&[(f.at(), NONE)], |_, tag| index_of(tag));
         on_pose(f.at());
         on_pose(other.at());
         assert!((f.local(5)[2] - LOCAL[5][2] - 0.020).abs() < 1e-5);
@@ -760,5 +835,49 @@ mod tests {
         assert_eq!(f.local(5), LOCAL[5]);
         // A body that is still streaming in has no springs yet.
         assert!(unsafe { Set::resolve(other.at(), |_| None) }.is_none());
+    }
+
+    #[test]
+    fn covered_skin_makes_room_without_drift_and_grows_back() {
+        let f = Fake::new();
+        let mut set = f.set();
+        let cfg = BodyPhysicsConfig { breast: 0.0, butt: 0.0, butt_height_mm: 0.0, ..Default::default() };
+        let size = |bone: usize| unsafe {
+            let p = Pose::read(f.at()).unwrap();
+            let slot = p.slot(bone as i32).unwrap();
+            (p.local_s(slot).unwrap(), p.object(slot).unwrap().2)
+        };
+        let room = Room { breasts: 0.92, butt: 0.90 };
+        // The game does not write the pose again in between: the size must not shrink more each time.
+        for n in 0..50 {
+            unsafe { set.pose(f.at(), 1.0 + f64::from(n) * DT, &cfg, room) }.unwrap();
+        }
+        let near = |a: [f32; 3], b: f32| a.iter().all(|v| (v - b).abs() < 1e-5);
+        for (bone, want) in [(2, 0.92), (3, 0.92), (5, 0.90), (6, 0.90)] {
+            assert!(near(size(bone).0, want) && near(size(bone).1, want), "{bone}: {:?}", size(bone));
+        }
+        // What hangs from the breast comes along, the shirt on the chest does not.
+        assert!(near(size(4).1, 0.92) && near(size(8).1, 1.0));
+        unsafe { set.pose(f.at(), 2.0, &cfg, NONE) }.unwrap();
+        assert!([2, 3, 5, 6].iter().all(|&b| near(size(b).0, 1.0)));
+    }
+
+    #[test]
+    fn a_covered_butt_swings_less_far() {
+        let cfg = BodyPhysicsConfig { breast: 2.0, butt: 2.0, softness: 1.0, butt_softness: 1.0, ..Default::default() };
+        let peak = |room: Room| {
+            let mut f = Fake::new();
+            let mut set = f.set();
+            let mut most = 0.0f32;
+            for n in 0..90 {
+                f.game_pose(0.12 * (n as f32 * 0.35).sin(), true);
+                let rest = f.object(5);
+                unsafe { set.pose(f.at(), 1.0 + f64::from(n) * DT, &cfg, room) };
+                most = most.max(dist(f.object(5), rest));
+            }
+            most
+        };
+        let (free, covered) = (peak(NONE), peak(Room { breasts: 1.0, butt: 0.9 }));
+        assert!(free > MAX_OFF_COVERED + 0.005 && covered <= MAX_OFF_COVERED + 1e-5, "{free} {covered}");
     }
 }

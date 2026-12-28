@@ -3838,6 +3838,8 @@ pub struct GarmentRefitConfig {
     pub enabled: bool,
     /// Lays tops over the breasts bone by bone when a breast slider is past 100% (`false` = the game's own way).
     pub chest_shape: bool,
+    /// Keeps breasts and butt a little smaller while clothes cover them, so that no skin comes through (`false` = off).
+    pub skin_room: bool,
     /// Minimum skin-to-cloth clearance in millimeters (`0.0..=10.0`, default `2.5 mm`).
     pub clearance_mm: f32,
     /// Laplacian fabric smoothing iterations after anti-clip push-out (`0..=6`, default `3`).
@@ -3855,6 +3857,7 @@ impl Default for GarmentRefitConfig {
             schema_version: 1,
             enabled: true,
             chest_shape: true,
+            skin_room: true,
             clearance_mm: 2.5,
             smooth_iters: 3,
             chest_push: 0.0,
@@ -3875,10 +3878,15 @@ pub struct BodyPhysicsConfig {
     /// Share of the spring's swing that is shown (`0.0..=2.0`, `0.0` = the game's own motion).
     pub breast: f32,
     pub butt: f32,
-    /// `0.0` = firm and quick, `1.0` = soft and slow.
+    /// The breasts: `0.0` = firm and quick, `1.0` = soft and slow.
     pub softness: f32,
-    /// `0.0` = stops at once, `1.0` = keeps swinging.
+    /// The breasts: `0.0` = stops at once, `1.0` = keeps swinging.
     pub settling: f32,
+    /// The same two for the butt. A file from before they existed has one value for both, and that one is used.
+    #[serde(default = "BodyPhysicsConfig::not_given")]
+    pub butt_softness: f32,
+    #[serde(default = "BodyPhysicsConfig::not_given")]
+    pub butt_settling: f32,
     /// Raises or lowers the butt, in millimetres (`-25.0..=25.0`).
     pub butt_height_mm: f32,
 }
@@ -3891,22 +3899,32 @@ impl Default for BodyPhysicsConfig {
             butt: 1.0,
             softness: 0.5,
             settling: 0.5,
+            butt_softness: 0.5,
+            butt_settling: 0.5,
             butt_height_mm: 0.0,
         }
     }
 }
 
 impl BodyPhysicsConfig {
+    fn not_given() -> f32 {
+        f32::NAN
+    }
+
     /// A hand-edited file must never push a bone away: everything goes back into its range.
     pub fn sanitized(self) -> Self {
         let d = Self::default();
         let fix = |v: f32, lo: f32, hi: f32, def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        let softness = fix(self.softness, 0.0, 1.0, d.softness);
+        let settling = fix(self.settling, 0.0, 1.0, d.settling);
         Self {
             schema_version: d.schema_version,
             breast: fix(self.breast, 0.0, 2.0, d.breast),
             butt: fix(self.butt, 0.0, 2.0, d.butt),
-            softness: fix(self.softness, 0.0, 1.0, d.softness),
-            settling: fix(self.settling, 0.0, 1.0, d.settling),
+            softness,
+            settling,
+            butt_softness: fix(self.butt_softness, 0.0, 1.0, softness),
+            butt_settling: fix(self.butt_settling, 0.0, 1.0, settling),
             butt_height_mm: fix(self.butt_height_mm, -25.0, 25.0, d.butt_height_mm),
         }
     }
@@ -4828,6 +4846,15 @@ mod tests {
         fs::write(store.physics_path(), r#"{"breast": 90, "butt_height_mm": -400}"#).unwrap();
         let odd = store.load_physics();
         assert_eq!((odd.breast, odd.butt_height_mm, odd.butt), (2.0, -25.0, 1.0));
+        // A file of an older version: the butt keeps the feel it had.
+        fs::write(store.physics_path(), r#"{"breast": 2.0, "butt": 0.94642, "softness": 1.0, "settling": 0.4158}"#).unwrap();
+        for old in [store.load_physics(), store.reload_physics().unwrap()] {
+            assert_eq!((old.softness, old.butt_softness), (1.0, 1.0));
+            assert_eq!((old.settling, old.butt_settling), (0.4158, 0.4158));
+        }
+        let apart = BodyPhysicsConfig { softness: 0.9, butt_softness: 0.1, settling: 0.2, butt_settling: 0.8, ..Default::default() };
+        store.save_physics(&apart).unwrap();
+        assert_eq!(store.load_physics(), apart);
         fs::write(store.physics_path(), "not json").unwrap();
         assert_eq!(store.load_physics(), BodyPhysicsConfig::default());
         fs::remove_dir_all(&root).unwrap();
