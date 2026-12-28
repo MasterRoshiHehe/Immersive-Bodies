@@ -22,7 +22,7 @@ use super::outfit_trunk::{self as trunk, End, Run};
 use super::race_menu::{self, Slider, clean};
 use super::*;
 use crate::hair_makeup::{item_def_slot_pub, lookup_shop_meta_label, way_to_wear, ways_to_wear};
-use crate::{breast_support, layers, underwear};
+use crate::{breast_support, bridge, layers, underwear};
 use crate::wardrobe_naked::{self as clothes, Step};
 
 const SILENT_TICKS: u32 = 900;
@@ -63,10 +63,14 @@ const SHAPE: [(&str, &str, WardrobeRowKind); breast_support::SLIDERS.len()] = [
     (breast_support::BOUNCE, "Breast Bounce", WardrobeRowKind::BreastBounce),
     (breast_support::SOFTNESS, "Breast Bounce Softness", WardrobeRowKind::BreastSoftness),
     (breast_support::SETTLING, "Breast Bounce Settling", WardrobeRowKind::BreastSettling),
+    (breast_support::UP_DOWN, "Breast Swing Up/Down", WardrobeRowKind::BreastUpDown),
+    (breast_support::BACK_FORTH, "Breast Swing Back/Forth", WardrobeRowKind::BreastBackForth),
+    (breast_support::LEFT_RIGHT, "Breast Swing Left/Right", WardrobeRowKind::BreastLeftRight),
 ];
 
 /// The slider below a worn top that makes it smaller or bigger, by its place after those of [`SHAPE`].
 const TOP_SIZE: usize = SHAPE.len();
+const BRIDGE: &str = "Straight Between Breasts";
 
 static BOOK: Mutex<Option<OutfitBook>> = Mutex::new(None);
 
@@ -1021,6 +1025,11 @@ impl Menu {
             }
             ("reset", Some(Row::Slider(item, TOP_SIZE))) => breast_support::set_top_size(&self.shaped(item)?, None),
             ("reset", Some(Row::Slider(item, k))) => breast_support::set(&self.shaped(item)?, SHAPE[k].0, None),
+            ("step", Some(Row::Bridge(item))) => {
+                let (piece, is) = (self.shaped(item)?, bridged(item)?);
+                breast_support::set_bridge(&piece, Some(!is));
+            }
+            ("reset", Some(Row::Bridge(item))) => breast_support::set_bridge(&self.shaped(item)?, None),
             ("act", Some(Row::HerOwn(item))) => breast_support::clear(item),
             ("layer", Some(Row::Wear(item))) if !self.want.has(item) && !self.list.category_of(item).is_some_and(|c| self.is_outfits(c)) => {
                 self.put_on(item, true, now);
@@ -1699,6 +1708,10 @@ impl Menu {
             }
             if let Some(piece) = self.shaped(item) {
                 out.extend(self.slider_row(item, TOP_SIZE, tab, "Pieces"));
+                if let Some(is) = bridged(item) {
+                    let value = if is { "ON" } else { "OFF" };
+                    out.push(Line::new(Row::Bridge(item), tab, "Pieces", BRIDGE, value.to_owned(), 't', ""));
+                }
                 let value = match (breast_support::preset_of(&piece), breast_support::set_in(&piece)) {
                     (Some((name, true)), _) => name,
                     (_, 0) => "Her body".to_owned(),
@@ -1984,6 +1997,8 @@ enum Row {
     /// The page with the breast sliders of a top, one of them by its place in [`SHAPE`], and the button that lets go of all.
     Shape(u32),
     Slider(u32, usize),
+    /// Whether a top goes straight from one breast to the other.
+    Bridge(u32),
     HerOwn(u32),
     /// On the same page: the list of the presets, and the buttons that save one.
     Preset(u32),
@@ -2009,6 +2024,7 @@ impl Row {
             Self::Style(i) => format!("v{i:08x}"),
             Self::Shape(i) => format!("p{i:08x}"),
             Self::Slider(i, k) => format!("s{i:08x}.{k}"),
+            Self::Bridge(i) => format!("g{i:08x}"),
             Self::HerOwn(i) => format!("h{i:08x}"),
             Self::Preset(i) => format!("b{i:08x}"),
             Self::SavePreset(i) => format!("n{i:08x}"),
@@ -2034,6 +2050,7 @@ impl Row {
                 let (item, k) = rest.split_once('.')?;
                 Self::Slider(u32::from_str_radix(item, 16).ok()?, k.parse().ok().filter(|k| *k <= TOP_SIZE)?)
             }
+            "g" => Self::Bridge(hex()?),
             "h" => Self::HerOwn(hex()?),
             "b" => Self::Preset(hex()?),
             "n" => Self::SavePreset(hex()?),
@@ -2049,6 +2066,13 @@ impl Row {
             _ => return None,
         })
     }
+}
+
+/// Whether the top goes straight between the breasts now: as the player chose, else by the cloth mod's rule. `None` where
+/// it cannot, or without the cloth mod.
+fn bridged(item: u32) -> Option<bool> {
+    let rule = bridge::rule_of(item)?;
+    Some(breast_support::bridge_of(item).unwrap_or(rule))
 }
 
 #[cfg(test)]
@@ -2114,10 +2138,10 @@ mod tests {
 
     #[test]
     fn rows_have_ids_that_come_back() {
-        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Outfit(SLOT), Row::Saved, Row::Bought, Row::Games, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
+        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::Bridge(4), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Outfit(SLOT), Row::Saved, Row::Bought, Row::Games, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
             assert_eq!(Row::from_id(&row.id()), Some(row));
         }
-        assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot"), Row::from_id("s000000c8.13"), Row::from_id("s000000c8")), (None, None, None, None, None, None, None));
+        assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot"), Row::from_id("s000000c8.99"), Row::from_id("s000000c8")), (None, None, None, None, None, None, None));
     }
 
     #[test]
@@ -2202,6 +2226,44 @@ mod tests {
         do_it(m, &format!("reset\t{id}"));
         assert_eq!(size(m), 1.0);
         breast_support::tests::forget(&[200]);
+    }
+
+    #[test]
+    fn a_top_goes_straight_between_the_breasts_or_not() {
+        let _g = alone();
+        let _rule = bridge::tests::only_one();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        breast_support::tests::forget(&[200]);
+        breast_support::tests::support(200, 0.5);
+        do_it(m, &format!("tab\t{}", m.tabs().len() - 1));
+        let row = |m: &Menu| line(m, "g000000c8");
+        bridge::tests::rule(200, None);
+        assert_eq!(row(m), "", "no switch that does nothing");
+        do_it(m, "step\tg000000c8\t1");
+        assert_eq!(breast_support::bridge_of(200), None);
+        // The switch shows what the rule does until the player chooses.
+        bridge::tests::rule(200, Some(true));
+        assert!(row(m).contains("\tPieces\tStraight Between Breasts\tON\tt\t"), "{}", row(m));
+        do_it(m, "step\tg000000c8\t1");
+        assert!(row(m).contains("\tOFF\tt\t") && breast_support::bridge_of(200) == Some(false));
+        bridge::tests::rule(200, Some(false));
+        do_it(m, "step\tg000000c8\t-1");
+        assert!(row(m).contains("\tON\tt\t") && breast_support::bridge_of(200) == Some(true));
+        // It is the top's own: no preset changes it, nor the reset of the breast sliders.
+        do_it(m, "page\tp000000c8");
+        do_it(m, "set\ts000000c8.1\t0.5");
+        do_it(m, "act\tn000000c8\tStraight");
+        do_it(m, "act\th000000c8\t");
+        assert_eq!(breast_support::bridge_of(200), Some(true));
+        breast_support::wear_preset(200, "Straight");
+        assert_eq!(breast_support::bridge_of(200), Some(true));
+        breast_support::wear_preset(201, "Straight");
+        assert_eq!(breast_support::bridge_of(201), None);
+        do_it(m, "reset\tg000000c8");
+        do_it(m, &format!("tab\t{}", m.tabs().len() - 1));
+        assert!(row(m).contains("\tOFF\tt\t") && breast_support::bridge_of(200).is_none(), "by the rule again");
+        breast_support::tests::forget(&[200, 201]);
     }
 
     #[test]

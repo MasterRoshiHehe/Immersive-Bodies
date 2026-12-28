@@ -51,6 +51,7 @@ mod wardrobe_studio;
 mod workout;
 mod game_script;
 mod breast_support;
+mod bridge;
 mod sag_shape;
 mod garment_fixes;
 mod sun_exposure;
@@ -711,7 +712,10 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
 
     let cur_gen = state::generation();
     let dirty = LAST_APPLIED_GEN.swap(cur_gen, Ordering::AcqRel) != cur_gen;
-    let scan_due = now.saturating_sub(LAST_PED_SCAN_MS.load(Ordering::Relaxed)) >= 150;
+    // In a menu a new piece has to look right from its first frame, so that the scan doesn't wait for its turn.
+    let in_menu = cur_in_wardrobe || jiggle::at_once();
+    let scan_due = now.saturating_sub(LAST_PED_SCAN_MS.load(Ordering::Relaxed)) >= 150
+        || (in_menu && (breast_support::changed_clothes() || top_press::is_reading()));
 
     if dirty || scan_due {
         LAST_PED_SCAN_MS.store(now, Ordering::Relaxed);
@@ -818,6 +822,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     .any(|r| Some(r.ped) != player && r.story_slot == Some(pslot))
             });
         let shop_menu_active = rva::is_uiapp_active(rva::SHOP_MENU_APP_HASH);
+        jiggle::show_at_once(shop_menu_active || in_wardrobe);
         if in_wardrobe || (WARDROBE_EXIT_LOCKED.load(Ordering::Acquire) && (shop_menu_active || preview_ped_alive)) {
             LAST_WARDROBE_ACTIVE_MS.store(now, Ordering::Release);
         }
@@ -893,6 +898,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         {
             let mut worn_lists: Vec<(usize, CharacterSlot, bool, Vec<(u32, u32)>)> = Vec::new();
             let mut stand_in = None;
+            let mut shown = Vec::new();
             for row in &live_peds {
                 let is_player = player == Some(row.ped);
                 let is_preview = morphs::is_shop_preview(
@@ -903,11 +909,13 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     if !is_player && stand_in.is_none() {
                         stand_in = Some((slot, report_pieces(&pieces, false)));
                     }
-                    let worn = pieces.into_iter().map(|p| (p.item, p.variant)).collect();
+                    let worn = pieces.iter().map(|p| (p.item, p.variant)).collect();
+                    shown.push((row.ped, pieces));
                     worn_lists.push((row.ped, slot, is_player, worn));
                 }
             }
             garment_fixes::remember_stand_in(stand_in);
+            bridge::tick(now, shown.iter().map(|(ped, worn)| (*ped, worn.as_slice())));
             let fix_peds: Vec<garment_fixes::FixPed<'_>> = worn_lists
                 .iter()
                 .map(|(ped, slot, is_player, worn)| garment_fixes::FixPed { ped: *ped, slot: *slot, is_player: *is_player, worn })
@@ -932,6 +940,12 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         let mut ambient_logged = 0u32;
         // Everyone but herself: copies of her that the game keeps ready may share her skin.
         let people: Vec<usize> = live_peds.iter().filter(|row| row.story_slot != Some(CharacterSlot::Lucia)).map(|row| row.ped).collect();
+        let is_her_stand_in = |row: &LivePedRow| {
+            row.story_slot == Some(CharacterSlot::Lucia)
+                && morphs::is_shop_preview(shop_menu_active, player_slot, player_model, row.story_slot, row.model_key)
+                && player != Some(row.ped)
+        };
+        let has_stand_in = live_peds.iter().any(is_her_stand_in);
         for row in &live_peds {
             let key = (row.ped, row.handle);
             live_keys.push(key);
@@ -976,7 +990,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 reshape |= breast_support::is_new_for(row.ped, &fit);
                 let tight = jiggle::config().top_press * breast_support::tightness(&worn);
                 let tight = if wardrobe_studio::race_menu::is_editing_body() { 0.0 } else { tight };
-                room.press = top_press::tick(row.ped, now, tight, breast_support::size(desired.as_ref()), &people);
+                room.press = top_press::tick(row.ped, now, tight, breast_support::size(desired.as_ref()), &people, !is_player || !has_stand_in);
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 

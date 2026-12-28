@@ -379,8 +379,9 @@ pub const VICKI_NIPPLES: u32 = 0xC4F3_ABEA;
 pub const VICKI_AREOLAS: u32 = 0xB6EB_5CA8;
 
 pub const LUCIA_BODYUPPERS: &[u32] = &[0x492E_EE75, 0x5CA5_6403, 0x6675_A3A8];
-/// The one she wears herself. People in the street wear the other two.
-pub const LUCIA_OWN_BODYUPPER: u32 = 0x6675_A3A8;
+/// People in the street wear any of [`LUCIA_BODYUPPERS`] too, but their list of pieces has none of these: her nipples,
+/// genitals and pubic hair, which were in all of 54 readings of her, clothed or not, and in none of theirs.
+pub const LUCIA_OWN_PIECES: &[u32] = &[0xC4A5_0FF5, 0x5BA5_864B, 0x1058_A252];
 pub const LUCIA_BODYLOWERS: &[u32] = &[0x07D2_7AF3, 0xC692_BC3F, 0x06BE_D6F8, 0xDC18_0DCE];
 
 pub const JASON_BODYUPPERS: &[u32] = &[0x3799_C88D, 0xB9BA_B173, 0x2DFA_D671];

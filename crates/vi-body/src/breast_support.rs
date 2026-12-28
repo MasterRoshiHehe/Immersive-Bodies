@@ -50,7 +50,7 @@ const CLOSED: [u32; 11] = [
 const OPEN: [u32; 7] = [0x1B3E_549C, 0x70D4_BE6A, 0xB82D_0DBA, 0xAC64_1C9A, 0xE06D_30CE, 0x485E_E834, 0x96B7_9275];
 
 /// Whether pieces of this kind go over the chest.
-fn is_over_chest(slot: u32, item: u32) -> bool {
+pub(crate) fn is_over_chest(slot: u32, item: u32) -> bool {
     item == GAME_BRA || FIRM_SLOTS.contains(&slot) || CLOSED.contains(&slot) || OPEN.contains(&slot)
 }
 
@@ -77,7 +77,7 @@ pub(crate) fn size(body: Option<&BodyPreset>) -> f32 {
 }
 
 /// The breast sliders of the body menu, by the names they have in the file.
-pub const SLIDERS: [&str; 12] = [
+pub const SLIDERS: [&str; 15] = [
     "gcbreasts",
     "gcbreastheight",
     "gcbreastspacing",
@@ -90,12 +90,18 @@ pub const SLIDERS: [&str; 12] = [
     BOUNCE,
     SOFTNESS,
     SETTLING,
+    UP_DOWN,
+    BACK_FORTH,
+    LEFT_RIGHT,
 ];
 pub const BONE: &str = "bone";
 pub const SAG: &str = "sag";
 pub const BOUNCE: &str = "bounce";
 pub const SOFTNESS: &str = "softness";
 pub const SETTLING: &str = "settling";
+pub const UP_DOWN: &str = "swing_up_down";
+pub const BACK_FORTH: &str = "swing_back_forth";
+pub const LEFT_RIGHT: &str = "swing_left_right";
 
 type Sliders = BTreeMap<&'static str, f32>;
 
@@ -111,13 +117,25 @@ pub(crate) struct Entry {
     /// How big the piece is on her ([`TOP_SIZE_RANGE`]). It belongs to the piece and not to the shape of the breasts: no
     /// preset has it, and [`clear`] leaves it.
     size: Option<f32>,
+    /// Whether the cloth goes straight from one breast to the other (`bridge`). `None`: as the rule says. The piece's own,
+    /// as its size.
+    bridge: Option<bool>,
     /// `tightness` (`top_press`), which the menu has no slider for, and what this version does not know.
     more: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Entry {
     fn is_empty(&self) -> bool {
-        self.size.is_none() && self.has_no_shape()
+        self.is_same_piece(&Self::default()) && self.has_no_shape()
+    }
+
+    /// What belongs to the piece and not to the shape of the breasts, and nothing else.
+    fn piece(&self) -> Self {
+        Self { size: self.size, bridge: self.bridge, ..Default::default() }
+    }
+
+    fn is_same_piece(&self, other: &Self) -> bool {
+        (self.size, self.bridge) == (other.size, other.bridge)
     }
 
     fn has_no_shape(&self) -> bool {
@@ -139,13 +157,14 @@ impl Entry {
         let Some(o) = v.as_object() else {
             return support(v).map(|x| Self { support: Some(x), ..Default::default() });
         };
-        let is_known = |k: &str| ["support", "size", "set", "preset"].contains(&k) || SLIDERS.contains(&k);
+        let is_known = |k: &str| ["support", "size", "bridge", "set", "preset"].contains(&k) || SLIDERS.contains(&k);
         Some(Self {
             support: o.get("support").and_then(support),
             sliders: SLIDERS.iter().filter_map(|&s| Some((s, number(o.get(s)?)?))).collect(),
             set: o.get("set").and_then(|n| n.as_u64()).map_or(0, |n| n.min(u64::from(u32::MAX / 2)) as u32),
             preset: o.get("preset").and_then(|n| n.as_str()).map(str::to_owned),
             size: o.get("size").and_then(number).map(|x| x.clamp(TOP_SIZE_RANGE.0, TOP_SIZE_RANGE.1)),
+            bridge: o.get("bridge").and_then(|b| b.as_bool()),
             more: o.iter().filter(|(k, _)| !is_known(k)).map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
     }
@@ -154,13 +173,14 @@ impl Entry {
     fn to_json(&self) -> serde_json::Value {
         let number = |x: f32| serde_json::Value::from((f64::from(x) * 1000.0).round() / 1000.0);
         let support = self.support.map(number);
-        if self.sliders.is_empty() && self.more.is_empty() && self.preset.is_none() && self.size.is_none() {
+        if self.sliders.is_empty() && self.more.is_empty() && self.preset.is_none() && self.is_same_piece(&Self::default()) {
             return support.unwrap_or_default();
         }
         let mut all = self.more.clone();
         all.extend(self.sliders.iter().map(|(k, &x)| ((*k).to_owned(), number(x))));
         all.extend(support.map(|x| ("support".to_owned(), x)));
         all.extend(self.size.map(|x| ("size".to_owned(), number(x))));
+        all.extend(self.bridge.map(|b| ("bridge".to_owned(), b.into())));
         all.extend(self.preset.clone().map(|n| ("preset".to_owned(), n.into())));
         all.insert("set".to_owned(), self.set.into());
         all.into()
@@ -186,7 +206,15 @@ impl Fit {
 
     pub(crate) fn motion(&self) -> Motion {
         let at = |key| self.0.get(key).copied();
-        Motion { bounce: at(BOUNCE), softness: at(SOFTNESS), settling: at(SETTLING), sag: at(SAG) }
+        Motion {
+            bounce: at(BOUNCE),
+            softness: at(SOFTNESS),
+            settling: at(SETTLING),
+            sag: at(SAG),
+            up_down: at(UP_DOWN),
+            back_forth: at(BACK_FORTH),
+            left_right: at(LEFT_RIGHT),
+        }
     }
 }
 
@@ -286,13 +314,24 @@ pub(crate) fn top_size_of(piece: &WornPiece) -> f32 {
     with_rt(|rt| entry_in(&rt.items, piece)?.size).unwrap_or(1.0)
 }
 
-/// The piece leaves her breasts as they are, but for what its kind holds up. It keeps its size.
+/// Whether the cloth goes straight between the breasts, `None` for as the rule says (`bridge.rs`).
+pub(crate) fn set_bridge(piece: &WornPiece, to: Option<bool>) {
+    with_rt(|rt| {
+        let entry = entry_in(&rt.items, piece).cloned().unwrap_or_default();
+        rt.put(piece.item, Entry { bridge: to, ..entry });
+    });
+}
+
+pub(crate) fn bridge_of(item: u32) -> Option<bool> {
+    with_rt(|rt| rt.items.iter().filter(|(k, _)| k.0 == item).find_map(|(_, e)| e.bridge))
+}
+
+/// The piece leaves her breasts as they are, but for what its kind holds up. It keeps its size and its bridge.
 pub(crate) fn clear(item: u32) {
     with_rt(|rt| {
         rt.items.retain(|k, e| {
-            let size = e.size;
             if k.0 == item {
-                *e = Entry { size, ..Default::default() };
+                *e = e.piece();
             }
             !e.is_empty()
         });
@@ -368,7 +407,7 @@ pub(crate) fn save_preset(piece: &WornPiece, name: &str, over: bool) -> Result<(
             return Err("There is a preset with this name already.");
         }
         entry.preset = None;
-        all.insert(name.to_owned(), Entry { set: 0, size: None, ..entry.clone() });
+        all.insert(name.to_owned(), Entry { set: 0, size: None, bridge: None, ..entry.clone() });
         keep_presets(all);
         entry.preset = Some(name.to_owned());
         rt.put(piece.item, entry);
@@ -380,8 +419,8 @@ pub(crate) fn save_preset(piece: &WornPiece, name: &str, over: bool) -> Result<(
 pub(crate) fn wear_preset(item: u32, name: &str) {
     with_presets(|rt, all| {
         if let Some(entry) = all.get(name) {
-            let size = rt.items.iter().filter(|(k, _)| k.0 == item).find_map(|(_, e)| e.size);
-            rt.put(item, Entry { preset: Some(name.to_owned()), size, ..entry.clone() });
+            let own = rt.items.iter().find(|(k, _)| k.0 == item).map(|(_, e)| e.piece()).unwrap_or_default();
+            rt.put(item, Entry { preset: Some(name.to_owned()), size: own.size, bridge: own.bridge, ..entry.clone() });
         }
     });
 }
@@ -452,6 +491,38 @@ pub(crate) fn is_new_for(ped: usize, fit: &Fit) -> bool {
             !fit.is_empty()
         }
     })
+}
+
+/// For the game's own rebuilds of the body, at every change of pieces: her body with the sliders and the sag of what she
+/// wears now, or of what she was shown with last where that can't be read. So she never shows another shape first.
+pub(crate) fn shape_as_worn(ped: usize, preset: &mut Option<BodyPreset>) {
+    if crate::wardrobe_studio::race_menu::is_editing_body() {
+        return;
+    }
+    let worn = crate::wardrobe_naked::worn_pieces(ped);
+    if worn.is_empty() {
+        let fit = with_rt(|rt| rt.shown.iter().find(|(p, _)| *p == ped).map(|(_, fit)| fit.clone()));
+        fit.unwrap_or_default().shape(preset);
+        return;
+    }
+    let fit = fit(&worn);
+    fit.shape(preset);
+    let (sag, support) = fit.motion().sag.map_or_else(|| (crate::jiggle::config().sag, support(&worn)), |own| (own, 0.0));
+    crate::sag_shape::set(ped, crate::sag_shape::hold(sag, support));
+}
+
+/// Whether one of the shown people changed clothes since the last call. For the menus, where the next scan is too late.
+pub(crate) fn changed_clothes() -> bool {
+    static LAST: Mutex<Vec<(usize, Vec<(u32, u32)>)>> = Mutex::new(Vec::new());
+    let peds: Vec<usize> = with_rt(|rt| rt.shown.iter().map(|(p, _)| *p).collect());
+    let now: Vec<_> = peds
+        .into_iter()
+        .map(|p| (p, crate::wardrobe_naked::worn_pieces(p).iter().map(|w| (w.item, w.variant)).collect::<Vec<_>>()))
+        .collect();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = *last != now;
+    *last = now;
+    changed
 }
 
 /// Main loop: writes what the menu changed, or reads the file again when it changed (at most every 0.5 s).
@@ -633,6 +704,10 @@ pub(crate) mod tests {
         assert_eq!(shaped(&[tee, vest]), (1.5, 1.0, 1.0));
         assert_eq!(shaped(&[bra, tee]), (0.5, 1.0, 1.2), "the one changed last");
         assert_eq!(fit_in(&items, &[bra, tee]).motion(), Motion { bounce: Some(0.1), sag: Some(-1.0), ..Default::default() });
+        let swings = parse(r#"{"items": {"0x10": {"swing_up_down": 2, "swing_back_forth": 0, "set": 1}}}"#).unwrap();
+        assert_eq!(parse(&write(&swings)).unwrap(), swings);
+        let own = Motion { up_down: Some(2.0), back_forth: Some(0.0), ..Default::default() };
+        assert_eq!(fit_in(&swings, &[tee]).motion(), own, "left/right follows her body");
         let mut none = None;
         fit_in(&items, &[vest]).shape(&mut none);
         assert!(none.is_none(), "the game's own body stays the game's");
@@ -671,6 +746,9 @@ pub(crate) mod tests {
         assert!(e.is_same(&Entry { set: 9, preset: None, size: Some(0.8), ..e.clone() }));
         let small = Entry::from_json(&serde_json::json!({"size": 0.1})).unwrap();
         assert_eq!((small.size, small.is_empty(), small.has_no_shape()), (Some(0.5), false, true));
+        let along = Entry::from_json(&serde_json::json!({"bridge": false})).unwrap();
+        assert_eq!((along.bridge, along.is_empty(), along.has_no_shape()), (Some(false), false, true));
+        assert_eq!(Entry::from_json(&along.to_json()), Some(along));
         assert_eq!(Entry::from_json(&small.to_json()).unwrap(), small);
 
         let root = std::env::temp_dir().join(format!("vi_breast_presets_{}", std::process::id()));
@@ -691,6 +769,13 @@ pub(crate) mod tests {
         assert!(!is_new_for(0xD1, &Fit::default()));
         assert!(is_new_for(0xD1, &fit(1.0)));
         assert!(!is_new_for(0xD1, &fit(1.0)));
+        // The game builds the body again: it gets the sliders she is shown with, not only her body's.
+        let mut body = Some(BodyPreset::stock("Body", BodyGender::Female));
+        shape_as_worn(0xD1, &mut body);
+        assert_eq!(body.as_ref().unwrap().get_morph("gcbreasts"), 1.0);
         assert!(is_new_for(0xD1, &Fit::default()));
+        let mut body = None;
+        shape_as_worn(0xD1, &mut body);
+        assert!(body.is_none());
     }
 }

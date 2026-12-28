@@ -3913,6 +3913,11 @@ pub struct BodyPhysicsConfig {
     pub sag: f32,
     /// How much worn tops shape the breasts: 0 off, 1 as they are, 2 twice as tight.
     pub top_press: f32,
+    /// How far the breasts swing up and down, back and forth, and left and right ([`Self::SWING_RANGE`], 1 = the
+    /// spring as it is; 2 = twice as far and slower that way, 0 = held nearly still that way).
+    pub swing_up_down: f32,
+    pub swing_back_forth: f32,
+    pub swing_left_right: f32,
 }
 
 impl Default for BodyPhysicsConfig {
@@ -3932,6 +3937,9 @@ impl Default for BodyPhysicsConfig {
             hand_grip: 0.35,
             sag: 0.1,
             top_press: 1.0,
+            swing_up_down: 1.0,
+            swing_back_forth: 1.0,
+            swing_left_right: 1.0,
         }
     }
 }
@@ -3939,6 +3947,8 @@ impl Default for BodyPhysicsConfig {
 impl BodyPhysicsConfig {
     /// From firm as implants, over the game's own shape at 0, to extremely saggy.
     pub const SAG_RANGE: (f32, f32) = (-1.0, 2.0);
+    /// Of each swing range.
+    pub const SWING_RANGE: (f32, f32) = (0.0, 3.0);
     /// 2: the sag is what shows. Before, the game's bra that she always has on below held 0.8 of it up.
     const VERSION: u32 = 2;
     const SHOWN_BEFORE_2: f32 = 0.2;
@@ -3969,6 +3979,9 @@ impl BodyPhysicsConfig {
             hand_grip: fix(self.hand_grip, 0.0, 1.0, d.hand_grip),
             sag: if self.schema_version < Self::VERSION && sag > 0.0 { sag * Self::SHOWN_BEFORE_2 } else { sag },
             top_press: fix(self.top_press, 0.0, 2.0, d.top_press),
+            swing_up_down: fix(self.swing_up_down, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
+            swing_back_forth: fix(self.swing_back_forth, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
+            swing_left_right: fix(self.swing_left_right, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
         }
     }
 }

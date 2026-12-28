@@ -35,8 +35,9 @@ const LOOK_MS: u64 = 200;
 const LEVEL: usize = 0x50;
 const REACH: usize = 0x400;
 /// An outfit is read once it has been the same for this long, and again later: its meshes may still be loading.
-const STEADY_MS: u64 = 400;
-const AGAIN_MS: [u64; 2] = [2_500, 8_000];
+/// In a menu it is read at once.
+const PLAY_MS: [u64; 3] = [400, 2_500, 8_000];
+const MENU_MS: [u64; 6] = [0, 120, 400, 1_200, 3_000, 8_000];
 
 type Piece = [u64; PIECE_WORDS];
 
@@ -166,8 +167,8 @@ struct Found {
     skin: Vec<u64>,
     /// The meshes of hers alone, with what lies over each of their places.
     own: Vec<(Arc<skin::Level>, Vec<Cell>)>,
-    /// Others who show the same skin.
-    others: Vec<usize>,
+    /// How many others show the same skin: none should, but her shape does not wait for them.
+    others: usize,
     took_ms: f32,
 }
 
@@ -207,9 +208,9 @@ fn find(pieces: &[Piece], before: Option<&Found>, hers: &[usize], people: &[usiz
     out
 }
 
-/// Which of these people show the same skin mesh as she does.
-fn others_with(skin: &[u64], hers: &[usize], people: &[usize]) -> Vec<usize> {
-    people.iter().copied().filter(|p| !hers.contains(p) && pieces(*p).iter().flatten().any(|w| *w != 0 && skin.contains(w))).collect()
+/// How many of these people show the same skin mesh as she does.
+fn others_with(skin: &[u64], hers: &[usize], people: &[usize]) -> usize {
+    people.iter().filter(|p| !hers.contains(p) && pieces(**p).iter().flatten().any(|w| *w != 0 && skin.contains(w))).count()
 }
 
 #[derive(Default)]
@@ -229,6 +230,11 @@ struct Watch {
     seen: u64,
 }
 
+/// An outfit is being read: a menu asks again in the next frame.
+pub(crate) fn is_reading() -> bool {
+    WATCH.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| w.job.is_some())
+}
+
 /// Her and her stand-in in the wardrobe.
 static WATCH: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
 const WATCHES: usize = 3;
@@ -236,8 +242,9 @@ const WATCHES: usize = 3;
 const GONE_MS: u64 = 5_000;
 
 /// On the script thread, every scan: what her top does to the breast bones now. `tight` as in [`Field::solve`], `size`
-/// of the breasts with her sliders, `people` everyone around for the log.
-pub(crate) fn tick(ped: usize, now: u64, tight: f32, size: f32, people: &[usize]) -> Press {
+/// of the breasts with her sliders, `people` everyone around for the log. She and her stand-in in the wardrobe share one
+/// skin: it follows the one who is `seen`.
+pub(crate) fn tick(ped: usize, now: u64, tight: f32, size: f32, people: &[usize], seen: bool) -> Press {
     let mut all = WATCH.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|w| w.ped == ped || now.saturating_sub(w.seen) < GONE_MS);
     if !all.iter().any(|w| w.ped == ped) {
@@ -250,16 +257,16 @@ pub(crate) fn tick(ped: usize, now: u64, tight: f32, size: f32, people: &[usize]
     let Some(w) = all.iter_mut().find(|w| w.ped == ped) else { return Press::default() };
     w.seen = now;
     let mut read = false;
-    if now.saturating_sub(w.looked) >= LOOK_MS {
+    if now.saturating_sub(w.looked) >= LOOK_MS || crate::jiggle::at_once() {
         w.looked = now;
         read = w.step(now, pieces(ped), &hers, people);
-        // Her stand-in left: the skin follows her own outfit again.
-        read |= w.found.is_some() && skin::whose().is_some_and(|p| !hers.contains(&p));
     }
+    // Her stand-in came or left: the skin follows the other one's outfit now.
+    read |= seen && w.found.is_some() && skin::whose().is_some_and(|p| p != ped);
     let of = w.of;
     let press = w.press(tight, size);
-    if let Some(f) = w.found.as_ref().filter(|_| read || of != w.of) {
-        let field = w.field.as_ref().filter(|_| f.others.is_empty());
+    if let Some(f) = w.found.as_ref().filter(|_| seen && (read || of != w.of)) {
+        let field = w.field.as_ref();
         if read {
             skin::wear(ped, &w.worn, f.own.clone(), field, now);
         } else {
@@ -294,14 +301,9 @@ impl Watch {
                             found.cells.map_or(0, |c| c.iter().flatten().filter(|c| c.height.is_some()).count()),
                             found.took_ms,
                             found.own.len(),
-                            found.others.len(),
+                            found.others,
                             people.len(),
                         );
-                        if let Some(&other) = found.others.first() {
-                            let worn = crate::wardrobe_naked::worn_pieces(other);
-                            let trunks: Vec<_> = worn.iter().filter(|p| rva::LUCIA_BODYUPPERS.contains(&p.item)).map(|p| format!("{:08x}", p.item)).collect();
-                            tracing::warn!("vi_body [top press]: her skin stays as it is, someone else shows it too: body {trunks:?}, {} things worn", worn.len());
-                        }
                     }
                     let same = self.found.as_ref().is_some_and(|f| f.cells == found.cells);
                     if !same {
@@ -314,11 +316,8 @@ impl Watch {
                 Err(mpsc::TryRecvError::Disconnected) => self.job = None,
             }
         }
-        let due = match self.reads {
-            0 => STEADY_MS,
-            n if n <= AGAIN_MS.len() => AGAIN_MS[n - 1],
-            _ => return read,
-        };
+        let due: &[u64] = if crate::jiggle::at_once() { &MENU_MS } else { &PLAY_MS };
+        let Some(&due) = due.get(self.reads) else { return read };
         if now.saturating_sub(self.since) >= due {
             self.reads += 1;
             let (tx, rx) = mpsc::channel();
@@ -531,11 +530,11 @@ mod tests {
         assert!(w.job.is_none() && w.found.is_none(), "not while she changes");
         run(&mut w, 1_300, 1_500);
         let found = w.found.clone().expect("read");
-        assert_eq!((found.tops, found.unread, found.others), (1, 0, vec![other]));
+        assert_eq!((found.tops, found.unread, found.others), (1, 0, 1));
         assert_ne!(w.press(1.0, 1.8), Press::default());
         assert_eq!(w.press(0.0, 1.8), Press::default(), "switched off");
         run(&mut w, 2_800, 12_000);
-        assert_eq!(w.reads, 1 + AGAIN_MS.len(), "then it rests");
+        assert_eq!(w.reads, PLAY_MS.len(), "then it rests");
         m.wear(her, &[skin]);
         run(&mut w, 20_000, 1_500);
         assert_eq!((w.press(1.0, 1.8), w.found.as_ref().unwrap().tops), (Press::default(), 0), "taken off");
@@ -554,7 +553,7 @@ mod tests {
             let t = std::time::Instant::now();
             for _ in 0..n {
                 now += 10;
-                tick(her, now, 1.0, 1.8, &[her]);
+                tick(her, now, 1.0, 1.8, &[her], true);
             }
             t.elapsed().as_secs_f64() * 1e6 / n as f64
         };

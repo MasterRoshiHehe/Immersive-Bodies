@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::shape::{self, Cell, Field, Held, V};
+use super::shape::{self, Cell, Field, Held, V, ease, rolls};
 use super::{DRAWABLES, HEADER, Piece, REACH};
 use crate::cloth_marks::pointer;
 use crate::face_mesh::{self, QUIET_MS, Renderer, plain, read_words, switch_busy, write_words};
@@ -35,6 +35,17 @@ const CHECK_MS: u64 = 1_000;
 const RETRY_MS: u64 = 2_000;
 /// The renderer draws from its own copy, which for a mesh that was just loaded can be made after ours was shown.
 const AGAIN_MS: [u64; 3] = [1_000, 3_000, 8_000];
+/// A point slides to the edge of the cloth when it is within this share of the line it is on, for tops from about this
+/// tight on.
+const SLIDE: f32 = 0.75;
+const SLIDE_FROM: f32 = 0.5;
+/// The roll beside the cloth leans over it by this share of its height, within this way of the edge.
+const LEAN: f32 = 0.15;
+const LEANS: f32 = 0.040;
+/// This much of the roll is not there where the skin faces sideways.
+const AT_THE_SIDE: f32 = 0.7;
+/// How far the bulge is evened out.
+const EVEN: f32 = 0.020;
 /// Points of one breast area in one mesh.
 const MOST: usize = 8_192;
 
@@ -157,6 +168,10 @@ pub struct Level {
     faces: Vec<[u32; 3]>,
     fixed: Vec<V>,
     neighbours: Vec<Vec<u32>>,
+    /// Rounds of evening out that reach [`EVEN`] in this mesh, and the way out of each place, evened out alike: a bulge
+    /// of some centimetres would make a wrinkle of every bump of the skin.
+    rounds: usize,
+    out: Vec<V>,
 }
 
 impl Level {
@@ -244,6 +259,16 @@ impl Level {
                 }
             }
         }
+        let lines = || neighbours.iter().enumerate().flat_map(|(i, n)| n.iter().map(move |&k| (i, k as usize)));
+        let long: f32 = lines().map(|(i, k)| { let l = sub(places[i].0, places[k].0); dot(l, l).sqrt() }).sum::<f32>() / lines().count().max(1) as f32;
+        let rounds = ((EVEN / long.max(1e-3)).powi(2) as usize).clamp(2, 60);
+        let mut out: Vec<V> = places.iter().map(|p| p.1).collect();
+        for _ in 0..rounds {
+            let old = out.clone();
+            for (o, near) in out.iter_mut().zip(&neighbours) {
+                *o = unit(near.iter().fold(*o, |a, &k| std::array::from_fn(|c| a[c] + old[k as usize][c])));
+            }
+        }
         let mine: Vec<usize> = (0..count).filter(|&i| (number[of[i] as usize] as usize) < moving).collect();
         let (first, last) = (*mine.first()?, *mine.last()?);
         if first < MARK.len() || mine.len() > MOST {
@@ -270,39 +295,87 @@ impl Level {
             faces,
             fixed,
             neighbours,
+            rounds,
+            out,
         })
     }
 
-    /// How far each place goes for this field.
-    fn ways(&self, field: &Field, cells: &[Cell]) -> Vec<f32> {
-        let mut way: Vec<f32> = self.held.iter().zip(cells).map(|(h, c)| field.at(*h, *c)).collect();
-        // Evens it out, but never across the edge of the cloth.
-        for _ in 0..2 {
-            let old = way.clone();
-            for (i, near) in self.neighbours.iter().enumerate() {
-                let covered = |k: usize| cells[k].height.is_some();
-                let (sum, n) = near.iter().map(|&k| k as usize).filter(|&k| covered(k) == covered(i)).fold((0.0, 0.0), |a, k| (a.0 + old[k], a.1 + 1.0));
-                if n > 0.0 {
-                    way[i] = (old[i] + sum / n) * 0.5;
+    /// Which way each place goes for this field.
+    fn ways(&self, field: &Field, cells: &[Cell]) -> Vec<V> {
+        let covered = |k: usize| cells[k].height.is_some();
+        let hold: Vec<f32> = self.held.iter().map(|h| h.gives.max(h.swells).min(0.25) * 4.0).collect();
+        // The edge of the cloth runs between the points of the mesh, and skin that dips in and comes up again there would
+        // be torn along its triangles. So of the two ends of each line under the edge, the nearer one slides along the
+        // skin to lie on the edge.
+        let mut on_edge = vec![false; cells.len()];
+        for (i, near) in self.neighbours.iter().enumerate() {
+            for &k in near.iter().filter(|&&k| covered(k as usize) != covered(i)) {
+                let k = k as usize;
+                let line = sub(self.places[i].0, self.places[k].0);
+                on_edge[i] |= cells[i].edge <= cells[k].edge && cells[i].edge < SLIDE * dot(line, line).sqrt();
+            }
+        }
+        let much = ease(field.tight() / SLIDE_FROM);
+        let mut slide: Vec<V> = (0..cells.len()).map(|i| if on_edge[i] { cells[i].to.map(|v| v * hold[i] * much) } else { [0.0; 3] }).collect();
+        // The points around them make room.
+        for _ in 0..3 {
+            let old = slide.clone();
+            for (i, near) in self.neighbours.iter().enumerate().filter(|(i, n)| !on_edge[*i] && !n.is_empty()) {
+                let sum = near.iter().fold([0.0; 3], |a: V, &k| std::array::from_fn(|c| a[c] + old[k as usize][c]));
+                slide[i] = sum.map(|v| v / near.len() as f32 * hold[i]);
+            }
+        }
+
+        let cell = |i: usize| if on_edge[i] { Cell { height: None, edge: 0.0, ..cells[i] } } else { cells[i] };
+        // Evens it out over about the same way in every mesh, but never across the edge of the cloth.
+        let even = |of: &mut Vec<f32>, rounds: usize, edge_too: bool| {
+            for _ in 0..rounds {
+                let old = of.clone();
+                for (i, near) in self.neighbours.iter().enumerate().filter(|(i, _)| edge_too || !on_edge[*i]) {
+                    let same = |k: usize| on_edge[k] || (covered(k) == covered(i) && !on_edge[i]) || (on_edge[i] && !covered(k));
+                    let (sum, n) = near.iter().map(|&k| k as usize).filter(|&k| same(k)).fold((0.0, 0.0), |a, k| (a.0 + old[k], a.1 + 1.0));
+                    if n > 0.0 {
+                        of[i] = (old[i] + sum / n) * 0.5;
+                    }
                 }
+            }
+        };
+        let mut way: Vec<f32> = (0..cells.len()).map(|i| field.level(self.held[i], cell(i))).collect();
+        even(&mut way, self.rounds, false);
+        // Only the height of the roll is evened out that far: its own round shape stays.
+        let mut roll: Vec<f32> = (0..cells.len()).map(|i| if covered(i) && !on_edge[i] { 0.0 } else { field.roll(self.held[i], cell(i)) * front(self.out[i]) }).collect();
+        even(&mut roll, self.rounds, true);
+        let mut over: Vec<V> = vec![[0.0; 3]; cells.len()];
+        for i in (0..cells.len()).filter(|&i| !covered(i) && !on_edge[i]) {
+            let (edge, up) = (cells[i].edge, roll[i] * rolls(cells[i].edge));
+            way[i] += up;
+            // It leans over the edge, the most where it is steep.
+            over[i] = cells[i].to.map(|v| v / edge.max(1e-4) * up * LEAN * (1.0 - ease(edge / LEANS)));
+        }
+        even(&mut way, self.rounds / 4, false);
+        // The way sideways too, or the lip over the edge folds.
+        for _ in 0..self.rounds / 4 {
+            let old = over.clone();
+            for (i, near) in self.neighbours.iter().enumerate().filter(|(i, n)| !covered(*i) && !on_edge[*i] && !n.is_empty()) {
+                let sum = near.iter().fold([0.0; 3], |a: V, &k| std::array::from_fn(|c| a[c] + old[k as usize][c]));
+                over[i] = std::array::from_fn(|c| (old[i][c] + sum[c] / near.len() as f32) * 0.5);
             }
         }
         // And it fades out where the skin has nothing to give.
-        way.iter_mut().zip(&self.held).for_each(|(w, h)| *w *= h.gives.max(h.swells).min(0.25) * 4.0);
-        way
+        (0..cells.len()).map(|i| std::array::from_fn(|k| slide[i][k] + (over[i][k] + self.out[i][k] * way[i]) * hold[i])).collect()
     }
 
     /// The words of the moving part when every place has gone its way.
-    fn shaped(&self, way: &[f32]) -> Words {
+    fn shaped(&self, way: &[V]) -> Words {
         let mut out = Words {
             points: self.own.clone(),
             normals: self.normals.own.clone(),
             tangents: self.tangents.as_ref().map(|t| t.own.clone()),
         };
-        if way.iter().all(|w| *w == 0.0) {
+        if way.iter().all(|w| *w == [0.0; 3]) {
             return out;
         }
-        let moved: Vec<V> = self.places.iter().zip(way).map(|((p, n), w)| std::array::from_fn(|k| p[k] + n[k] * w)).collect();
+        let moved: Vec<V> = self.places.iter().zip(way).map(|((p, _), w)| std::array::from_fn(|k| p[k] + w[k])).collect();
         let place = |i: u32| moved.get(i as usize).or_else(|| self.fixed.get(i as usize - moved.len())).copied().unwrap_or_default();
         let mut facing = vec![[0.0f32; 3]; self.places.len()];
         let mut before = facing.clone();
@@ -318,11 +391,10 @@ impl Level {
         }
         for (i, spots) in self.spots.iter().enumerate() {
             let turn = sub(unit(facing[i]), unit(before[i]));
-            let go = self.places[i].1.map(|v| v * way[i]);
             for &s in spots {
                 let s = s as usize;
-                if way[i] != 0.0 {
-                    out.points[s] = self.packing.moved(self.own[s], go);
+                if way[i] != [0.0; 3] {
+                    out.points[s] = self.packing.moved(self.own[s], way[i]);
                 }
                 if turn.iter().any(|v| v.abs() > 1e-4) {
                     let old = normal(self.normals.own[s]);
@@ -430,9 +502,9 @@ fn geometries(at: usize) -> Option<Vec<(usize, usize)>> {
 struct Shown {
     level: Arc<Level>,
     cells: Vec<Cell>,
-    from: Vec<f32>,
-    now: Vec<f32>,
-    goal: Vec<f32>,
+    from: Vec<V>,
+    now: Vec<V>,
+    goal: Vec<V>,
     /// The points as left in memory.
     left: Vec<u64>,
     started: u64,
@@ -446,9 +518,9 @@ impl Shown {
     fn aim(&mut self, field: Option<&Field>, now: u64) {
         let goal = match field {
             Some(f) if self.cells.len() == self.level.places.len() => self.level.ways(f, &self.cells),
-            _ => vec![0.0; self.level.places.len()],
+            _ => vec![[0.0; 3]; self.level.places.len()],
         };
-        if goal.iter().zip(&self.goal).any(|(a, b)| (a - b).abs() > 2e-5) {
+        if goal.iter().zip(&self.goal).any(|(a, b)| sub(*a, *b).iter().any(|d| d.abs() > 2e-5)) {
             self.from.clone_from(&self.now);
             (self.goal, self.started, self.moving) = (goal, now, true);
         }
@@ -514,6 +586,11 @@ pub fn tick(now: u64) {
     }
 }
 
+/// There is less to press out at the side of a breast than in front: 1 where the skin faces forward, less to the side.
+fn front(out: V) -> f32 {
+    1.0 - AT_THE_SIDE * ease((out[0].abs() - 0.3) / 0.45)
+}
+
 impl State {
     fn wear(&mut self, ped: usize, worn: &[Piece], found: Vec<(Arc<Level>, Vec<Cell>)>, field: Option<&Field>, now: u64) {
         (self.ped, self.worn) = (ped, worn.to_vec());
@@ -534,7 +611,7 @@ impl State {
                 level.places.len(),
                 if level.middle { ", the middle one" } else { "" },
             );
-            let still = vec![0.0; level.places.len()];
+            let still = vec![[0.0; 3]; level.places.len()];
             let left = level.own.clone();
             self.shown.push(Shown {
                 level, cells, from: still.clone(), now: still.clone(), goal: still, left, started: now, moving: false, unseen: false, again: AGAIN_MS.len(),
@@ -570,9 +647,10 @@ impl State {
                     done = false;
                     continue;
                 }
-                let x = (since as f32 / EASE_MS).clamp(0.0, 1.0);
+                let took = if crate::jiggle::at_once() { 0.0 } else { EASE_MS };
+                let x = if since as f32 >= took { 1.0 } else { since as f32 / took };
                 let x = x * x * (3.0 - 2.0 * x);
-                m.now = m.from.iter().zip(&m.goal).map(|(a, b)| a + (b - a) * x).collect();
+                m.now = m.from.iter().zip(&m.goal).map(|(a, b)| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * x)).collect();
                 let words = m.level.shaped(&m.now);
                 if m.level.middle {
                     publish(self.ped, &m.level, &m.now, || m.level.write(&words));
@@ -580,7 +658,7 @@ impl State {
                     m.level.write(&words);
                 }
                 m.left = words.points;
-                (m.moving, m.unseen, m.again) = (since < EASE_MS as u64, true, 0);
+                (m.moving, m.unseen, m.again) = (x < 1.0, true, 0);
                 wrote = true;
                 done &= !m.moving;
             } else if AGAIN_MS.get(m.again).is_some_and(|t| since >= *t) {
@@ -596,7 +674,9 @@ impl State {
             self.cost_us = self.cost_us.max(start.elapsed().as_secs_f32() * 1e6);
             self.told = false;
         } else if done && !std::mem::replace(&mut self.told, true) {
-            let most = |f: fn(f32, f32) -> f32| self.shown.iter().flat_map(|m| &m.now).fold(0.0, |a, w| f(a, *w)) * 1e3;
+            let most = |f: fn(f32, f32) -> f32| {
+                self.shown.iter().flat_map(|m| m.now.iter().zip(&m.level.places)).fold(0.0, |a, (w, p)| f(a, dot(*w, p.1))) * 1e3
+            };
             tracing::info!(
                 "vi_body [top press]: {} meshes of her own body reshaped, {:.1} mm in to {:.1} mm out in the mesh, at most {:.0} us at once",
                 self.shown.len(),
@@ -640,8 +720,8 @@ impl State {
                 if m.level.middle {
                     withdraw(m.level.points);
                 }
-                let still = vec![0.0; m.level.places.len()];
-                (m.from, m.now, m.left, m.started, m.moving) = (still.clone(), still, words, now, m.goal.iter().any(|g| *g != 0.0));
+                let still = vec![[0.0; 3]; m.level.places.len()];
+                (m.from, m.now, m.left, m.started, m.moving) = (still.clone(), still, words, now, m.goal.iter().any(|g| *g != [0.0; 3]));
                 return true;
             }
             tracing::warn!("vi_body [top press]: something else changed a body mesh of hers, it is left alone");
@@ -697,15 +777,15 @@ fn turn(change: impl FnOnce()) {
 }
 
 /// Writes the mesh and says what is in it, as one step for a reader.
-fn publish(person: usize, level: &Level, way: &[f32], write: impl FnOnce() -> bool) {
+fn publish(person: usize, level: &Level, way: &[V], write: impl FnOnce() -> bool) {
     static LIST: OnceLock<usize> = OnceLock::new();
     let list = *LIST.get_or_init(|| Box::leak(vec![Pressed::default(); MOST].into_boxed_slice()).as_mut_ptr() as usize);
     turn(|| {
         write();
         let mut used = 0;
-        for ((spots, (_, n)), w) in level.spots.iter().zip(&level.places).zip(way).filter(|(_, w)| **w != 0.0) {
+        for (spots, w) in level.spots.iter().zip(way).filter(|(_, w)| **w != [0.0; 3]) {
             for s in spots {
-                let p = Pressed { point: (level.first + *s as usize) as u32, way: n.map(|v| v * w) };
+                let p = Pressed { point: (level.first + *s as usize) as u32, way: *w };
                 unsafe { (list as *mut Pressed).add(used).write_volatile(p) };
                 used += 1;
             }
@@ -788,7 +868,8 @@ mod tests {
         for top in tops.split(';') {
             let Some(cloth) = shape::look(&garment(&std::fs::read(top).unwrap())).1 else { println!("{top}: not over the breasts"); continue };
             let tight = std::env::var("TOP_PRESS_TIGHT").ok().and_then(|t| t.parse().ok()).unwrap_or(1.0);
-            let mut field = Field::solve(&cloth.cells, tight, 2.1);
+            let size = std::env::var("TOP_PRESS_SIZE").ok().and_then(|t| t.parse().ok()).unwrap_or(2.1);
+            let mut field = Field::solve(&cloth.cells, tight, size);
             let (start, cloth) = (std::time::Instant::now(), [cloth]);
             field.swell(&shape::cells_at(&cloth, shape::patch()));
             let levels = levels(&[own], &[]);
@@ -802,11 +883,11 @@ mod tests {
                 let t = std::time::Instant::now();
                 let words = l.shaped(&way);
                 let took = t.elapsed();
-                let (deep, out) = way.iter().fold((0.0f32, 0.0f32), |a, w| (a.0.min(*w), a.1.max(*w)));
-                assert!(way.iter().all(|w| w.is_finite()) && deep >= -0.013 && out <= 0.035, "{deep} {out}");
+                let (deep, out) = way.iter().zip(&l.places).map(|(w, p)| dot(*w, p.1)).fold((0.0f32, 0.0f32), |a, w| (a.0.min(w), a.1.max(w)));
+                assert!(way.iter().flatten().all(|w| w.is_finite()) && deep >= -0.025 && out <= 0.055, "{deep} {out}");
                 // What is in the words is what was asked for, and no normal turns over.
                 let dir = |w: &Words, i: usize| normal(w.normals[i]);
-                let same = l.shaped(&vec![0.0; way.len()]);
+                let same = l.shaped(&vec![[0.0; 3]; way.len()]);
                 assert!(same.points == l.own && same.normals == l.normals.own);
                 let mut most = 0.0f32;
                 for (i, spots) in l.spots.iter().enumerate() {
@@ -815,17 +896,17 @@ mod tests {
                         assert_eq!(words.points[s], words.points[spots[0] as usize], "no crack in the skin");
                         most = most.max(dot(dir(&words, s), dir(&same, s)).clamp(-1.0, 1.0).acos().to_degrees());
                     }
-                    assert!(way[i] == 0.0 || l.held[i].gives.max(l.held[i].swells) > 0.0);
+                    assert!(way[i] == [0.0; 3] || l.held[i].gives.max(l.held[i].swells) > 0.0);
                 }
                 // Neck and waist stay exactly as they are.
                 assert!(l.places.iter().all(|(p, _)| (0.12..0.40).contains(&p[2])), "only the breasts");
-                line += &format!(" | {}: {} places {:.1}..{:.1} mm, turn {most:.0} deg, {:.0} us", l.count, way.len(), deep * 2.1e3, out * 2.1e3, took.as_secs_f64() * 1e6);
+                line += &format!(" | {}: {} places {:.1}..{:.1} mm, turn {most:.0} deg, {:.0} us", l.count, way.len(), deep * 1e3, out * 1e3, took.as_secs_f64() * 1e6);
             }
             println!("{} read {:.1} ms{line}", top.rsplit('/').next().unwrap(), read.as_secs_f64() * 1e3);
             if let Ok(to) = std::env::var("TOP_PRESS_OUT") {
-                let l = &levels.iter().find(|l| l.count == 10440).unwrap_or(&levels[0]);
+                let l = &levels.iter().max_by_key(|l| l.count).unwrap();
                 let way = l.ways(&field, &shape::cells_at(&cloth, &l.places));
-                let text: String = l.places.iter().zip(&way).map(|((p, n), w)| format!("{} {} {} {} {} {} {w}\n", p[0], p[1], p[2], n[0], n[1], n[2])).collect();
+                let text: String = l.places.iter().zip(&way).map(|((p, n), w)| format!("{} {} {} {} {} {} {} {} {}\n", p[0], p[1], p[2], n[0], n[1], n[2], w[0], w[1], w[2])).collect();
                 let faces: String = l.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < l.places.len())).map(|f| format!("f {} {} {}\n", f[0], f[1], f[2])).collect();
                 std::fs::write(format!("{to}/{}.txt", top.rsplit('/').next().unwrap()), text + &faces).unwrap();
             }

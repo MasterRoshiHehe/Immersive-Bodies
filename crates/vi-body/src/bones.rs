@@ -384,6 +384,8 @@ static ORIG_POSE_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SKEL_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static HAS_ACTIVE_BONES: AtomicBool = AtomicBool::new(false);
 static TRACKED: Mutex<Vec<TrackedSkel>> = Mutex::new(Vec::new());
+/// The skeletons of `TRACKED`, so that everybody else's pose never touches the lock.
+static TRACKED_AT: [AtomicUsize; MAX_TRACKED_SKELS] = [const { AtomicUsize::new(0) }; MAX_TRACKED_SKELS];
 
 /// How far the clothes follow the breast bones, as breast bone scale past 100%. Smaller breast bones leave the clothes
 /// where they are, and so does "clothes follow the body" switched off.
@@ -641,7 +643,11 @@ pub fn refresh_tracked_skeletons(
         });
     }
     let any = !next.is_empty();
-    if let Ok(mut g) = TRACKED.lock() {
+    {
+        let mut g = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, at) in TRACKED_AT.iter().enumerate() {
+            at.store(next.get(i).map_or(0, |t| t.skel), Ordering::Release);
+        }
         *g = next;
     }
     HAS_ACTIVE_BONES.store(any, Ordering::Release);
@@ -1291,7 +1297,12 @@ fn find_tracked(skel: usize) -> Option<TrackedSkel> {
     if !HAS_ACTIVE_BONES.load(Ordering::Acquire) || !state::is_enabled() {
         return None;
     }
-    let g = TRACKED.try_lock().ok()?;
+    if skel == 0 || !TRACKED_AT.iter().any(|at| at.load(Ordering::Acquire) == skel) {
+        return None;
+    }
+    // Wait for the lock, it is held for a copy only. Giving up when it was taken left a pose without her sizes: on
+    // several threads at once her breasts were smaller for a frame now and then.
+    let g = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
     g.iter().find(|t| t.skel == skel).copied()
 }
 

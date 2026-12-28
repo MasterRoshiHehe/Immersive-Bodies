@@ -51,9 +51,11 @@ pub struct Cell {
     pub edge: f32,
     /// How high the cloth stands over the skin at that edge.
     pub rim: f32,
+    /// From here to that edge. Nothing where there is none.
+    pub to: V,
 }
 
-const FREE: Cell = Cell { height: None, edge: f32::MAX, rim: 0.0 };
+const FREE: Cell = Cell { height: None, edge: f32::MAX, rim: 0.0, to: [0.0; 3] };
 pub type Cells = [[Cell; N]; 2];
 
 /// What a mesh is to the breasts.
@@ -176,9 +178,9 @@ impl Grid {
 /// A garment that lies over the breasts, kept so that any place on the skin can be compared with it later.
 pub struct Cloth {
     grid: Grid,
-    /// Places on the skin with cloth over them and how high it is, and places without.
-    under: Vec<(V, f32)>,
-    bare: Vec<V>,
+    /// Places on the skin with cloth over them and places without, each with the way it faces.
+    under: Vec<(V, V)>,
+    bare: Vec<(V, V)>,
     pub cells: Cells,
 }
 
@@ -186,12 +188,22 @@ impl Cloth {
     /// The garment over a place on the skin that faces `n`.
     fn cell(&self, p: V, n: V) -> Cell {
         let height = self.grid.lowest(p, n);
-        let (way, rim) = if let Some(h) = height {
-            (self.bare.iter().map(|q| len(sub(*q, p))).fold(f32::MAX, f32::min), h)
-        } else {
-            self.under.iter().map(|(q, h)| (len(sub(*q, p)), *h)).fold((f32::MAX, 0.0), |a, b| if b.0 < a.0 { b } else { a })
-        };
-        Cell { height, edge: if way < f32::MAX { (way - STEP * 0.5).max(0.0) } else { way }, rim }
+        let others = if height.is_some() { &self.bare } else { &self.under };
+        let near = others.iter().map(|q| (len(sub(q.0, p)), q)).fold(None, |a: Option<(f32, &(V, V))>, b| a.filter(|a| a.0 <= b.0).or(Some(b)));
+        let Some((_, &(q, face))) = near else { return Cell { height, rim: height.unwrap_or(0.0), ..FREE } };
+        // The edge is between here and there: halve the way until it is known to a tenth of a millimetre.
+        let (mut same, mut other, mut rim) = (0.0f32, 1.0f32, height);
+        for _ in 0..7 {
+            let half = (same + other) * 0.5;
+            let mix = |a: V, b: V| add(mul(a, 1.0 - half), mul(b, half));
+            let face = mix(n, face);
+            let there = self.grid.lowest(mix(p, q), mul(face, 1.0 / len(face).max(1e-6)));
+            rim = there.or(rim);
+            if there.is_some() == height.is_some() { same = half } else { other = half }
+        }
+        let to = mul(sub(q, p), (same + other) * 0.5);
+        let rim = height.or(rim).or_else(|| self.grid.lowest(q, face)).unwrap_or(0.0);
+        Cell { height, edge: len(to), rim, to }
     }
 }
 
@@ -218,8 +230,8 @@ pub fn look(mesh: &Mesh) -> (Over, Option<Cloth>) {
     }
     for (p, n) in samples() {
         match cloth.grid.lowest(p, n) {
-            Some(h) => cloth.under.push((p, h)),
-            None => cloth.bare.push(p),
+            Some(_) => cloth.under.push((p, n)),
+            None => cloth.bare.push((p, n)),
         }
     }
     for (side, i, p) in skin() {
@@ -231,7 +243,7 @@ pub fn look(mesh: &Mesh) -> (Over, Option<Cloth>) {
 /// Two garments over one place: the closer cloth counts, and a bare place has the nearer edge.
 fn both(a: Cell, b: Cell) -> Cell {
     match (a.height, b.height) {
-        (Some(x), Some(y)) => Cell { height: Some(x.min(y)), edge: a.edge.max(b.edge), rim: x.min(y) },
+        (Some(x), Some(y)) => Cell { height: Some(x.min(y)), rim: x.min(y), ..if a.edge >= b.edge { a } else { b } },
         (Some(_), None) => a,
         (None, Some(_)) => b,
         (None, None) => if a.edge <= b.edge { a } else { b },
@@ -281,13 +293,17 @@ const MOST_TIGHT: f32 = 2.5;
 const SPILL: f32 = 0.018;
 /// Share of what is pressed away that shows again; the rest goes up and back into the chest.
 const KEEPS: f32 = 0.8;
-/// The same for skin beside an edge of a garment, where it has to show.
-const KEEPS_BESIDE: f32 = 6.0;
-/// How high the roll beside the cloth is, in the mesh as made, for a top that is as tight as such a top is. On breasts of
-/// 2.1 times the size that shows as 2 cm, and as 5 cm at [`MOST_TIGHT`].
-const OVER_EDGE: f32 = 0.0125;
-/// Where the roll of skin beside the cloth is highest, from its edge.
-const ROLL_TOP: f32 = 0.017;
+/// The same for skin beside an edge of a garment, where it has to show: only a strap or a string presses less away than
+/// the whole roll needs.
+const KEEPS_BESIDE: f32 = 20.0;
+/// How high the roll beside the cloth is for a top that is as tight as such a top is, on breasts of [`ROLL_SIZE`]
+/// times the game's size. It grows with both, up to about 5 cm.
+const OVER_EDGE: f32 = 0.018;
+const ROLL_SIZE: f32 = 1.6;
+const ROLL_MOST: f32 = 0.050;
+/// The roll is highest at this way from the edge, and gone this much further on.
+const ROLL_RISE: f32 = 0.012;
+const ROLL_GONE: f32 = 0.050;
 /// Cloth that stands higher than this over the skin as made has no edge that presses.
 const HIGH_EDGE: f32 = 0.009;
 /// Skin stays this far under cloth.
@@ -301,9 +317,17 @@ const MOST_OUT: f32 = 0.014;
 const SHEET: f32 = 0.35;
 const ROUNDS: usize = 60;
 
-fn ease(x: f32) -> f32 {
+pub fn ease(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+/// The roll beside the cloth at this way from its edge, 0..1: round and steep at the edge, so that it does not cut
+/// through the cloth, then slowly down to the chest.
+pub fn rolls(edge: f32) -> f32 {
+    let up = 1.0 - (edge / ROLL_RISE).min(1.0);
+    let on = ((edge - ROLL_RISE) / ROLL_GONE).clamp(0.0, 1.0);
+    (1.0 - up * up).sqrt() * (1.0 - on * on).powi(2)
 }
 
 /// How deep a top presses away from its edges, and how much deeper at `edge` from one. Metres in the mesh as made.
@@ -415,6 +439,10 @@ impl Field {
         out
     }
 
+    pub fn tight(&self) -> f32 {
+        self.tight
+    }
+
     /// How much bare skin comes out: what the cloth presses away on each breast goes to the skin beside it, and where the
     /// cloth presses little, little comes out. `cells`: over [`patch`].
     pub fn swell(&mut self, cells: &[Cell]) {
@@ -431,11 +459,13 @@ impl Field {
     /// The way of any place on the skin. The 130 points are too far apart to show an edge, so a finer mesh gets the
     /// shape itself, with the swelling that was found for the breast it belongs to.
     pub fn at(&self, held: Held, cell: Cell) -> f32 {
-        // The skin comes up to the edge of the cloth there, and beside it a roll rises: it starts at the edge, so that it
-        // does not cut through the cloth. The tighter the top and the bigger the breast, the higher.
-        let beside = self.swell[held.side] * snug(cell.rim);
-        let edge = beside * cell.rim.clamp(0.0, HIGH_EDGE) * self.tight.min(1.0);
-        let roll = beside * OVER_EDGE * self.tight;
+        self.level(held, cell) + if cell.height.is_none() { self.roll(held, cell) * rolls(cell.edge) } else { 0.0 }
+    }
+
+    /// The same without the roll beside the cloth.
+    pub fn level(&self, held: Held, cell: Cell) -> f32 {
+        // The skin comes up to the edge of the cloth there.
+        let edge = self.swell[held.side] * snug(cell.rim) * cell.rim.clamp(0.0, HIGH_EDGE) * self.tight.min(1.0);
         let way = match cell.height {
             // Under it the skin turns in over some way, and stays below the cloth.
             Some(h) => {
@@ -443,12 +473,14 @@ impl Field {
                 let (inside, below) = (ease(cell.edge / ROLL), edge.min(h - BELOW).max(-deep));
                 below * (1.0 - inside) - deep.min(MOST_IN / self.size) * inside
             }
-            None => {
-                let far = cell.edge / ROLL_TOP;
-                edge * (-cell.edge / SPILL).exp() + roll * far * (1.0 - far).exp()
-            }
+            None => edge * (-cell.edge / SPILL).exp(),
         };
         way * if way > 0.0 { held.swells } else { held.gives }
+    }
+
+    /// How high a roll stands beside the cloth here. The tighter the top and the bigger the breast, the higher.
+    pub fn roll(&self, held: Held, cell: Cell) -> f32 {
+        self.swell[held.side] * snug(cell.rim) * (OVER_EDGE * self.tight * (self.size / ROLL_SIZE).min(1.4)).min(ROLL_MOST) * held.swells
     }
 
     /// What the breast bones can show of it: the way along the chest (up, together). A bone cannot flatten a breast,

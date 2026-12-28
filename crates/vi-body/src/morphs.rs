@@ -403,9 +403,15 @@ unsafe extern "system" fn hook_apply_bodyshape(ped_cloth_comp: usize, apply_shap
         story_slot,
         model_key,
     );
-    let Some(preset) = state::effective_preset_for_ped(
+    let mut preset = state::effective_preset_for_ped(
         ped, handle, model_key, is_male, is_player || is_preview, story_slot,
-    ) else {
+    );
+    // The top she wears can have breast sliders of its own. Without them she got her body's breasts here at every change
+    // of her pieces, until something else wrote the shape again.
+    if (is_player || is_preview) && story_slot == Some(CharacterSlot::Lucia) {
+        crate::breast_support::shape_as_worn(ped, &mut preset);
+    }
+    let Some(preset) = preset else {
         return;
     };
     if !has_shape_morphs(&preset, is_male) && crate::sag_shape::get(ped).0 == 0.0 {
