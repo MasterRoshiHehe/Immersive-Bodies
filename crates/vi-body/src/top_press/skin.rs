@@ -129,9 +129,15 @@ fn tangent(w: u32) -> V {
     std::array::from_fn(|k| x[k] * cos + y[k] * sin)
 }
 
-/// The word with the normal `n`: its tangent stays as near to the old one as it can. The axes differ from normal to
-/// normal, so the angle has to be counted again, or the relief is lit from anywhere.
-fn pack_normal(old: u32, n: V) -> u32 {
+/// The other way of the picture, across the tangent.
+fn across(w: u32) -> V {
+    let side = if w >> 30 & 1 == 1 { 1.0 } else { -1.0 };
+    cross(normal(w), tangent(w)).map(|v| v * side)
+}
+
+/// The word with the normal `n` and the tangent `t`. The axes differ from normal to normal, so the angle has to be
+/// counted again, or the relief is lit from anywhere.
+fn pack_normal(old: u32, n: V, t: V) -> u32 {
     // A few words lack the top bit that all others have, and mean something else.
     if old >> 31 == 0 {
         return old;
@@ -141,14 +147,17 @@ fn pack_normal(old: u32, n: V) -> u32 {
     let (x, y) = if z < 0.0 { ((1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y)) } else { (x, y) };
     let f = |v: f32| ((v * 0.5 + 0.5) * 1023.0).round().clamp(0.0, 1023.0) as u32;
     let word = f(x) | f(y) << 10;
-    let (t, [a, b]) = (tangent(old), axes_of(normal(word)));
+    let [a, b] = axes_of(normal(word));
     let turn = (dot(t, b).atan2(dot(t, a)) / -std::f32::consts::TAU).rem_euclid(1.0);
     old & 0xC000_0000 | word | ((turn * 1023.0).round() as u32).min(1023) << 20
 }
 
-/// Tangents: three 10-bit numbers and a side.
-fn pack_tangent(old: u32, n: V) -> u32 {
-    let t: V = std::array::from_fn(|k| (old >> (10 * k) & 1023) as f32 / 1023.0 * 2.0 - 1.0);
+/// Tangents of another picture: three 10-bit numbers and a side.
+fn tangent_of(w: u32) -> V {
+    std::array::from_fn(|k| (w >> (10 * k) & 1023) as f32 / 1023.0 * 2.0 - 1.0)
+}
+
+fn pack_tangent(old: u32, n: V, t: V) -> u32 {
     let along = dot(n, t);
     let t = unit(std::array::from_fn(|k| t[k] - n[k] * along));
     if t == [0.0; 3] {
@@ -156,6 +165,62 @@ fn pack_tangent(old: u32, n: V) -> u32 {
     }
     let f = |v: f32| ((v * 0.5 + 0.5) * 1023.0).round() as u32;
     old & 0xC000_0000 | f(t[0]) | f(t[1]) << 10 | f(t[2]) << 20
+}
+
+fn from_half(h: u16) -> f32 {
+    let (e, m) = (i32::from(h >> 10 & 31), f32::from(h & 1023));
+    let v = if e == 0 { m * 2.0f32.powi(-24) } else { (1.0 + m / 1024.0) * 2.0f32.powi(e - 15) };
+    if h >> 15 == 1 { -v } else { v }
+}
+
+/// For what a stream of slopes can hold: up to 65504, and nothing below 6e-5.
+fn to_half(v: f32) -> u16 {
+    let a = v.abs().min(65504.0);
+    if !(a >= 6.2e-5) {
+        return 0;
+    }
+    let bits = a.to_bits() + 0x1000;
+    let h = ((bits >> 13) - (112 << 10)).min(0x7BFF) as u16;
+    if v < 0.0 { h | 0x8000 } else { h }
+}
+
+/// Stream 33 of a point: how fast the weights of its bones but the first change along the skin, by its tangent and
+/// against [`across`], times two. A half float for the size, and bytes around 128 of which the largest is 127. The game
+/// finds the normals of skin that its bones stretch with it, so where the skin is bent or drawn out it has to follow, or
+/// breasts of twice the size are full of dents. `to`: what became of the tangent and of the way across it.
+fn pack_slopes(own: &[u32], before: u32, after: u32, to: [V; 2]) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    out[..own.len()].copy_from_slice(own);
+    let byte = |i: usize| (own[i / 4] >> (8 * (i % 4))) as u8;
+    let size = from_half(own[0] as u16);
+    if before >> 31 == 0 || size == 0.0 || !size.is_finite() {
+        return out;
+    }
+    let (aa, ab, bb) = (dot(to[0], to[0]), dot(to[0], to[1]), dot(to[1], to[1]));
+    let det = aa * bb - ab * ab;
+    if !(det > 1e-3) {
+        return out;
+    }
+    // The new ways, by the old ones that lead there.
+    let by = [tangent(after), across(after)].map(|x| {
+        let (a, b) = (dot(to[0], x), dot(to[1], x));
+        [(a * bb - b * ab) / det, (b * aa - a * ab) / det]
+    });
+    let mut new = [0.0f32; 14];
+    let pairs = (own.len() * 4 - 2) / 2;
+    for i in 0..pairs {
+        let old = [0, 1].map(|k| (f32::from(byte(2 + 2 * i + k)) - 128.0) / 127.0 * size);
+        (new[2 * i], new[2 * i + 1]) = (by[0][0] * old[0] - by[0][1] * old[1], by[1][1] * old[1] - by[1][0] * old[0]);
+    }
+    let most = new.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let half = to_half(most);
+    out[0] = u32::from(half);
+    out[1..own.len()].fill(0);
+    for (i, v) in new[..2 * pairs].iter().enumerate() {
+        let b = if half == 0 { 128.0 } else { (v / most * 127.0 + 128.0).round() };
+        out[(i + 2) / 4] |= (b as u32 & 255) << (8 * ((i + 2) % 4));
+    }
+    out
 }
 
 /// A run of words of a stream: where it starts, and what the game had there.
@@ -181,6 +246,8 @@ pub struct Level {
     own: Vec<u64>,
     normals: Run,
     tangents: Option<Run>,
+    /// Two or four words for each point, see [`pack_slopes`].
+    slopes: Option<(usize, Run)>,
     /// Points near the breasts, those in one place together. `spots`: the points of `own` in each place.
     pub places: Vec<(V, V)>,
     held: Vec<Held>,
@@ -217,6 +284,7 @@ impl Level {
         }
         let normals = stream(4, 4, 0x29)?;
         let tangents = stream(10, 4, 0x18);
+        let slopes = stream(33, 16, 0x2).map(|at| (4, at)).or_else(|| stream(33, 8, 0xA).map(|at| (2, at)));
         let packing = Packing::read(points)?;
         let mut mesh = shape::Mesh::default();
         super::geometry(geometry, &mut mesh)?;
@@ -303,13 +371,17 @@ impl Level {
             geometry,
             points,
             count,
-            len: normals.max(tangents.unwrap_or(0)) + 4 * count,
+            len: (normals.max(tangents.unwrap_or(0)) + 4 * count).max(slopes.map_or(0, |(n, at)| at + 4 * n * count)),
             middle,
             packing,
             first,
             own: words[first..=last].to_vec(),
             normals: run(normals)?,
             tangents: tangents.and_then(run),
+            slopes: slopes.and_then(|(n, from)| {
+                let at = from + 4 * n * first;
+                Some((n, Run { at, own: read_u32(points + at, n * (last + 1 - first))? }))
+            }),
             places,
             held,
             spots,
@@ -360,38 +432,62 @@ impl Level {
             points: self.own.clone(),
             normals: self.normals.own.clone(),
             tangents: self.tangents.as_ref().map(|t| t.own.clone()),
+            slopes: self.slopes.as_ref().map(|t| t.1.own.clone()),
         };
         if way.iter().all(|w| *w == [0.0; 3]) {
             return out;
         }
         let moved: Vec<V> = self.places.iter().zip(way).map(|((p, _), w)| std::array::from_fn(|k| p[k] + w[k])).collect();
         let place = |i: u32| moved.get(i as usize).or_else(|| self.fixed.get(i as usize - moved.len())).copied().unwrap_or_default();
+        let was = |i: u32| self.places.get(i as usize).map(|p| p.0).or_else(|| self.fixed.get(i as usize - moved.len()).copied()).unwrap_or_default();
         let mut facing = vec![[0.0f32; 3]; self.places.len()];
         let mut before = facing.clone();
+        // What becomes of a way along the skin, less that way itself: its rows, and the area they were taken over.
+        let mut drawn = vec![([[0.0f32; 3]; 3], 0.0f32); self.places.len()];
         for f in &self.faces {
-            let (n, o) = (face_normal(f.map(place)), face_normal(f.map(|i| {
-                self.places.get(i as usize).map(|p| p.0).or_else(|| self.fixed.get(i as usize - moved.len()).copied()).unwrap_or_default()
-            })));
+            let (new, old) = (f.map(place), f.map(was));
+            let (n, o) = (face_normal(new), face_normal(old));
+            let (e, g, area2) = (sub(old[1], old[0]), sub(old[2], old[0]), dot(o, o));
+            let mut rows = [[0.0f32; 3]; 3];
+            if area2 > 1e-20 {
+                let (by_e, by_g) = (cross(g, o).map(|v| v / area2), cross(o, e).map(|v| v / area2));
+                let (de, dg) = (sub(sub(new[1], new[0]), e), sub(sub(new[2], new[0]), g));
+                let area = area2.sqrt();
+                rows = std::array::from_fn(|r| std::array::from_fn(|c| (de[r] * by_e[c] + dg[r] * by_g[c]) * area));
+            }
             for &i in f {
-                if let (Some(a), Some(b)) = (facing.get_mut(i as usize), before.get_mut(i as usize)) {
+                if let (Some(a), Some(b), Some(d)) = (facing.get_mut(i as usize), before.get_mut(i as usize), drawn.get_mut(i as usize)) {
                     (0..3).for_each(|k| (a[k], b[k]) = (a[k] + n[k], b[k] + o[k]));
+                    (0..3).for_each(|r| (0..3).for_each(|c| d.0[r][c] += rows[r][c]));
+                    d.1 += area2.sqrt();
                 }
             }
         }
         for (i, spots) in self.spots.iter().enumerate() {
             let turn = sub(unit(facing[i]), unit(before[i]));
+            let (rows, area) = drawn[i];
+            let to = |t: V| -> V { std::array::from_fn(|k| t[k] + dot(rows[k], t) / area.max(1e-12)) };
+            let still = rows.iter().flatten().all(|v| v.abs() < 1e-4 * area);
             for &s in spots {
                 let s = s as usize;
                 if way[i] != [0.0; 3] {
                     out.points[s] = self.packing.moved(self.own[s], way[i]);
                 }
-                if turn.iter().any(|v| v.abs() > 1e-4) {
-                    let old = normal(self.normals.own[s]);
-                    let n = unit(std::array::from_fn(|k| old[k] + turn[k]));
-                    out.normals[s] = pack_normal(self.normals.own[s], n);
-                    if let (Some(t), Some(own)) = (&mut out.tangents, &self.tangents) {
-                        t[s] = pack_tangent(own.own[s], n);
-                    }
+                if turn.iter().all(|v| v.abs() <= 1e-4) && still {
+                    continue;
+                }
+                let own = self.normals.own[s];
+                let old = normal(own);
+                let n = unit(std::array::from_fn(|k| old[k] + turn[k]));
+                let ways = [to(tangent(own)), to(across(own))];
+                let word = pack_normal(own, n, ways[0]);
+                out.normals[s] = word;
+                if let (Some(t), Some(own)) = (&mut out.tangents, &self.tangents) {
+                    t[s] = pack_tangent(own.own[s], n, to(tangent_of(own.own[s])));
+                }
+                if let (Some(to), Some((n, run))) = (&mut out.slopes, &self.slopes) {
+                    let at = n * s..n * (s + 1);
+                    to[at.clone()].copy_from_slice(&pack_slopes(&run.own[at], own, word, ways)[..*n]);
                 }
             }
         }
@@ -416,6 +512,7 @@ impl Level {
         write_words(self.points + HEADER + 8 * self.first, &w.points)
             && write_u32(self.points + self.normals.at, &w.normals)
             && self.tangents.as_ref().zip(w.tangents.as_ref()).is_none_or(|(run, t)| write_u32(self.points + run.at, t))
+            && self.slopes.as_ref().zip(w.slopes.as_ref()).is_none_or(|((_, run), t)| write_u32(self.points + run.at, t))
     }
 }
 
@@ -423,6 +520,7 @@ struct Words {
     points: Vec<u64>,
     normals: Vec<u32>,
     tangents: Option<Vec<u32>>,
+    slopes: Option<Vec<u32>>,
 }
 
 fn face_normal([a, b, c]: [V; 3]) -> V {
@@ -855,11 +953,13 @@ mod tests {
         let mut base = vec![0u64; 8];
         (0..8).for_each(|i| base[i] = 1);
         for top in tops.split(';') {
-            let Some(cloth) = shape::look(&garment(&std::fs::read(top).unwrap())).1 else { println!("{top}: not over the breasts"); continue };
+            let made = garment(&std::fs::read(top).unwrap());
+            let Some(cloth) = shape::look(&made).1 else { println!("{top}: not over the breasts"); continue };
+            let cloth = [cloth];
             let tight = std::env::var("TOP_PRESS_TIGHT").ok().and_then(|t| t.parse().ok()).unwrap_or(1.0);
             let size = std::env::var("TOP_PRESS_SIZE").ok().and_then(|t| t.parse().ok()).unwrap_or(2.1);
-            let mut field = Field::solve(&cloth.cells, tight, size);
-            let (start, cloth) = (std::time::Instant::now(), [cloth]);
+            let mut field = Field::solve(&cloth[0].cells, tight, size);
+            let start = std::time::Instant::now();
             field.swell(&shape::cells_at(&cloth, shape::patch()));
             let levels = levels(&[own], &[]);
             let read = start.elapsed();
@@ -899,7 +999,11 @@ mod tests {
                 let faces: String = l.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < l.places.len())).map(|f| format!("f {} {} {}\n", f[0], f[1], f[2])).collect();
                 std::fs::write(format!("{to}/{}.txt", top.rsplit('/').next().unwrap()), text + &faces).unwrap();
                 let words = l.shaped(&way);
-                let text: String = l.spots.iter().flatten().map(|&s| format!("{} {} {}\n", l.first + s as usize, words.points[s as usize], words.normals[s as usize])).collect();
+                let text: String = l.spots.iter().flatten().map(|&s| {
+                    let (n, at) = (l.slopes.as_ref().map_or(0, |x| x.0), s as usize);
+                    let more: String = words.slopes.iter().flat_map(|x| x[n * at..n * (at + 1)].iter()).map(|w| format!(" {w}")).collect();
+                    format!("{} {} {}{more}\n", l.first + at, words.points[at], words.normals[at])
+                }).collect();
                 std::fs::write(format!("{to}/{}.words", top.rsplit('/').next().unwrap()), text).unwrap();
             }
 
@@ -952,18 +1056,45 @@ mod tests {
         assert!(there != word && f(back).iter().zip(f(word)).all(|(a, b)| a.abs_diff(b) <= 1));
         for n in [[0.0, 0.0, 1.0], [0.3, -0.8, -0.5], [-0.9, 0.1, -0.1]] {
             let n = unit(n);
-            assert!(dot(normal(pack_normal(0x8000_0000, n)), n) > 0.9999);
+            assert!(dot(normal(pack_normal(0x8000_0000, n, tangent(0x8000_0000))), n) > 0.9999);
             // The tangent only tips over with the normal, wherever the axes jump to.
-            let old = pack_normal(0xC000_0000 | 700 << 20, unit([n[0] + 0.2, n[1], n[2] - 0.1]));
-            let (new, was) = (pack_normal(old, n), tangent(old));
+            let old = pack_normal(0xC000_0000, unit([n[0] + 0.2, n[1], n[2] - 0.1]), [0.3, 0.5, -0.7]);
+            let (new, was) = (pack_normal(old, n, tangent(old)), tangent(old));
             let along = dot(was, n);
             let want = unit(std::array::from_fn(|k| was[k] - n[k] * along));
             assert!(dot(tangent(new), want) > 0.9998 && dot(tangent(new), n).abs() < 0.004 && new >> 30 == 3);
-            assert_eq!(pack_normal(0x1234_5678, n), 0x1234_5678, "a word of another kind stays");
-            let t = pack_tangent(0x4000_0000 | 1023 | 511 << 10 | 511 << 20, n);
+            assert_eq!(pack_normal(0x1234_5678, n, n), 0x1234_5678, "a word of another kind stays");
+            let t = 0x4000_0000 | 1023 | 511 << 10 | 511 << 20;
+            let t = pack_tangent(t, n, tangent_of(t));
             let v: V = std::array::from_fn(|k| (t >> (10 * k) & 1023) as f32 / 1023.0 * 2.0 - 1.0);
             assert!(dot(v, n).abs() < 0.004 && t >> 30 == 1);
         }
+    }
+
+    #[test]
+    fn slopes_follow_the_skin() {
+        for v in [0.0, 6.2e-5, 0.01, 1.0, 7.3, 61.7, 65504.0] {
+            for v in [v, -v] {
+                assert!((from_half(to_half(v)) - v).abs() <= v.abs() / 2000.0, "{v}");
+            }
+        }
+        let read = |w: &[u32], i: usize| ((w[(i + 2) / 4] >> (8 * ((i + 2) % 4)) & 255) as f32 - 128.0) / 127.0 * from_half(w[0] as u16);
+        // One weight grows by 5 along the tangent, another by 3 across it.
+        let word = pack_normal(0xC000_0000, unit([0.2, -0.9, 0.3]), [1.0, 0.0, 0.0]);
+        let own = [u32::from(to_half(10.0)) | 255 << 16 | 128 << 24, 128 | (128 - 76) << 8 | 0x8080_0000, 0x8080_8080, 0x8080_8080];
+        assert!((read(&own, 0) - 10.0).abs() < 0.01 && (read(&own, 3) + 6.0).abs() < 0.1);
+        let (t, b) = (tangent(word), across(word));
+        assert_eq!(pack_slopes(&own, word, word, [t, b]), own, "nothing changes");
+        // Drawn out to twice the length along the tangent: half as steep there.
+        let new = pack_slopes(&own, word, word, [t.map(|v| v * 2.0), b]);
+        assert!((read(&new, 0) - 5.0).abs() < 0.06 && (read(&new, 3) + 6.0).abs() < 0.1, "{} {}", read(&new, 0), read(&new, 3));
+        // Turned on the spot: the first weight now grows across.
+        let turned = pack_normal(word, normal(word), b);
+        let new = pack_slopes(&own, word, turned, [t, b]);
+        assert!(read(&new, 0).abs() < 0.1 && (read(&new, 1).abs() - 10.0).abs() < 0.1 && (read(&new, 2) - 6.0).abs() < 0.1, "{new:x?}");
+        // The short form, and words of another kind.
+        assert_eq!(pack_slopes(&own[..2], word, word, [t, b])[..2], own[..2]);
+        assert_eq!(pack_slopes(&own, 0x1234_5678, word, [b, t]), own);
     }
 
     #[test]
