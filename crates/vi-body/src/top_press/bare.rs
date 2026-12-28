@@ -1,0 +1,248 @@
+//! Shows the skin that a smaller top leaves bare.
+//!
+//! The game cuts her body into regions and leaves out those that her clothes cover as made. A top shown in a smaller size
+//! covers less, and there would be holes. What is left out is kept for each person, put together from all she wears, and
+//! looked at again in every frame it is drawn. So it can be changed while she wears the clothes, for her alone, and the
+//! game's own list comes back with the size.
+
+use std::sync::Mutex;
+
+use super::bare_data::PLACES;
+use super::shape::{Lies, V, Worn};
+use crate::body_details::SLOT_BODYUPPERS;
+use crate::cloth_marks::pointer;
+use crate::face_mesh::write_words;
+use crate::rva;
+use crate::wardrobe_studio::read_safe;
+
+pub type Regions = [u64; 4];
+
+/// Skin this close to the new edge is shown too: a region is only left out as a whole, and the cloth moves a little.
+const MARGIN: f32 = 0.018;
+
+/// What of her skin is covered by the clothes as made and not in the size they are shown in.
+pub fn bare(made: &[Lies], shown: &[Lies]) -> Regions {
+    let skin: Vec<(V, V)> = PLACES.iter().map(|p| (p.1, p.2)).collect();
+    let [made, shown] = [made, shown].map(|w| w.iter().map(|l| Worn::new(l, &skin)).collect::<Vec<_>>());
+    let covers = |worn: &[Worn], p: V, n: V| worn.iter().any(|w| w.outmost(p, n).is_some());
+    let mut out = Regions::default();
+    for &(region, p, n) in &PLACES {
+        let (word, bit) = (usize::from(region / 64), 1u64 << (region % 64));
+        if out[word] & bit == 0 && around(p, n).into_iter().any(|q| covers(&made, q, n) && !covers(&shown, q, n)) {
+            out[word] |= bit;
+        }
+    }
+    out
+}
+
+/// The place, and four around it on the skin.
+fn around(p: V, n: V) -> [V; 5] {
+    let long = (n[0] * n[0] + n[1] * n[1]).sqrt();
+    let side = if long > 1e-3 { [-n[1] / long, n[0] / long, 0.0] } else { [1.0, 0.0, 0.0] };
+    let up = [n[1] * side[2] - n[2] * side[1], n[2] * side[0] - n[0] * side[2], n[0] * side[1] - n[1] * side[0]];
+    let by = |v: V, s: f32| std::array::from_fn(|k| p[k] + v[k] * s);
+    [p, by(side, MARGIN), by(side, -MARGIN), by(up, MARGIN), by(up, -MARGIN)]
+}
+
+/// How a person is put together: her parts, each with the number of the list of regions left out of it, and these lists.
+const PARTS: usize = 0x0C;
+const PART_LISTS: usize = 0x10;
+const PART_LIST_SIZE: usize = 0x10;
+const PART_COUNT: usize = 0x1C;
+const PART_INFO: usize = 0x20;
+const PART_INFO_SIZE: usize = 0x110;
+const PART_SLOT: usize = 0x1C;
+const LISTS: usize = 0x78;
+const LIST_COUNT: usize = 0x80;
+const LIST_SIZE: usize = 0xA8;
+/// A list: its number, and the regions for each level of detail.
+const LEVEL_COUNT: usize = 0x0C;
+const LEVELS: usize = 0x10;
+const LEVEL_SIZE: usize = 36;
+const NO_LIST: u32 = u32::MAX;
+const MOST: u32 = 64;
+
+/// Where the regions are that are left out of her upper body, one for each level of detail.
+fn left_out(ped: usize) -> Option<Vec<usize>> {
+    let look = pointer(pointer(ped + rva::ENT_DRAW_HANDLER_OFF)? + rva::DRAW_HANDLER_VAR_COMP_OFF)?;
+    let count = |at: usize| read_safe::<u32>(look + at).filter(|n| (1..=MOST).contains(n));
+    let (parts, info) = (count(PARTS)?.min(count(PART_COUNT)?) as usize, pointer(look + PART_INFO)?);
+    let part = (0..parts).find(|i| read_safe::<u32>(info + i * PART_INFO_SIZE + PART_SLOT) == Some(SLOT_BODYUPPERS))?;
+    let number = read_safe::<u32>(pointer(look + PART_LISTS)? + part * PART_LIST_SIZE).filter(|&n| n != NO_LIST)?;
+    let (lists, n) = (pointer(look + LISTS)?, read_safe::<u16>(look + LIST_COUNT).filter(|&n| u32::from(n) <= MOST)?);
+    let list = (0..usize::from(n)).map(|i| lists + i * LIST_SIZE).find(|&l| read_safe::<u32>(l) == Some(number))?;
+    let (levels, n) = (pointer(list + LEVELS)?, read_safe::<u8>(list + LEVEL_COUNT).filter(|&n| n <= 8)?);
+    Some((0..usize::from(n)).map(|i| levels + i * LEVEL_SIZE + 4).collect())
+}
+
+/// A list that holds something of ours: where, what the game had there, and what we left.
+#[derive(Clone, Copy)]
+struct Ours {
+    at: usize,
+    game: Regions,
+    left: Regions,
+}
+
+static OURS: Mutex<Vec<(usize, Vec<Ours>)>> = Mutex::new(Vec::new());
+const PEOPLE: usize = 8;
+
+/// Script thread, every scan: these regions are drawn although her clothes leave them out. None gives the game's own back.
+/// Returns how many regions that is, when it changed.
+pub fn show(ped: usize, bare: &Regions) -> Option<u32> {
+    let mut all = OURS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = all.iter().position(|o| o.0 == ped);
+    if at.is_none() && *bare == Regions::default() {
+        return None;
+    }
+    let lists = left_out(ped).unwrap_or_default();
+    let before = at.map(|i| all.swap_remove(i).1).unwrap_or_default();
+    let (mut now, mut changed) = (Vec::new(), None);
+    for at in lists {
+        let Some(is) = read_safe::<Regions>(at) else { continue };
+        // Anything but what we left there is new from the game.
+        let game = before.iter().find(|o| o.at == at && o.left == is).map_or(is, |o| o.game);
+        let left: Regions = std::array::from_fn(|i| game[i] & !bare[i]);
+        if left != is {
+            if !write_words(at, &left) {
+                continue;
+            }
+            changed = changed.max(Some(game.iter().zip(&left).map(|(g, l)| (g & !l).count_ones()).sum()));
+        }
+        if left != game {
+            now.push(Ours { at, game, left });
+        }
+    }
+    if !now.is_empty() {
+        // Those gone longest are first.
+        if all.len() >= PEOPLE {
+            all.remove(0);
+        }
+        all.push((ped, now));
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::top_press::shape::Mesh;
+
+    /// A sheet in front of the chest from the belly up to `top`, a grid of 1 cm.
+    fn sheet(top: f32) -> Lies {
+        let (w, h) = (41usize, ((top - 0.10) / 0.01).round() as usize + 1);
+        let front = |x: f32| -0.12 + 1.2 * x * x;
+        let points = (0..h).flat_map(|j| (0..w).map(move |i| { let x = -0.20 + 0.01 * i as f32; [x, front(x), 0.10 + 0.01 * j as f32] })).collect();
+        let at = |i: usize, j: usize| (j * w + i) as u32;
+        let faces = (0..h - 1).flat_map(|j| (0..w - 1).flat_map(move |i| [[at(i, j), at(i + 1, j), at(i, j + 1)], [at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]])).collect();
+        (points, faces)
+    }
+
+    fn regions_at(low: f32, high: f32) -> Regions {
+        let mut out = Regions::default();
+        PLACES.iter().filter(|(_, p, n)| n[1] < -0.8 && p[0].abs() < 0.10 && (low..high).contains(&p[2])).for_each(|p| out[usize::from(p.0 / 64)] |= 1 << (p.0 % 64));
+        out
+    }
+
+    #[test]
+    fn what_a_lower_edge_leaves_is_bare() {
+        let (made, low) = ([sheet(0.40)], [sheet(0.28)]);
+        assert_eq!(bare(&made, &made), Regions::default(), "as made nothing is");
+        assert_eq!(bare(&[], &[]), Regions::default());
+        assert_eq!(bare(&low, &made), Regions::default(), "a bigger one leaves nothing");
+        let out = bare(&made, &low);
+        let above = regions_at(0.30, 0.36);
+        assert!(above != Regions::default() && (0..4).all(|i| above[i] & !out[i] == 0), "all that lies above the new edge");
+        // Another piece over it still covers it.
+        assert_eq!(bare(&[made[0].clone(), sheet(0.40)], &[low[0].clone(), sheet(0.40)]), Regions::default());
+        let mut below = regions_at(0.17, 0.22);
+        let edge = regions_at(0.255, 0.45);
+        (0..4).for_each(|i| below[i] &= !edge[i]);
+        assert!(below != Regions::default() && (0..4).all(|i| below[i] & out[i] == 0), "what lies well below it stays left out");
+    }
+
+    #[test]
+    fn a_smaller_top_leaves_some_bare() {
+        let (points, faces) = sheet(0.40);
+        let made = Mesh { points, faces, ..Mesh::default() };
+        let small = made.sized(0.5);
+        let out = bare(&[(made.points.clone(), made.faces.clone())], &[(small.points, small.faces)]);
+        assert_ne!(out, Regions::default());
+    }
+
+    /// A person as the game keeps her: two parts, the second her upper body, with two levels of detail.
+    struct Person {
+        blocks: Vec<Vec<u64>>,
+        lists: [usize; 2],
+    }
+
+    fn put<T: Copy>(b: &mut [u64], at: usize, v: T) {
+        assert!(at + size_of::<T>() <= b.len() * 8);
+        unsafe { b.as_mut_ptr().cast::<u8>().add(at).cast::<T>().write_unaligned(v) }
+    }
+
+    fn person(hides: [Regions; 2], list_of_body: u32) -> Person {
+        let block = |n: usize| vec![0u64; n / 8 + 1];
+        let mut b = [block(rva::ENT_DRAW_HANDLER_OFF + 8), block(rva::DRAW_HANDLER_VAR_COMP_OFF + 8), block(0x90), block(2 * PART_LIST_SIZE), block(2 * PART_INFO_SIZE), block(2 * LIST_SIZE), block(2 * LEVEL_SIZE)];
+        let at: Vec<usize> = b.iter().map(|b| b.as_ptr() as usize).collect();
+        put(&mut b[0], rva::ENT_DRAW_HANDLER_OFF, at[1]);
+        put(&mut b[1], rva::DRAW_HANDLER_VAR_COMP_OFF, at[2]);
+        put(&mut b[2], PARTS, 2u32);
+        put(&mut b[2], PART_COUNT, 2u32);
+        put(&mut b[2], PART_LISTS, at[3]);
+        put(&mut b[2], PART_INFO, at[4]);
+        put(&mut b[2], LISTS, at[5]);
+        put(&mut b[2], LIST_COUNT, 2u16);
+        put(&mut b[3], 0, NO_LIST);
+        put(&mut b[3], PART_LIST_SIZE, list_of_body);
+        put(&mut b[4], PART_INFO_SIZE + PART_SLOT, SLOT_BODYUPPERS);
+        put(&mut b[5], 0, 3u32);
+        put(&mut b[5], LIST_SIZE, 7u32);
+        put(&mut b[5], LIST_SIZE + LEVEL_COUNT, 2u8);
+        put(&mut b[5], LIST_SIZE + LEVELS, at[6]);
+        put(&mut b[6], 4, hides[0]);
+        put(&mut b[6], LEVEL_SIZE, 2u8);
+        put(&mut b[6], LEVEL_SIZE + 4, hides[1]);
+        Person { lists: [at[6] + 4, at[6] + LEVEL_SIZE + 4], blocks: b.into() }
+    }
+
+    impl Person {
+        fn ped(&self) -> usize {
+            self.blocks[0].as_ptr() as usize
+        }
+        fn hides(&self) -> [Regions; 2] {
+            self.lists.map(|at| read_safe(at).unwrap())
+        }
+    }
+
+    #[test]
+    fn regions_are_shown_and_given_back() {
+        let (near, far) = ([0xFF, 0, 5, 0], [0xFFF, 0, 5, 1]);
+        let p = person([near, far], 7);
+        assert_eq!(show(p.ped(), &[0; 4]), None);
+        assert_eq!(p.hides(), [near, far]);
+        assert_eq!(show(p.ped(), &[0xF0, 0, 1, 0]), Some(5));
+        assert_eq!(p.hides(), [[0x0F, 0, 4, 0], [0xF0F, 0, 4, 1]]);
+        assert_eq!(show(p.ped(), &[0xF0, 0, 1, 0]), None, "once is enough");
+        // Less of it, from the game's own and not from ours.
+        assert!(show(p.ped(), &[0x10, 0, 0, 0]).is_some());
+        assert_eq!(p.hides()[0], [0xEF, 0, 5, 0]);
+        // Another outfit: the game writes its own list.
+        let new: Regions = [0x3F, 0, 0, 0];
+        assert!(write_words(p.lists[0], &new));
+        assert!(show(p.ped(), &[0x10, 0, 0, 0]).is_some());
+        assert_eq!(p.hides()[0], [0x2F, 0, 0, 0]);
+        assert!(show(p.ped(), &[0; 4]).is_some());
+        assert_eq!(p.hides(), [new, far], "all of the game's own is back");
+        assert!(OURS.lock().unwrap().iter().all(|o| o.0 != p.ped()));
+    }
+
+    #[test]
+    fn a_body_nothing_is_left_out_of_is_not_touched() {
+        for number in [NO_LIST, 9] {
+            let p = person([[1; 4]; 2], number);
+            assert_eq!(show(p.ped(), &[u64::MAX; 4]), None);
+            assert_eq!(p.hides(), [[1; 4]; 2]);
+        }
+        assert_eq!(show(0, &[1; 4]), None);
+    }
+}

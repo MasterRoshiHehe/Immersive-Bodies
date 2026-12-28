@@ -55,6 +55,9 @@ const FLOWS: f32 = 0.020;
 const SOFT_BESIDE: f32 = 0.6;
 /// How far the bulge is evened out.
 const EVEN: f32 = 0.020;
+/// A small top presses her in by centimetres: under it her skin is evened out so many times as long, or she would be hollow
+/// where she is pressed the most.
+const SMOOTH: usize = 8;
 /// Points of one breast area in one mesh.
 const MOST: usize = 8_192;
 
@@ -633,6 +636,11 @@ impl Level {
 
     /// Which way each place goes for this field.
     fn ways(&self, field: &Field, cells: &[Cell], bends: &Bends) -> Vec<V> {
+        self.ways_even(field, cells, bends, SMOOTH)
+    }
+
+    /// The same with her skin under the cloth evened out `times` as long as elsewhere.
+    fn ways_even(&self, field: &Field, cells: &[Cell], bends: &Bends, times: usize) -> Vec<V> {
         let n = cells.len();
         let hold: Vec<f32> = self.held.iter().map(|h| (h.gives.max(h.swells) * 2.0).min(1.0)).collect();
         let faces = |i: usize| bends.faces.get(i).copied().unwrap_or(self.out[i]);
@@ -652,7 +660,7 @@ impl Level {
         // Deep under the cloth she is smooth, whatever the cloth does. Not near the edge: points at uneven ways from each
         // other would make folds of the lip there.
         let raw = way.clone();
-        self.even(&mut way, self.rounds, |i, v| {
+        self.even(&mut way, self.rounds * times, |i, v| {
             let inside = if cells[i].height.is_some() { ease((cells[i].edge - 0.006) / 0.012) } else { 0.0 };
             raw[i] + (v - raw[i]) * inside
         });
@@ -668,12 +676,21 @@ impl Level {
             if cells[i].height.is_some() { 0.0 } else { cells[i].to[c] / edge.max(1e-4) * way[i].max(0.0) * LEAN * (1.0 - ease(edge / LEANS)) }
         }).collect());
         over.iter_mut().for_each(|o| self.even(o, self.rounds, |_, v| v));
+        // Pressed in, a breast goes towards her chest as a whole. If every place went the way it faces, its front would
+        // become a hollow around the nipple.
+        let mut front = [[0.0f32; 3]; 2];
+        for ((h, o), area) in self.held.iter().zip(&self.out).zip(&self.areas) {
+            (0..3).for_each(|c| front[h.side][c] += o[c] * area * h.gives);
+        }
+        let front = front.map(unit);
         // And it fades out where the skin has nothing to give.
         (0..n).map(|i| {
             // What goes in goes straight in, what comes out the way it has room, from the edge on more and more.
             let free = if way[i] > 0.0 { ease(cells[i].edge / FLOWS) } else { 0.0 };
             let flow = shape::flow(self.places[i].0, self.out[i], faces(i));
-            let go: V = std::array::from_fn(|c| self.out[i][c] + (flow[c] - self.out[i][c]) * free);
+            let ahead = front[self.held[i].side];
+            let whole = if way[i] < 0.0 { ease(dot(ahead, self.out[i]) / 0.5) * ease(-way[i] / 0.004) } else { 0.0 };
+            let go: V = std::array::from_fn(|c| self.out[i][c] + (flow[c] - self.out[i][c]) * free + (ahead[c] - self.out[i][c]) * whole);
             let shown: V = std::array::from_fn(|c| over[c][i] + go[c] * way[i]);
             let made: V = bends.of.get(i).map_or(shown, |b| std::array::from_fn(|c| b[0][c] * shown[0] + b[1][c] * shown[1] + b[2][c] * shown[2]));
             let back = wide.get(i).copied().unwrap_or(0.0);
@@ -712,7 +729,8 @@ impl Level {
 
     /// The field with which her breasts are as large as before.
     fn kept(&self, field: &Field, cells: &[Cell], bends: &Bends) -> Field {
-        field.keep(|f| self.grows(&self.ways(f, cells, bends)))
+        // How large she is hardly depends on how smooth she is under the cloth.
+        field.keep(|f| self.grows(&self.ways_even(f, cells, bends, 1)))
     }
 
     /// What the cloth over each place says about where the breast goes.

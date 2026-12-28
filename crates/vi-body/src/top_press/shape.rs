@@ -569,7 +569,7 @@ pub fn is_lifted(worn: &[Cloth]) -> bool {
 
 /// How deep a tight top presses at the game's own size, and how much more for each time that size on top (metres shown).
 const PRESS: f32 = 0.002;
-const PRESS_BIG: f32 = 0.006;
+const PRESS_BIG: f32 = 0.013;
 /// The line an edge makes: how deep, and how far inside the edge it fades out.
 const CREASE: f32 = 0.003;
 const CREASE_WIDE: f32 = 0.014;
@@ -616,8 +616,8 @@ const ROLL_NONE: f32 = 0.8;
 /// The skin comes out right at the edge, steep there and ever flatter to the top, like the side of something round: up
 /// after this share of its height, but no closer and no further than this. Slow at first it is a flat strip along the edge
 /// with a ridge behind it, and too steep a fold.
-const ROLL_ROUND: f32 = 1.4;
-const ROLL_RISE: [f32; 2] = [0.016, 0.044];
+const ROLL_ROUND: f32 = 1.0;
+const ROLL_RISE: [f32; 2] = [0.012, 0.044];
 const ROLL_STEEP: f32 = 0.7;
 /// From there it goes down to the chest over this way.
 const ROLL_GONE: f32 = 0.090;
@@ -631,10 +631,14 @@ const BELOW: f32 = 0.0015;
 const SLACK: f32 = 0.0015;
 /// Way over which the skin leaves the line of the edge for the cloth itself.
 const EDGE_WIDE: f32 = 0.014;
-/// Way over which the skin turns in at an edge.
-const ROLL: f32 = 0.020;
+/// Way over which the skin turns in at an edge: ever slower, so that the breast gets flat there and not hollow. Right at the
+/// edge it begins softly.
+const ROLL: f32 = 0.040;
+const ROLL_FROM: f32 = 0.010;
+/// A top in the smallest size pulls its edge in by this much, as shown.
+const DIGS: f32 = 0.006;
 /// No point goes further than this in, and out (as shown).
-const MOST_IN: f32 = 0.034;
+const MOST_IN: f32 = 0.045;
 const MOST_OUT: f32 = 0.014;
 /// Under cloth that nothing lifts it goes in this far.
 const MOST_BACK: f32 = 0.050;
@@ -940,7 +944,12 @@ impl Field {
 
     /// How far the skin goes at the edge of the cloth to touch it. Into her only for a top that presses.
     pub fn edge(&self, cell: Cell) -> f32 {
-        snug(cell.hang) * (cell.rim - BELOW).clamp(-self.deepest(), GAP) * cell.wide
+        snug(cell.hang) * (cell.rim - BELOW - self.digs()).clamp(-self.deepest(), GAP) * cell.wide
+    }
+
+    /// How much further the edge goes in than the cloth lies as made: ogc-cloth keeps the cloth on her skin.
+    fn digs(&self) -> f32 {
+        if self.alone { 0.0 } else { DIGS * self.tight / MOST_TIGHT / self.size.max(1.0) }
     }
 
     /// Breasts far bigger than the game's stick out of the cloth by centimetres, and ogc-cloth lifts the cloth onto them. So
@@ -955,10 +964,11 @@ impl Field {
             // Under it the skin turns in over some way, and stays below the cloth.
             Some(h) => {
                 let deep = (self.deep(held) * self.goes_in[held.side] + line(self.tight, self.size, cell.edge)) * snug(cell.hang) * cell.wide.max(STRING_PRESS);
-                let (inside, below) = (ease(cell.edge / ROLL), edge.min(self.top(cell, h, edge)).max(-self.deepest()));
-                // No deeper than the cloth: she would be smaller than her cup, and one could look into it.
-                // Nobody looks into a top that covers everything.
-                let least = (h - BELOW - SLACK).min(0.0) * (1.0 - self.closed[held.side]) - MOST_IN / self.size * self.closed[held.side];
+                let on = (cell.edge / ROLL).min(1.0);
+                let (inside, below) = (on * (2.0 - on) * ease(cell.edge / ROLL_FROM), edge.min(self.top(cell, h, edge)).max(-self.deepest()));
+                // ogc-cloth keeps the cloth on her skin, however deep that goes. Without it she goes no deeper than the cloth: she
+                // would be smaller than her cup, and one could look into it.
+                let least = if self.alone { (h - BELOW - SLACK).min(0.0) } else { f32::MIN };
                 let deep = (-deep.min(MOST_IN / self.size)).max(least);
                 below * (1.0 - inside) + deep * inside
             }

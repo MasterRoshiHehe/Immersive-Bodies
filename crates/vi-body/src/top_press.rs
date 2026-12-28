@@ -10,6 +10,8 @@
 //!
 //! How the game lays out a mesh is from vicerpf's docs/FORMAT.md (MIT), JUNKYARD's part.py and ogc-cloth (GPL-3).
 
+mod bare;
+mod bare_data;
 pub(crate) mod data;
 mod fit;
 mod other;
@@ -208,6 +210,8 @@ struct Found {
     meshes: Vec<(usize, usize)>,
     /// How often this outfit was read, with breasts of this size.
     times: usize,
+    /// Regions of her skin that these clothes covered as made and do not in the size they are shown in.
+    bare: bare::Regions,
     took_ms: f32,
 }
 
@@ -215,6 +219,7 @@ struct Found {
 fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, hers: &[usize], people: &[usize]) -> Found {
     let start = std::time::Instant::now();
     let (mut out, mut tops, mut lies) = (Found { times: 1, ..Found::default() }, Vec::new(), Vec::new());
+    let (mut as_made, mut in_size) = (Vec::new(), Vec::new());
     let (mut own, along) = (skin::known(), skin::known_along());
     let points: Vec<usize> = own.iter().map(|l| l.points).collect();
     own.extend(skin::levels(pieces, &points));
@@ -230,6 +235,7 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
             continue;
         };
         let size = other::size(at);
+        let points = made.points.clone();
         let mut made = size.map_or_else(|| made.clone(), |s| made.sized(s));
         let lifted = std::mem::take(&mut made.lifted);
         let whole = || Mesh { lifted: lifted.clone(), ..made.clone() };
@@ -249,10 +255,15 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
                 out.sitting += usize::from(sits.is_some());
                 out.shown.push((at, size));
                 out.meshes.push((made.points.len(), made.faces.len()));
+                as_made.push((points, made.faces.clone()));
+                in_size.push((made.points.clone(), made.faces.clone()));
                 lies.extend(body.as_ref().and_then(|(now, rest)| Some((sits::posed(&made, &Ways::new(now, rest, &sits::brought(at)))?, made.faces.clone()))));
                 tops.push(sits.or_else(|| if lifted.is_empty() { None } else { shape::look(&whole()).1 }).unwrap_or(cloth));
             }
         }
+    }
+    if out.shown.iter().any(|(_, size)| size.is_some_and(|s| s < 1.0)) {
+        out.bare = bare::bare(&as_made, &in_size);
     }
     out.tops = tops.len();
     out.cells = shape::together(&tops.iter().map(|c| c.cells).collect::<Vec<_>>());
@@ -317,6 +328,8 @@ struct Watch {
     /// For what the way was worked out last.
     of: Option<(Option<u32>, u32, bool)>,
     press: Press,
+    /// As in [`Found`], for what she wears now.
+    bare: bare::Regions,
     field: Option<Field>,
     looked: u64,
     seen: u64,
@@ -371,6 +384,9 @@ pub(crate) fn tick(ped: usize, now: u64, tight: f32, strength: f32, size: f32, p
     read |= seen && w.found.is_some() && skin::whose().is_some_and(|p| p != ped);
     let of = w.of;
     let shown = w.found.as_ref().and_then(Found::tight).unwrap_or(tight);
+    if let Some(n) = bare::show(ped, &w.bare) {
+        tracing::info!("vi_body [top press]: {n} regions of her skin are shown that her clothes leave out as made");
+    }
     let press = w.press((tight > 0.0 && strength > 0.0).then_some(shown * strength), size);
     if let Some(f) = w.found.as_ref().filter(|_| seen && (read || of != w.of)) {
         let field = w.field.as_ref();
@@ -430,6 +446,7 @@ impl Watch {
         let mut read = false;
         if worn != self.worn {
             (self.worn, self.since, self.reads, self.job) = (worn, now, 0, None);
+            self.bare = bare::Regions::default();
         }
         if let Some(rx) = &self.job {
             match rx.try_recv() {
@@ -454,6 +471,7 @@ impl Watch {
                     if !same {
                         self.of = None;
                     }
+                    self.bare = found.bare;
                     (self.found, self.job) = (Some(found), None);
                     read = true;
                 }
@@ -524,6 +542,19 @@ mod tests {
     /// Blocks of memory that stay where they are, as the game's.
     #[derive(Default)]
     struct Memory(Vec<Box<[u64]>>);
+
+    /// What was said of these addresses goes with them: another test gets them next.
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            let ours = |at: usize| self.0.iter().any(|b| b.as_ptr_range().contains(&(at as *const u64)));
+            if let Ok(mut shown) = other::tests::SHOWN.lock() {
+                shown.retain(|&at, _| !ours(at));
+            }
+            if let Ok(mut made) = other::tests::MADE.lock() {
+                made.retain(|&at, _| !ours(at as usize));
+            }
+        }
+    }
 
     impl Memory {
         fn block(&mut self, len: usize) -> usize {
