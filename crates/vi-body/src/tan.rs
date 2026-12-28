@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use body_core::CharacterSlot;
 
 use crate::sun_exposure::{self, REGIONS, Settings, SunSample};
-use crate::tan_data::{LOWER_AREA, LOWER_LAYERS, LOWER_REGIONS, UPPER_AREA, UPPER_LAYERS, UPPER_REGIONS};
+use crate::tan_data::{FACE_LAYER, LOWER_AREA, LOWER_LAYERS, LOWER_REGIONS, UPPER_AREA, UPPER_LAYERS, UPPER_REGIONS};
 use crate::tan_select::{self, LOWER_WEIGHT, Shown, UPPER_WEIGHT};
 
 pub const CONFIG_FILE: &str = "tan.json";
@@ -139,12 +139,26 @@ fn unpack_zone(v: u64, layers: &[crate::tan_data::TanLayer]) -> Option<(u32, i32
 pub(crate) struct DynTan {
     pub(crate) upper: Option<(u32, i32)>,
     pub(crate) lower: Option<(u32, i32)>,
+    /// Face and neck, matched to the upper body where they meet (follows `upper`, any face).
+    pub(crate) face: Option<(u32, i32)>,
+}
+
+/// Face strength that meets the upper layer evenly at the neck.
+pub(crate) fn face_for(upper_index: usize, upper_pct: i32) -> Option<(u32, i32)> {
+    let neck = UPPER_LAYERS.get(upper_index)?.neck;
+    let p = tan_select::percent(upper_pct as f32 / 100.0 * neck, 1.0);
+    (p > 0).then_some((FACE_LAYER, p))
 }
 
 pub(crate) fn unpack(v: u64) -> Option<DynTan> {
-    (v >> 63 == 1).then(|| DynTan {
-        upper: unpack_zone(v >> 16, UPPER_LAYERS),
-        lower: unpack_zone(v, LOWER_LAYERS),
+    (v >> 63 == 1).then(|| {
+        let ui = ((v >> 24) & 0xFF) as usize;
+        let up = unpack_zone(v >> 16, UPPER_LAYERS);
+        DynTan {
+            upper: up,
+            lower: unpack_zone(v, LOWER_LAYERS),
+            face: up.and_then(|(_, p)| face_for(ui.checked_sub(1)?, p)),
+        }
     })
 }
 
@@ -215,7 +229,8 @@ fn describe(s: &Saved, on: bool) -> String {
         Some((i, p)) => format!("{:#010x} ({}) {p}%", layers[i].layer, layers[i].item),
         None => "none".to_owned(),
     };
-    format!("upper {} lower {}", z(s.shown_up, UPPER_LAYERS), z(s.shown_lo, LOWER_LAYERS))
+    let face = s.shown_up.and_then(|(i, p)| face_for(i, p)).map_or("none".to_owned(), |(h, p)| format!("{h:#010x} {p}%"));
+    format!("upper {} lower {} face {face}", z(s.shown_up, UPPER_LAYERS), z(s.shown_lo, LOWER_LAYERS))
 }
 
 /// Reads tan.json and tan_state.json. Call at start, before peds spawn, so they are drawn right at once.
@@ -469,5 +484,15 @@ mod tests {
         let d = unpack(pack(None, Some((last, 100)))).unwrap();
         assert_eq!(d.lower, Some((LOWER_LAYERS[last].layer, 100)));
         assert_ne!(pack(None, None), 0, "on with no tan yet is still dynamic (draws no tan)");
+        // The face follows the upper body: full body tan at 75% gives the face layer at the strength that meets it.
+        let full = UPPER_LAYERS.iter().position(|l| l.layer == 0xEB27_9B01).unwrap();
+        let d = unpack(pack(Some((full, 75)), None)).unwrap();
+        let (h, p) = d.face.unwrap();
+        assert_eq!(h, FACE_LAYER);
+        assert!((80..=90).contains(&p), "{p}");
+        // No upper tan, or an upper shape bare at the neck: no face tan.
+        assert_eq!(unpack(pack(None, Some((0, 50)))).unwrap().face, None);
+        let bare = UPPER_LAYERS.iter().position(|l| l.neck < 0.01).unwrap();
+        assert_eq!(unpack(pack(Some((bare, 60)), None)).unwrap().face, None);
     }
 }

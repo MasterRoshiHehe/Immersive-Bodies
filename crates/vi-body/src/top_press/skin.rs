@@ -1,0 +1,890 @@
+//! Her own body mesh, reshaped when she changes tops.
+//!
+//! Many people share the mesh of her trunk, and only she may change. So `body_details` gives her pieces the name of
+//! another mesh ([`own_model`]), whose files in `mods\stream\top_press` are copies of the same body. The copies carry a
+//! mark in their points ([`MARK`]), and only a mesh with that mark is ever written to.
+//!
+//! The rules of `face_mesh` for writing are kept: nothing while the played character changes or the game loads, nor for
+//! 8 s after it, and right before a write the mesh must still be there and hold what was left in it.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use super::shape::{self, Cell, Field, Held, V};
+use super::{DRAWABLES, HEADER, Piece, REACH};
+use crate::cloth_marks::pointer;
+use crate::face_mesh::{self, QUIET_MS, Renderer, plain, read_words, switch_busy, write_words};
+use crate::rva;
+use crate::wardrobe_studio::read_safe;
+
+/// `hand_fr1_000_nude_cull`, the trunk, arms and hands of most women, and `hand_fr1_000_full`, a mesh of the game that
+/// no clothes entry names.
+const SHARED: u64 = 0x7818_9D04_8620_5147;
+const OWN: u64 = 0x75B9_3D9E_79C5_132C;
+const FILES: [&str; 3] = ["hand_fr1_000_full.zdd", "hand_fr1_000_full+hi.zdd", "hand_fr1_000_full+lo.zdd"];
+/// The lowest bytes of the first points of our copies: less than 0.02 mm.
+const MARK: [u8; 8] = *b"TopPress";
+/// Levels of detail of a drawable.
+const LEVELS: [usize; 4] = [0x50, 0x58, 0x60, 0x68];
+
+/// A change of shape takes this long, in steps of this much.
+const EASE_MS: f32 = 350.0;
+const WRITE_MS: u64 = 30;
+const CHECK_MS: u64 = 1_000;
+const RETRY_MS: u64 = 2_000;
+/// The renderer draws from its own copy, which for a mesh that was just loaded can be made after ours was shown.
+const AGAIN_MS: [u64; 3] = [1_000, 3_000, 8_000];
+/// Points of one breast area in one mesh.
+const MOST: usize = 8_192;
+
+/// Which mesh her piece gets in place of `model`. `None`: leave it.
+pub fn own_model(model: u64) -> Option<u64> {
+    static THERE: OnceLock<bool> = OnceLock::new();
+    let there = || {
+        let dir = crate::state::store_root().parent().map(|mods| mods.join("stream").join("top_press"));
+        let there = dir.is_some_and(|dir| FILES.iter().all(|f| dir.join(f).is_file()));
+        tracing::info!("vi_body [top press]: her own body mesh is {}", if there { "installed" } else { "not installed, her skin stays as it is" });
+        there
+    };
+    (model == SHARED && *THERE.get_or_init(there)).then_some(OWN)
+}
+
+/// Is this mesh ours to change? `words`: its packed points.
+pub fn marked(words: &[u64]) -> bool {
+    words.len() > MARK.len() && MARK.iter().zip(words).all(|(m, w)| *m == *w as u8)
+}
+
+fn sub(a: V, b: V) -> V {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: V, b: V) -> V {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn dot(a: V, b: V) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn unit(a: V) -> V {
+    let l = dot(a, a).sqrt();
+    if l > 1e-12 { a.map(|v| v / l) } else { [0.0; 3] }
+}
+
+/// Where the axes of the packed fields go, and the box.
+#[derive(Clone, Copy, Debug)]
+struct Packing {
+    axes: [usize; 3],
+    base: V,
+    step: V,
+}
+
+impl Packing {
+    fn read(at: usize) -> Option<Self> {
+        let h = read_safe::<[u32; HEADER / 4]>(at)?;
+        let three = |i: usize| [h[i], h[i + 1], h[i + 2]].map(f32::from_bits);
+        let axes = [[2, 1, 0], [2, 0, 1], [0, 1, 2]].get(h[0x1B] as usize).copied()?;
+        let p = Self { axes, base: three(0x18), step: three(0x1C) };
+        (p.base.iter().all(|v| v.is_finite()) && p.step.iter().all(|v| v.is_finite() && *v > 0.0)).then_some(p)
+    }
+
+    /// The word of a point that lies `way` from where `word` is.
+    fn moved(&self, word: u64, way: V) -> u64 {
+        let f = [word >> 8 & 0xFF_FFFF, (word >> 32 & 0xFFFF) << 8 | word & 0xFF, word >> 48];
+        let [a, b, c] = std::array::from_fn(|k| {
+            let most = if k == 2 { 65_535.0 } else { 16_777_215.0 };
+            (f[k] as f64 + f64::from(way[self.axes[k]]) / f64::from(self.step[k])).round().clamp(0.0, most) as u64
+        });
+        b & 0xFF | a << 8 | (b >> 8) << 32 | c << 48
+    }
+}
+
+/// Normals: two 10-bit numbers of an octahedron.
+fn normal(w: u32) -> V {
+    let f = |v: u32| (v & 1023) as f32 / 1023.0 * 2.0 - 1.0;
+    let (x, y) = (f(w), f(w >> 10));
+    let z = 1.0 - x.abs() - y.abs();
+    let (x, y) = if z < 0.0 { ((1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y)) } else { (x, y) };
+    unit([x, y, z])
+}
+
+fn pack_normal(old: u32, n: V) -> u32 {
+    let s = (n[0].abs() + n[1].abs() + n[2].abs()).max(1e-12);
+    let [x, y, z] = n.map(|v| v / s);
+    let (x, y) = if z < 0.0 { ((1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y)) } else { (x, y) };
+    let f = |v: f32| ((v * 0.5 + 0.5) * 1023.0).round().clamp(0.0, 1023.0) as u32;
+    old & !0xF_FFFF | f(x) | f(y) << 10
+}
+
+/// Tangents: three 10-bit numbers and a side.
+fn pack_tangent(old: u32, n: V) -> u32 {
+    let t: V = std::array::from_fn(|k| (old >> (10 * k) & 1023) as f32 / 1023.0 * 2.0 - 1.0);
+    let along = dot(n, t);
+    let t = unit(std::array::from_fn(|k| t[k] - n[k] * along));
+    if t == [0.0; 3] {
+        return old;
+    }
+    let f = |v: f32| ((v * 0.5 + 0.5) * 1023.0).round() as u32;
+    old & 0xC000_0000 | f(t[0]) | f(t[1]) << 10 | f(t[2]) << 20
+}
+
+/// A run of words of a stream: where it starts, and what the game had there.
+struct Run {
+    at: usize,
+    own: Vec<u32>,
+}
+
+/// One vertex buffer of her own body: what never changes about it.
+pub struct Level {
+    /// The word of a piece that leads here, and the way on.
+    word: usize,
+    geometry: usize,
+    pub points: usize,
+    count: usize,
+    /// End of what is shown to the renderer after a write.
+    len: usize,
+    /// The middle drawable's nearest level: the one ogc-cloth reads.
+    middle: bool,
+    packing: Packing,
+    /// The moving part of the buffer: from the first to the last point near a breast.
+    first: usize,
+    own: Vec<u64>,
+    normals: Run,
+    tangents: Option<Run>,
+    /// Points near the breasts, those in one place together. `spots`: the points of `own` in each place.
+    pub places: Vec<(V, V)>,
+    held: Vec<Held>,
+    spots: Vec<Vec<u32>>,
+    /// Faces that move, as numbers of places, and of points that never move after them.
+    faces: Vec<[u32; 3]>,
+    fixed: Vec<V>,
+    neighbours: Vec<Vec<u32>>,
+}
+
+impl Level {
+    /// `None`: not a mesh of hers, or nothing of it is near the breasts.
+    fn read(word: usize, geometry: usize, middle: bool) -> Option<Level> {
+        let buffer = pointer(geometry + 8)?;
+        let points = pointer(buffer + 0x18)?;
+        let declaration = pointer(buffer + 0x40)?;
+        let count = (read_safe::<u32>(declaration + 0x138)? >> 10) as usize;
+        let whole = read_safe::<u32>(buffer + 8)? as usize * (read_safe::<u16>(buffer + 0xC)? & 0xFFF) as usize;
+        if !(MARK.len() + 1..=0x1_0000).contains(&count) {
+            return None;
+        }
+        // Offset of a stream with elements of this size and format.
+        let stream = |slot: usize, size: u8, format: u8| {
+            let at = read_safe::<u32>(declaration + 4 * slot)? as usize;
+            let fits = read_safe::<u8>(declaration + 0xD0 + slot)? == size && read_safe::<u8>(declaration + 0x104 + slot)? == format;
+            (fits && at >= HEADER && at + count * size as usize <= whole).then_some(at)
+        };
+        if stream(0, 8, 0x10)? != HEADER || !marked(&read_words(points + HEADER, MARK.len() + 1)?) {
+            return None;
+        }
+        let normals = stream(4, 4, 0x29)?;
+        let tangents = stream(10, 4, 0x18);
+        let packing = Packing::read(points)?;
+        let mut mesh = shape::Mesh::default();
+        super::geometry(geometry, &mut mesh)?;
+        let words = read_words(points + HEADER, count)?;
+
+        // Points in one place are one: textures have seams, the skin has none.
+        let mut place: HashMap<u64, u32> = HashMap::new();
+        let (mut at, mut of) = (Vec::new(), Vec::with_capacity(count));
+        for (i, w) in words.iter().enumerate() {
+            of.push(*place.entry(*w).or_insert_with(|| {
+                at.push(mesh.points[i]);
+                at.len() as u32 - 1
+            }));
+        }
+        let mut faces: Vec<[u32; 3]> = mesh.faces.iter().map(|f| f.map(|i| of[i as usize])).collect();
+        faces.retain(|[a, b, c]| a != b && b != c && a != c);
+        let mut facing = vec![[0.0f32; 3]; at.len()];
+        for f in &faces {
+            let n = face_normal(f.map(|i| at[i as usize]));
+            f.iter().for_each(|&i| (0..3).for_each(|k| facing[i as usize][k] += n[k]));
+        }
+        // Which side of a face is out is taken from the mesh's own normals.
+        let shown = read_u32(points + normals, count)?;
+        let same: f32 = (0..count).map(|i| dot(normal(shown[i]), unit(facing[of[i] as usize]))).sum();
+        if same < 0.0 {
+            facing.iter_mut().for_each(|n| *n = n.map(|v| -v));
+            faces.iter_mut().for_each(|f| f.swap(0, 1));
+        }
+
+        let holds: Vec<Option<Held>> = at.iter().map(|&p| shape::held(p)).collect();
+        let mut number = vec![u32::MAX; at.len()];
+        let (mut places, mut held) = (Vec::new(), Vec::new());
+        for (i, h) in holds.iter().enumerate() {
+            if let Some(h) = h {
+                number[i] = places.len() as u32;
+                places.push((at[i], unit(facing[i])));
+                held.push(*h);
+            }
+        }
+        if places.is_empty() || places.len() > MOST {
+            return None;
+        }
+        let moving = places.len();
+        faces.retain(|f| f.iter().any(|&i| (number[i as usize] as usize) < moving));
+        // The points around the moving ones turn with the faces they share: they come along, but stay in place.
+        let mut fixed = Vec::new();
+        for &i in faces.iter().flatten() {
+            if number[i as usize] == u32::MAX {
+                number[i as usize] = (moving + fixed.len()) as u32;
+                fixed.push(at[i as usize]);
+            }
+        }
+        faces.iter_mut().for_each(|f| *f = f.map(|i| number[i as usize]));
+        let mut neighbours = vec![Vec::new(); moving];
+        for f in &faces {
+            for k in 0..3 {
+                for (a, b) in [(f[k], f[(k + 1) % 3]), (f[(k + 1) % 3], f[k])] {
+                    if (a as usize) < moving && (b as usize) < moving && !neighbours[a as usize].contains(&b) {
+                        neighbours[a as usize].push(b);
+                    }
+                }
+            }
+        }
+        let mine: Vec<usize> = (0..count).filter(|&i| (number[of[i] as usize] as usize) < moving).collect();
+        let (first, last) = (*mine.first()?, *mine.last()?);
+        if first < MARK.len() || mine.len() > MOST {
+            return None;
+        }
+        let mut spots = vec![Vec::new(); moving];
+        mine.iter().for_each(|&i| spots[number[of[i] as usize] as usize].push((i - first) as u32));
+        let run = |from: usize| Some(Run { at: from + 4 * first, own: read_u32(points + from + 4 * first, last + 1 - first)? });
+        Some(Level {
+            word,
+            geometry,
+            points,
+            count,
+            len: normals.max(tangents.unwrap_or(0)) + 4 * count,
+            middle,
+            packing,
+            first,
+            own: words[first..=last].to_vec(),
+            normals: run(normals)?,
+            tangents: tangents.and_then(run),
+            places,
+            held,
+            spots,
+            faces,
+            fixed,
+            neighbours,
+        })
+    }
+
+    /// How far each place goes for this field.
+    fn ways(&self, field: &Field, cells: &[Cell]) -> Vec<f32> {
+        let mut way: Vec<f32> = self.held.iter().zip(cells).map(|(h, c)| field.at(*h, *c)).collect();
+        for _ in 0..2 {
+            let old = way.clone();
+            for (i, near) in self.neighbours.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+                let mean = near.iter().map(|&k| old[k as usize]).sum::<f32>() / near.len() as f32;
+                way[i] = (old[i] * 0.65 + mean * 0.35) * self.held[i].gives.max(self.held[i].swells).min(0.25) * 4.0;
+            }
+        }
+        way
+    }
+
+    /// The words of the moving part when every place has gone its way.
+    fn shaped(&self, way: &[f32]) -> Words {
+        let mut out = Words {
+            points: self.own.clone(),
+            normals: self.normals.own.clone(),
+            tangents: self.tangents.as_ref().map(|t| t.own.clone()),
+        };
+        if way.iter().all(|w| *w == 0.0) {
+            return out;
+        }
+        let moved: Vec<V> = self.places.iter().zip(way).map(|((p, n), w)| std::array::from_fn(|k| p[k] + n[k] * w)).collect();
+        let place = |i: u32| moved.get(i as usize).or_else(|| self.fixed.get(i as usize - moved.len())).copied().unwrap_or_default();
+        let mut facing = vec![[0.0f32; 3]; self.places.len()];
+        let mut before = facing.clone();
+        for f in &self.faces {
+            let (n, o) = (face_normal(f.map(place)), face_normal(f.map(|i| {
+                self.places.get(i as usize).map(|p| p.0).or_else(|| self.fixed.get(i as usize - moved.len()).copied()).unwrap_or_default()
+            })));
+            for &i in f {
+                if let (Some(a), Some(b)) = (facing.get_mut(i as usize), before.get_mut(i as usize)) {
+                    (0..3).for_each(|k| (a[k], b[k]) = (a[k] + n[k], b[k] + o[k]));
+                }
+            }
+        }
+        for (i, spots) in self.spots.iter().enumerate() {
+            let turn = sub(unit(facing[i]), unit(before[i]));
+            let go = self.places[i].1.map(|v| v * way[i]);
+            for &s in spots {
+                let s = s as usize;
+                if way[i] != 0.0 {
+                    out.points[s] = self.packing.moved(self.own[s], go);
+                }
+                if turn.iter().any(|v| v.abs() > 1e-4) {
+                    let old = normal(self.normals.own[s]);
+                    let n = unit(std::array::from_fn(|k| old[k] + turn[k]));
+                    out.normals[s] = pack_normal(self.normals.own[s], n);
+                    if let (Some(t), Some(own)) = (&mut out.tangents, &self.tangents) {
+                        t[s] = pack_tangent(own.own[s], n);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn is_worn(&self, worn: &[Piece]) -> bool {
+        worn.iter().any(|p| DRAWABLES.iter().any(|&w| p[w] as usize == self.word))
+    }
+
+    /// The mesh is still where it was found.
+    fn there(&self) -> bool {
+        pointer(self.geometry + 8).and_then(|b| pointer(b + 0x18)) == Some(self.points)
+            && read_words(self.points + HEADER, MARK.len() + 1).is_some_and(|w| marked(&w))
+    }
+
+    fn in_memory(&self) -> Option<Vec<u64>> {
+        read_words(self.points + HEADER + 8 * self.first, self.own.len())
+    }
+
+    fn write(&self, w: &Words) -> bool {
+        write_words(self.points + HEADER + 8 * self.first, &w.points)
+            && write_u32(self.points + self.normals.at, &w.normals)
+            && self.tangents.as_ref().zip(w.tangents.as_ref()).is_none_or(|(run, t)| write_u32(self.points + run.at, t))
+    }
+}
+
+struct Words {
+    points: Vec<u64>,
+    normals: Vec<u32>,
+    tangents: Option<Vec<u32>>,
+}
+
+fn face_normal([a, b, c]: [V; 3]) -> V {
+    cross(sub(b, a), sub(c, a))
+}
+
+fn read_u32(at: usize, n: usize) -> Option<Vec<u32>> {
+    let even = at & !7;
+    let words = read_words(even, (n * 4 + (at - even)).div_ceil(8))?;
+    Some(words.iter().flat_map(|w| [*w as u32, (*w >> 32) as u32]).skip((at - even) / 4).take(n).collect())
+}
+
+fn write_u32(at: usize, v: &[u32]) -> bool {
+    // An odd one at an end goes with what is beside it.
+    let even = at & !7;
+    let Some(mut words) = read_words(even, (v.len() * 4 + (at - even)).div_ceil(8)) else { return false };
+    for (i, v) in v.iter().enumerate() {
+        let i = i + (at - even) / 4;
+        let shift = 32 * (i & 1);
+        words[i / 2] = words[i / 2] & !(0xFFFF_FFFF << shift) | u64::from(*v) << shift;
+    }
+    write_words(even, &words)
+}
+
+/// Meshes of hers that these pieces lead to, other than the `known` ones.
+pub fn levels(worn: &[Piece], known: &[usize]) -> Vec<Arc<Level>> {
+    let mut out: Vec<Arc<Level>> = Vec::new();
+    for piece in worn {
+        for &w in &DRAWABLES {
+            let word = piece[w] as usize;
+            if !plain(word) {
+                continue;
+            }
+            let found = geometries(word).or_else(|| (0..REACH).step_by(8).filter_map(|o| pointer(word + o)).find_map(geometries));
+            for (level, geometry) in found.unwrap_or_default() {
+                let points = pointer(geometry + 8).and_then(|b| pointer(b + 0x18)).unwrap_or(0);
+                if known.contains(&points) || out.iter().any(|l| l.points == points) {
+                    continue;
+                }
+                out.extend(Level::read(word, geometry, w == 3 && level == 0).map(Arc::new));
+            }
+        }
+    }
+    out
+}
+
+/// Every geometry of the drawable at `at`, with its level of detail.
+fn geometries(at: usize) -> Option<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    for (level, o) in LEVELS.iter().enumerate() {
+        let Some(list) = pointer(at + o) else { continue };
+        let models = read_safe::<u16>(list + 8).filter(|&n| n > 0 && n <= 64)?;
+        let first = pointer(list)?;
+        for i in 0..usize::from(models) {
+            let model = pointer(first + 8 * i)?;
+            let (list, n) = (pointer(model + 8)?, read_safe::<u16>(model + 0x36).filter(|&n| n > 0 && n <= 256)?);
+            for k in 0..usize::from(n) {
+                out.push((level, pointer(list + 8 * k)?));
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A mesh of hers in memory and what is in it.
+struct Shown {
+    level: Arc<Level>,
+    cells: Vec<Cell>,
+    from: Vec<f32>,
+    now: Vec<f32>,
+    goal: Vec<f32>,
+    /// The points as left in memory.
+    left: Vec<u64>,
+    started: u64,
+    moving: bool,
+    /// Written, but the renderer has not been told; and how often it was told again.
+    unseen: bool,
+    again: usize,
+}
+
+impl Shown {
+    fn aim(&mut self, field: Option<&Field>, now: u64) {
+        let goal = match field {
+            Some(f) if self.cells.len() == self.level.places.len() => self.level.ways(f, &self.cells),
+            _ => vec![0.0; self.level.places.len()],
+        };
+        if goal.iter().zip(&self.goal).any(|(a, b)| (a - b).abs() > 2e-5) {
+            self.from.clone_from(&self.now);
+            (self.goal, self.started, self.moving) = (goal, now, true);
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// Whose outfit the skin follows: of her and her stand-in the one who changed last.
+    ped: usize,
+    worn: Vec<Piece>,
+    shown: Vec<Shown>,
+    /// The game's own points of each kind of mesh of hers, by the number of points: what a mesh holds that was just
+    /// loaded.
+    fresh: HashMap<usize, Vec<u64>>,
+    renderer: Option<Renderer>,
+    no_renderer: bool,
+    next_renderer: u64,
+    last_tick: u64,
+    quiet_until: u64,
+    next_write: u64,
+    next_check: u64,
+    told: bool,
+    cost_us: f32,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Points of her meshes that are already looked after.
+pub fn known() -> Vec<Arc<Level>> {
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().flat_map(|s| &s.shown).map(|s| s.level.clone()).collect()
+}
+
+/// Script thread: an outfit was read. `found`: meshes of hers with what lies over each of their places.
+pub fn wear(ped: usize, worn: &[Piece], found: Vec<(Arc<Level>, Vec<Cell>)>, field: Option<&Field>, now: u64) {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() && found.is_empty() {
+        return;
+    }
+    guard.get_or_insert_default().wear(ped, worn, found, field, now);
+}
+
+/// Script thread, each scan of the people around: the way the skin should go, `None` for none.
+pub fn aim(ped: usize, field: Option<&Field>, now: u64) {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut().filter(|s| s.ped == ped) {
+        s.shown.iter_mut().for_each(|m| m.aim(field, now));
+    }
+}
+
+/// Whose outfit the skin follows now.
+pub fn whose() -> Option<usize> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.ped)
+}
+
+/// Script thread, every tick.
+pub fn tick(now: u64) {
+    let base = rva::base();
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut().filter(|_| base != 0) {
+        s.tick(now, base, switch_busy(base));
+    }
+}
+
+impl State {
+    fn wear(&mut self, ped: usize, worn: &[Piece], found: Vec<(Arc<Level>, Vec<Cell>)>, field: Option<&Field>, now: u64) {
+        (self.ped, self.worn) = (ped, worn.to_vec());
+        for (level, cells) in found {
+            if let Some(s) = self.shown.iter_mut().find(|s| s.level.points == level.points) {
+                s.cells = cells;
+                continue;
+            }
+            let fresh = self.fresh.entry(level.count).or_insert_with(|| level.own.clone());
+            // A mesh that already holds a shape, not known any more: its own points can't be told from ours.
+            if *fresh != level.own {
+                tracing::warn!("vi_body [top press]: a body mesh of hers with {} points is not as it was made, it is left alone", level.count);
+                continue;
+            }
+            tracing::info!(
+                "vi_body [top press]: her own body mesh, {} points, {} places on the breasts{}",
+                level.count,
+                level.places.len(),
+                if level.middle { ", the middle one" } else { "" },
+            );
+            let still = vec![0.0; level.places.len()];
+            let left = level.own.clone();
+            self.shown.push(Shown {
+                level, cells, from: still.clone(), now: still.clone(), goal: still, left, started: now, moving: false, unseen: false, again: AGAIN_MS.len(),
+            });
+        }
+        self.shown.iter_mut().for_each(|m| m.aim(field, now));
+    }
+
+    fn tick(&mut self, now: u64, base: usize, busy: bool) {
+        let gap = self.last_tick != 0 && now.saturating_sub(self.last_tick) > 1_000;
+        self.last_tick = now;
+        if busy || gap {
+            self.quiet_until = now + QUIET_MS;
+        }
+        if now < self.quiet_until || self.shown.is_empty() || !self.find_renderer(now, base) {
+            return;
+        }
+        if now >= self.next_check {
+            self.next_check = now + CHECK_MS;
+            self.check(now);
+        }
+        let Some(renderer) = self.renderer.filter(|_| now >= self.next_write) else { return };
+        let start = std::time::Instant::now();
+        let (mut wrote, mut done) = (false, true);
+        for m in &mut self.shown {
+            let since = now.saturating_sub(m.started);
+            if m.moving {
+                if !m.level.is_worn(&self.worn) {
+                    continue;
+                }
+                if !m.level.there() || m.level.in_memory().as_ref() != Some(&m.left) {
+                    self.next_check = 0;
+                    done = false;
+                    continue;
+                }
+                let x = (since as f32 / EASE_MS).clamp(0.0, 1.0);
+                let x = x * x * (3.0 - 2.0 * x);
+                m.now = m.from.iter().zip(&m.goal).map(|(a, b)| a + (b - a) * x).collect();
+                let words = m.level.shaped(&m.now);
+                if m.level.middle {
+                    publish(self.ped, &m.level, &m.now, || m.level.write(&words));
+                } else {
+                    m.level.write(&words);
+                }
+                m.left = words.points;
+                (m.moving, m.unseen, m.again) = (since < EASE_MS as u64, true, 0);
+                wrote = true;
+                done &= !m.moving;
+            } else if AGAIN_MS.get(m.again).is_some_and(|t| since >= *t) {
+                m.again += 1;
+                m.unseen = m.level.is_worn(&self.worn) && m.level.there();
+            }
+            if m.unseen {
+                m.unseen = !face_mesh::show(renderer, base, m.level.points, m.level.len);
+            }
+        }
+        if wrote {
+            self.next_write = now + WRITE_MS;
+            self.cost_us = self.cost_us.max(start.elapsed().as_secs_f32() * 1e6);
+            self.told = false;
+        } else if done && !std::mem::replace(&mut self.told, true) {
+            let most = |f: fn(f32, f32) -> f32| self.shown.iter().flat_map(|m| &m.now).fold(0.0, |a, w| f(a, *w)) * 1e3;
+            tracing::info!(
+                "vi_body [top press]: {} meshes of her own body reshaped, {:.1} mm in to {:.1} mm out in the mesh, at most {:.0} us at once",
+                self.shown.len(),
+                -most(f32::min),
+                most(f32::max),
+                std::mem::take(&mut self.cost_us),
+            );
+        }
+    }
+
+    fn find_renderer(&mut self, now: u64, base: usize) -> bool {
+        if self.renderer.is_none() && !self.no_renderer && now >= self.next_renderer {
+            self.next_renderer = now + RETRY_MS;
+            match face_mesh::find_renderer(base) {
+                Ok(found) => self.renderer = found,
+                Err(why) => {
+                    tracing::warn!("vi_body [top press]: her skin stays as it is with this runner: {why}");
+                    self.no_renderer = true;
+                }
+            }
+        }
+        self.renderer.is_some()
+    }
+
+    /// Meshes that are gone are forgotten; one that was loaded again gets its shape again. One she does not wear now
+    /// stays known, for it can come back with our shape in it.
+    fn check(&mut self, now: u64) {
+        let fresh = &self.fresh;
+        self.shown.retain_mut(|m| {
+            if !m.level.there() {
+                if m.level.middle {
+                    withdraw(m.level.points);
+                }
+                return false;
+            }
+            let Some(words) = m.level.in_memory() else { return false };
+            if words == m.left {
+                return true;
+            }
+            if fresh.get(&m.level.count) == Some(&words) {
+                if m.level.middle {
+                    withdraw(m.level.points);
+                }
+                let still = vec![0.0; m.level.places.len()];
+                (m.from, m.now, m.left, m.started, m.moving) = (still.clone(), still, words, now, m.goal.iter().any(|g| *g != 0.0));
+                return true;
+            }
+            tracing::warn!("vi_body [top press]: something else changed a body mesh of hers, it is left alone");
+            if m.level.middle {
+                withdraw(m.level.points);
+            }
+            false
+        });
+    }
+}
+
+/// What ogc-cloth reads: the hand-over notes for the cloth mod.
+#[repr(C)]
+pub struct TopPress {
+    size: u32,
+    turn: AtomicU32,
+    person: AtomicUsize,
+    points: AtomicUsize,
+    count: AtomicU32,
+    used: AtomicU32,
+    by: AtomicUsize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Pressed {
+    point: u32,
+    way: V,
+}
+
+static BLOCK: TopPress = TopPress {
+    size: size_of::<TopPress>() as u32,
+    turn: AtomicU32::new(0),
+    person: AtomicUsize::new(0),
+    points: AtomicUsize::new(0),
+    count: AtomicU32::new(0),
+    used: AtomicU32::new(0),
+    by: AtomicUsize::new(0),
+};
+
+/// Null until her own body was found once.
+pub fn block() -> *const TopPress {
+    if BLOCK.by.load(Ordering::Acquire) == 0 { std::ptr::null() } else { &BLOCK }
+}
+
+/// Runs `change` with the block marked as being written.
+fn turn(change: impl FnOnce()) {
+    let odd = BLOCK.turn.load(Ordering::Relaxed) | 1;
+    BLOCK.turn.store(odd, Ordering::Relaxed);
+    fence(Ordering::SeqCst);
+    change();
+    BLOCK.turn.store(odd.wrapping_add(1), Ordering::Release);
+}
+
+/// Writes the mesh and says what is in it, as one step for a reader.
+fn publish(person: usize, level: &Level, way: &[f32], write: impl FnOnce() -> bool) {
+    static LIST: OnceLock<usize> = OnceLock::new();
+    let list = *LIST.get_or_init(|| Box::leak(vec![Pressed::default(); MOST].into_boxed_slice()).as_mut_ptr() as usize);
+    turn(|| {
+        write();
+        let mut used = 0;
+        for ((spots, (_, n)), w) in level.spots.iter().zip(&level.places).zip(way).filter(|(_, w)| **w != 0.0) {
+            for s in spots {
+                let p = Pressed { point: (level.first + *s as usize) as u32, way: n.map(|v| v * w) };
+                unsafe { (list as *mut Pressed).add(used).write_volatile(p) };
+                used += 1;
+            }
+        }
+        BLOCK.person.store(if used > 0 { person } else { 0 }, Ordering::Relaxed);
+        BLOCK.points.store(level.points, Ordering::Relaxed);
+        BLOCK.count.store(level.count as u32, Ordering::Relaxed);
+        BLOCK.used.store(used as u32, Ordering::Relaxed);
+        BLOCK.by.store(list, Ordering::Release);
+    });
+}
+
+/// The mesh at `points` holds nothing of ours any more.
+fn withdraw(points: usize) {
+    if BLOCK.points.load(Ordering::Relaxed) == points {
+        turn(|| {
+            BLOCK.person.store(0, Ordering::Relaxed);
+            BLOCK.used.store(0, Ordering::Relaxed);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::shape::Mesh;
+    use super::*;
+
+    const VIRTUAL: u64 = 0x5000_0000;
+    const PHYSICAL: u64 = 0x6000_0000;
+
+    /// A model file as the game has it in memory: its two blocks, with the pointers turned into real ones. Never freed.
+    fn load(raw: &[u8]) -> usize {
+        let size = (u32::from_le_bytes(raw[8..12].try_into().unwrap()) & 0x7FFF_FFF0) as usize;
+        let data = &raw[16..];
+        let mut words: Vec<u64> = data.chunks(8).map(|c| {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            u64::from_le_bytes(b)
+        }).collect();
+        let base = words.as_ptr() as u64;
+        for w in &mut words[..size / 8] {
+            if (VIRTUAL..VIRTUAL + size as u64).contains(w) {
+                *w += base - VIRTUAL;
+            } else if (PHYSICAL..PHYSICAL + (data.len() - size) as u64).contains(w) {
+                *w += base + size as u64 - PHYSICAL;
+            }
+        }
+        let at = Box::leak(words.into_boxed_slice()).as_ptr() as usize;
+        (at..at + size).step_by(16).find(|&o| pointer(o + LEVELS[0]).is_some() && geometries(o).is_some()).expect("a drawable")
+    }
+
+    /// A garment: number of points, number of faces, points, faces.
+    fn garment(b: &[u8]) -> Mesh {
+        let word = |i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+        let n = word(0) as usize;
+        Mesh {
+            points: (0..n).map(|i| std::array::from_fn(|k| f32::from_bits(word(2 + 3 * i + k)))).collect(),
+            faces: (0..word(1) as usize).map(|i| std::array::from_fn(|k| word(2 + 3 * n + 3 * i + k))).collect(),
+        }
+    }
+
+    fn piece(words: [usize; 3]) -> Piece {
+        let mut p = [0u64; super::super::PIECE_WORDS];
+        DRAWABLES.iter().zip(words).for_each(|(&w, at)| p[w] = at as u64);
+        p
+    }
+
+    unsafe extern "system" fn filled(_: *const [u64; 3], _: usize, _: usize) {}
+
+    /// With TOP_PRESS_BODY (folder of the three files) and TOP_PRESS_TOPS (garments written by tools/export.py, by `;`): her real body under
+    /// real tops. The files are the game's, so they are not part of the source.
+    #[test]
+    fn real_body_under_real_tops() {
+        let (Ok(dir), Ok(tops)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_TOPS")) else { return };
+        let body = |f: usize| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap());
+        // Middle, near, far, as in a piece.
+        let own = piece([body(0), body(1), body(2)]);
+        let mut base = vec![0u64; 8];
+        (0..8).for_each(|i| base[i] = 1);
+        for top in tops.split(';') {
+            let Some(cloth) = shape::look(&garment(&std::fs::read(top).unwrap())).1 else { println!("{top}: not over the breasts"); continue };
+            let mut field = Field::solve(&cloth.cells, 1.0, 2.1);
+            let (start, cloth) = (std::time::Instant::now(), [cloth]);
+            field.swell(&shape::cells_at(&cloth, shape::patch()));
+            let levels = levels(&[own], &[]);
+            let read = start.elapsed();
+            assert_eq!(levels.len(), 4, "every level of detail");
+            assert_eq!(levels.iter().filter(|l| l.middle).count(), 1);
+            let mut line = String::new();
+            for l in &levels {
+                let cells = shape::cells_at(&cloth, &l.places);
+                let way = l.ways(&field, &cells);
+                let t = std::time::Instant::now();
+                let words = l.shaped(&way);
+                let took = t.elapsed();
+                let (deep, out) = way.iter().fold((0.0f32, 0.0f32), |a, w| (a.0.min(*w), a.1.max(*w)));
+                assert!(way.iter().all(|w| w.is_finite()) && deep >= -0.013 && out <= 0.0115, "{deep} {out}");
+                // What is in the words is what was asked for, and no normal turns over.
+                let dir = |w: &Words, i: usize| normal(w.normals[i]);
+                let same = l.shaped(&vec![0.0; way.len()]);
+                assert!(same.points == l.own && same.normals == l.normals.own);
+                let mut most = 0.0f32;
+                for (i, spots) in l.spots.iter().enumerate() {
+                    for &s in spots {
+                        let s = s as usize;
+                        assert_eq!(words.points[s], words.points[spots[0] as usize], "no crack in the skin");
+                        most = most.max(dot(dir(&words, s), dir(&same, s)).clamp(-1.0, 1.0).acos().to_degrees());
+                    }
+                    assert!(way[i] == 0.0 || l.held[i].gives.max(l.held[i].swells) > 0.0);
+                }
+                // Neck and waist stay exactly as they are.
+                assert!(l.places.iter().all(|(p, _)| (0.12..0.40).contains(&p[2])), "only the breasts");
+                line += &format!(" | {}: {} places {:.1}..{:.1} mm, turn {most:.0} deg, {:.0} us", l.count, way.len(), deep * 2.1e3, out * 2.1e3, took.as_secs_f64() * 1e6);
+            }
+            println!("{} read {:.1} ms{line}", top.rsplit('/').next().unwrap(), read.as_secs_f64() * 1e3);
+            if let Ok(to) = std::env::var("TOP_PRESS_OUT") {
+                let l = &levels.iter().find(|l| l.count == 10440).unwrap_or(&levels[0]);
+                let way = l.ways(&field, &shape::cells_at(&cloth, &l.places));
+                let text: String = l.places.iter().zip(&way).map(|((p, n), w)| format!("{} {} {} {} {} {} {w}\n", p[0], p[1], p[2], n[0], n[1], n[2])).collect();
+                let faces: String = l.faces.iter().filter(|f| f.iter().all(|&i| (i as usize) < l.places.len())).map(|f| format!("f {} {} {}\n", f[0], f[1], f[2])).collect();
+                std::fs::write(format!("{to}/{}.txt", top.rsplit('/').next().unwrap()), text + &faces).unwrap();
+            }
+
+            // The whole way: worn, eased in, told to ogc-cloth, and everything back when the top comes off.
+            let mut s = State { renderer: Some(Renderer::Whole(filled)), ..State::default() };
+            let found = |c: &[shape::Cloth]| levels.iter().map(|l| (l.clone(), shape::cells_at(c, &l.places))).collect::<Vec<_>>();
+            let before: Vec<_> = levels.iter().map(|l| (l.in_memory().unwrap(), read_u32(l.points + l.normals.at, l.own.len()).unwrap())).collect();
+            // Windows of the renderer: any memory that is not zero will do.
+            let mut game = vec![0u8; 16];
+            let base = game.as_mut_ptr() as usize;
+            let mut now = 10_000;
+            let mut run = |s: &mut State, ms: u64| for _ in 0..ms / 16 {
+                now += 16;
+                s.tick(now, base, false);
+                let b = &BLOCK;
+                assert_eq!(b.turn.load(Ordering::Relaxed) % 2, 0);
+            };
+            s.wear(7, &[own], found(&cloth), Some(&field), 10_000);
+            run(&mut s, 800);
+            let middle = levels.iter().find(|l| l.middle).unwrap();
+            let used = BLOCK.used.load(Ordering::Relaxed) as usize;
+            assert_eq!((BLOCK.person.load(Ordering::Relaxed), BLOCK.points.load(Ordering::Relaxed)), (7, middle.points));
+            let list = unsafe { std::slice::from_raw_parts(BLOCK.by.load(Ordering::Relaxed) as *const Pressed, used) };
+            assert!(used > 100 && list.iter().all(|p| p.point < BLOCK.count.load(Ordering::Relaxed)));
+            // The block says what is in the mesh.
+            let words = read_words(middle.points + HEADER, middle.count).unwrap();
+            for p in list {
+                let i = p.point as usize - middle.first;
+                let want = middle.packing.moved(middle.own[i], p.way);
+                assert_eq!(words[p.point as usize], want);
+            }
+            assert!(marked(&words));
+            s.wear(7, &[own], found(&[]), None, 11_000);
+            run(&mut s, 800);
+            assert_eq!(BLOCK.person.load(Ordering::Relaxed), 0);
+            for (l, (p, n)) in levels.iter().zip(&before) {
+                assert!(l.in_memory().as_ref() == Some(p) && read_u32(l.points + l.normals.at, l.own.len()).as_ref() == Some(n), "back as it was");
+            }
+        }
+    }
+
+    #[test]
+    fn words_go_there_and_back() {
+        let p = Packing { axes: [2, 1, 0], base: [-0.1, -0.6, -0.3], step: [3.4e-8, 7.0e-8, 6.0e-6] };
+        let word = 0x8123_4567_89AB_CDEF;
+        assert_eq!(p.moved(word, [0.0; 3]), word);
+        let there = p.moved(word, [0.003, -0.004, 0.005]);
+        let back = p.moved(there, [-0.003, 0.004, -0.005]);
+        let f = |q: u64| [q >> 8 & 0xFF_FFFF, (q >> 32 & 0xFFFF) << 8 | q & 0xFF, q >> 48];
+        assert!(there != word && f(back).iter().zip(f(word)).all(|(a, b)| a.abs_diff(b) <= 1));
+        for n in [[0.0, 0.0, 1.0], [0.3, -0.8, -0.5], [-0.9, 0.1, -0.1]] {
+            let n = unit(n);
+            assert!(dot(normal(pack_normal(0x8000_0000, n)), n) > 0.9999);
+            let t = pack_tangent(0x4000_0000 | 1023 | 511 << 10 | 511 << 20, n);
+            let v: V = std::array::from_fn(|k| (t >> (10 * k) & 1023) as f32 / 1023.0 * 2.0 - 1.0);
+            assert!(dot(v, n).abs() < 0.004 && t >> 30 == 1);
+        }
+    }
+
+    #[test]
+    fn a_mesh_without_the_mark_is_not_hers() {
+        assert!(!marked(&[0; 20]) && !marked(&[]));
+        let mut w = vec![0xAB00u64; 20];
+        w.iter_mut().zip(MARK).for_each(|(w, m)| *w |= u64::from(m));
+        assert!(marked(&w));
+        assert_eq!(own_model(1), None);
+    }
+}

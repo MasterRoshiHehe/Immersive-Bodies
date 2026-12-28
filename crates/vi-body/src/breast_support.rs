@@ -496,7 +496,10 @@ pub(crate) fn tightness(worn: &[WornPiece]) -> f32 {
 
 fn tightness_in(items: &Items, worn: &[WornPiece]) -> f32 {
     let of = |p: &WornPiece| entry_in(items, p).and_then(|e| e.more.get("tightness")?.as_f64()).map(|x| (x as f32).clamp(0.0, 2.0)).unwrap_or_else(|| default_tightness(p.slot, p.item));
-    worn.iter().filter(|p| p.item != 0).map(of).fold(0.0, f32::max)
+    // The game puts its own bra under many tops and hides it: it only counts when nothing else is worn over the breasts.
+    let most = |bra: bool| worn.iter().filter(|p| p.item != 0 && (p.item == GAME_BRA) == bra).map(of).fold(0.0, f32::max);
+    let tops = most(false);
+    if tops > 0.0 { tops } else { most(true) }
 }
 
 #[cfg(test)]
@@ -562,6 +565,8 @@ pub(crate) mod tests {
         let items = parse(r#"{"items": {"0xE010": {"tightness": 1.4}, "0xE011": {"tightness": 9, "sag": 0.2}}}"#).unwrap();
         assert_eq!(parse(&write(&items)).unwrap(), items);
         let tightness = |worn: &[WornPiece]| tightness_in(&items, worn);
+        assert_eq!(tightness(&[w(GAME_BRA, 0, 0xDC6B_933B), w(1, 0, CLOSED[0])]), 0.7, "the game's hidden bra does not make a loose top tight");
+        assert_eq!(tightness(&[w(GAME_BRA, 0, 0xDC6B_933B)]), 1.0);
         let (tee, jacket, bra, shoes) = (0xB717_4333, 0x70D4_BE6A, 0xA997_270C, 0xD7C6_BADD);
         assert_eq!(tightness(&[w(0xE010, 1, tee)]), 1.4);
         assert_eq!(tightness(&[w(0xE011, 1, tee)]), 2.0);

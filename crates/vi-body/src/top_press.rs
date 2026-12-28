@@ -5,23 +5,23 @@
 //! space and at one size, so no pose is needed and nothing of this runs in every frame: `jiggle` only adds the finished
 //! way to the breast bones.
 //!
-//! The shape of the skin itself ([`shape::Field`]) is worked out too, but not shown yet: her body mesh is used by other
-//! people as well, and only she may change. [`others_with`] counts them for the log. ogc-cloth asks for the skin's way
-//! with [`vi_body_top_press`].
+//! The skin itself is reshaped once for each change of clothes ([`skin`]), in a copy of the body mesh that only she has.
+//! ogc-cloth asks for the skin's way with [`vi_body_top_press`].
 //!
 //! How the game lays out a mesh is from vicerpf's docs/FORMAT.md (MIT), JUNKYARD's part.py and ogc-cloth (GPL-3).
 
 mod data;
 pub(crate) mod shape;
+pub(crate) mod skin;
 
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::cloth_marks::pointer;
 use crate::face_mesh::{plain, read_words};
 use crate::rva;
 use crate::wardrobe_studio::read_safe;
 pub(crate) use shape::Press;
-use shape::{Cells, Field, Mesh, Over, V};
+use shape::{Cell, Cells, Cloth, Field, Mesh, Over, V};
 
 const PIECE_WORDS: usize = 10;
 const MAX_PIECES: u32 = 64;
@@ -147,6 +147,11 @@ fn mesh_of(piece: &Piece) -> Option<Mesh> {
     })
 }
 
+/// Does this piece show the body mesh that is hers alone? It may hold our shape, so it is not measured again.
+fn is_own_skin(piece: &Piece) -> bool {
+    !skin::levels(std::slice::from_ref(piece), &[]).is_empty()
+}
+
 /// What was found over her breasts.
 #[derive(Clone, Default)]
 struct Found {
@@ -154,31 +159,57 @@ struct Found {
     /// How many of the pieces are cloth over the breasts, and how many could not be read.
     tops: usize,
     unread: usize,
+    cloth: Arc<Vec<Cloth>>,
+    /// What lies over [`shape::patch`].
+    patch: Arc<Vec<Cell>>,
     /// Words of the pieces that are her skin.
     skin: Vec<u64>,
+    /// The meshes of hers alone, with what lies over each of their places.
+    own: Vec<(Arc<skin::Level>, Vec<Cell>)>,
+    /// How many others show the same skin.
+    others: usize,
     took_ms: f32,
 }
 
-fn find(pieces: &[Piece]) -> Found {
+/// `before`: what was found the last time. `hers`: she and her stand-in.
+fn find(pieces: &[Piece], before: Option<&Found>, hers: &[usize], people: &[usize]) -> Found {
     let start = std::time::Instant::now();
     let (mut out, mut tops) = (Found::default(), Vec::new());
     for piece in pieces {
-        match mesh_of(piece).as_ref().map(shape::cells) {
+        if is_own_skin(piece) {
+            out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0));
+            continue;
+        }
+        match mesh_of(piece).as_ref().map(shape::look) {
             None => out.unread += 1,
-            Some(Over::Cloth(c)) => tops.push(c),
-            Some(Over::Skin) => out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0)),
-            Some(Over::Nothing) => {}
+            Some((Over::Skin, _)) => out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0)),
+            Some((_, cloth)) => tops.extend(cloth),
         }
     }
     out.tops = tops.len();
-    out.cells = shape::together(&tops);
+    out.cells = shape::together(&tops.iter().map(|c| c.cells).collect::<Vec<_>>());
+    out.cloth = Arc::new(tops);
+    if let Some(b) = before.filter(|b| b.tops == out.tops && b.unread == 0) {
+        // The same outfit again: the first reading stays.
+        if let (Some(old), Some(new)) = (&b.cells, &out.cells)
+            && shape::alike(old, new)
+        {
+            (out.cells, out.cloth) = (b.cells, b.cloth.clone());
+        }
+    }
+    out.patch = Arc::new(shape::cells_at(&out.cloth, shape::patch()));
+    let mut own = skin::known();
+    let points: Vec<usize> = own.iter().map(|l| l.points).collect();
+    own.extend(skin::levels(pieces, &points));
+    out.own = own.into_iter().map(|l| (l.clone(), shape::cells_at(&out.cloth, &l.places))).collect();
+    out.others = others_with(&out.skin, hers, people);
     out.took_ms = start.elapsed().as_secs_f32() * 1e3;
     out
 }
 
 /// How many of these people show the same skin mesh as she does.
-fn others_with(skin: &[u64], ped: usize, people: &[usize]) -> usize {
-    people.iter().filter(|&&p| p != ped && pieces(p).iter().flatten().any(|w| *w != 0 && skin.contains(w))).count()
+fn others_with(skin: &[u64], hers: &[usize], people: &[usize]) -> usize {
+    people.iter().filter(|&&p| !hers.contains(&p) && pieces(p).iter().flatten().any(|w| *w != 0 && skin.contains(w))).count()
 }
 
 #[derive(Default)]
@@ -193,6 +224,7 @@ struct Watch {
     /// For what the way was worked out last.
     of: Option<(u32, u32)>,
     press: Press,
+    field: Option<Field>,
     looked: u64,
     seen: u64,
 }
@@ -214,59 +246,83 @@ pub(crate) fn tick(ped: usize, now: u64, tight: f32, size: f32, people: &[usize]
         }
         all.push(Watch { ped, since: now, ..Watch::default() });
     }
+    let hers: Vec<usize> = all.iter().map(|w| w.ped).collect();
     let Some(w) = all.iter_mut().find(|w| w.ped == ped) else { return Press::default() };
     w.seen = now;
+    let mut read = false;
     if now.saturating_sub(w.looked) >= LOOK_MS {
         w.looked = now;
-        w.step(now, pieces(ped), people);
+        read = w.step(now, pieces(ped), &hers, people);
+        // Her stand-in left: the skin follows her own outfit again.
+        read |= w.found.is_some() && skin::whose().is_some_and(|p| !hers.contains(&p));
     }
-    w.press(tight, size)
+    let of = w.of;
+    let press = w.press(tight, size);
+    if let Some(f) = w.found.as_ref().filter(|_| read || of != w.of) {
+        let field = w.field.as_ref().filter(|_| f.others == 0);
+        if read {
+            skin::wear(ped, &w.worn, f.own.clone(), field, now);
+        } else {
+            skin::aim(ped, field, now);
+        }
+    }
+    press
 }
 
 impl Watch {
-    fn step(&mut self, now: u64, worn: Vec<Piece>, people: &[usize]) {
+    /// `true` when an outfit was read.
+    fn step(&mut self, now: u64, worn: Vec<Piece>, hers: &[usize], people: &[usize]) -> bool {
         // What she wears can read as nothing for a moment while it changes.
         if worn.is_empty() {
-            return;
+            return false;
         }
+        let mut read = false;
         if worn != self.worn {
             (self.worn, self.since, self.reads, self.job) = (worn, now, 0, None);
         }
         if let Some(rx) = &self.job {
             match rx.try_recv() {
                 Ok(found) => {
-                    let same = self.found.as_ref().is_some_and(|f| f.cells == found.cells && f.skin == found.skin);
+                    let same = self.found.as_ref().is_some_and(|f| f.cells == found.cells && f.skin == found.skin && f.own.len() == found.own.len());
                     if !same || self.reads == 1 {
                         tracing::info!(
                             "vi_body [top press]: {} of {} pieces lie over the breasts ({} unread), {} of 130 points covered, read in {:.0} ms; \
-                             her skin mesh is worn by {} of {} others around",
+                             {} meshes of her own body, her skin mesh is worn by {} of {} others around",
                             found.tops,
                             self.worn.len(),
                             found.unread,
                             found.cells.map_or(0, |c| c.iter().flatten().filter(|c| c.height.is_some()).count()),
                             found.took_ms,
-                            others_with(&found.skin, self.ped, people),
+                            found.own.len(),
+                            found.others,
                             people.len().saturating_sub(1),
                         );
                     }
-                    (self.found, self.of, self.job) = (Some(found), None, None);
+                    let same = self.found.as_ref().is_some_and(|f| f.cells == found.cells);
+                    if !same {
+                        self.of = None;
+                    }
+                    (self.found, self.job) = (Some(found), None);
+                    read = true;
                 }
-                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Empty) => return false,
                 Err(mpsc::TryRecvError::Disconnected) => self.job = None,
             }
         }
         let due = match self.reads {
             0 => STEADY_MS,
             n if n <= AGAIN_MS.len() => AGAIN_MS[n - 1],
-            _ => return,
+            _ => return read,
         };
         if now.saturating_sub(self.since) >= due {
             self.reads += 1;
             let (tx, rx) = mpsc::channel();
-            let worn = self.worn.clone();
-            let started = std::thread::Builder::new().name("vi_body top press".into()).spawn(move || tx.send(find(&worn)));
+            let (worn, before, hers, people) = (self.worn.clone(), self.found.clone(), hers.to_vec(), people.to_vec());
+            let job = move || tx.send(find(&worn, before.as_ref(), &hers, &people));
+            let started = std::thread::Builder::new().name("vi_body top press".into()).spawn(job);
             self.job = started.is_ok().then_some(rx);
         }
+        read
     }
 
     fn press(&mut self, tight: f32, size: f32) -> Press {
@@ -275,14 +331,17 @@ impl Watch {
         if self.of != Some(of) {
             self.of = Some(of);
             let cells = self.found.as_ref().and_then(|f| f.cells).filter(|_| of.0 > 0);
+            self.field = None;
             self.press = cells.map_or(Press::default(), |c| {
                 let (tight, size) = (of.0 as f32 / 40.0, of.1 as f32 / 40.0);
-                let field = Field::solve(&c, tight, size);
+                let mut field = Field::solve(&c, tight, size);
+                field.swell(self.found.as_ref().map_or(&[], |f| &f.patch));
+                self.field = Some(field);
                 let press = field.press(size);
-                let (deep, out) = field.0.iter().flatten().fold((0.0f32, 0.0f32), |a, d| (a.0.max(-d), a.1.max(*d)));
+                let (deep, out) = field.way.iter().flatten().fold((0.0f32, 0.0f32), |a, d| (a.0.max(-d), a.1.max(*d)));
                 let way = press.way.map(|w| w.map(|v| (v * 1e4).round() / 10.0));
                 tracing::info!(
-                    "vi_body [top press]: tightness {tight:.2}, breasts {size:.2}x: skin would go {:.1} mm in and {:.1} mm out, bones go {way:?} mm",
+                    "vi_body [top press]: tightness {tight:.2}, breasts {size:.2}x: skin goes {:.1} mm in and {:.1} mm out, bones go {way:?} mm",
                     deep * size * 1e3,
                     out * size * 1e3,
                 );
@@ -293,10 +352,10 @@ impl Watch {
     }
 }
 
-/// For ogc-cloth: how far each point of her body mesh was moved. Null while the skin itself is left alone.
+/// For ogc-cloth: how far each point of her body mesh was moved. Null until her own mesh was found.
 #[unsafe(no_mangle)]
-pub extern "C" fn vi_body_top_press() -> *const core::ffi::c_void {
-    std::ptr::null()
+pub extern "C" fn vi_body_top_press() -> *const skin::TopPress {
+    skin::block()
 }
 
 #[cfg(test)]
@@ -434,12 +493,12 @@ mod tests {
     fn a_low_top_presses_in_under_its_cloth_and_out_over_its_edge() {
         let Over::Cloth(c) = shape::cells(&shell(0.003, middle())) else { panic!("cloth") };
         let field = Field::solve(&c, 1.0, 1.8);
-        for (cells, way) in c.iter().zip(&field.0) {
+        for (cells, way) in c.iter().zip(&field.way) {
             for (c, d) in cells.iter().zip(way) {
                 assert!((-0.025..=0.014).contains(&(d * 1.8)) && (c.height.is_none() || *d < 0.004), "{c:?} {d}");
             }
         }
-        assert!(field.0.iter().flatten().any(|d| *d < -0.003) && field.0.iter().flatten().any(|d| *d > 0.001));
+        assert!(field.way.iter().flatten().any(|d| *d < -0.003) && field.way.iter().flatten().any(|d| *d > 0.001));
         assert_eq!(shape::cells(&shell(0.0, f32::MAX)), Over::Skin);
         let mut skirt = shell(0.003, f32::MAX);
         skirt.points.iter_mut().for_each(|p| p[2] -= 0.4);
@@ -458,15 +517,16 @@ mod tests {
         let mut w = Watch { ped: her, since: 1_000, ..Watch::default() };
         let run = |w: &mut Watch, from: u64, ms: u64| {
             for now in (from..from + ms).step_by(50) {
-                w.step(now, pieces(her), &people);
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                w.step(now, pieces(her), &[her], &people);
+                // The reading is on its own thread: give it time on a busy machine too.
+                std::thread::sleep(std::time::Duration::from_millis(if w.job.is_some() { 20 } else { 1 }));
             }
         };
         run(&mut w, 1_000, 300);
         assert!(w.job.is_none() && w.found.is_none(), "not while she changes");
         run(&mut w, 1_300, 1_500);
         let found = w.found.clone().expect("read");
-        assert_eq!((found.tops, found.unread, others_with(&found.skin, her, &people)), (1, 0, 1));
+        assert_eq!((found.tops, found.unread, found.others), (1, 0, 1));
         assert_ne!(w.press(1.0, 1.8), Press::default());
         assert_eq!(w.press(0.0, 1.8), Press::default(), "switched off");
         run(&mut w, 2_800, 12_000);

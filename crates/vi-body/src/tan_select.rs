@@ -14,6 +14,7 @@ pub(crate) const MIN_LEVEL: f32 = 0.03;
 pub(crate) const SWITCH_GAIN: f32 = 0.85;
 
 /// Best scale and error of one layer for these levels.
+#[cfg(test)]
 fn fit(levels: &[f32; 8], profile: &[f32; 8], w: &[f32; 8]) -> (f32, f32) {
     let (mut lp, mut pp) = (0.0f32, 0.0f32);
     for i in 0..8 {
@@ -25,6 +26,8 @@ fn fit(levels: &[f32; 8], profile: &[f32; 8], w: &[f32; 8]) -> (f32, f32) {
     (s, err)
 }
 
+/// Single-zone picker, kept for tests (the live picker is `pick_pair`).
+#[cfg(test)]
 /// (layer index, strength 0..1) for one zone, keeping `current` unless another fits clearly better.
 pub(crate) fn pick(
     levels: &[f32; 8],
@@ -236,8 +239,8 @@ mod tests {
         assert!(pick_up([0.01; 8]).is_none());
         // Two made-up shapes; levels halfway between them: whichever is shown stays shown.
         let two = [
-            TanLayer { layer: 1, item: "a", profile: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], edge: [0.0; 2] },
-            TanLayer { layer: 2, item: "b", profile: [1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 0.2, 0.2], edge: [0.0; 2] },
+            TanLayer { layer: 1, item: "a", profile: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], edge: [0.0; 2], neck: 0.0 },
+            TanLayer { layer: 2, item: "b", profile: [1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 0.2, 0.2], edge: [0.0; 2], neck: 0.0 },
         ];
         let w = [1.0; 8];
         let mid = [0.5, 0.5, 0.5, 0.5, 0.05, 0.05, 0.05, 0.05];

@@ -67,6 +67,25 @@ fn skin() -> impl Iterator<Item = (usize, usize, &'static MadePoint)> {
     [&LEFT, &RIGHT].into_iter().enumerate().flat_map(|(side, p)| p.iter().enumerate().map(move |(i, p)| (side, i, p)))
 }
 
+/// The skin around the breasts, for [`cells_at`] and [`Field::swell`].
+pub fn patch() -> &'static [(V, V)] {
+    &SKIN
+}
+
+/// What holds each point of the patch, and its area.
+fn patch_holds() -> &'static [(Option<Held>, f32)] {
+    static HOLDS: std::sync::OnceLock<Vec<(Option<Held>, f32)>> = std::sync::OnceLock::new();
+    HOLDS.get_or_init(|| {
+        let mut out: Vec<_> = SKIN.iter().map(|(p, _)| (held(*p), 0.0)).collect();
+        for f in &SKIN_FACES {
+            let [a, b, c] = f.map(|i| SKIN[i as usize].0);
+            let third = len(cross(sub(b, a), sub(c, a))) / 6.0;
+            f.iter().for_each(|&i| out[i as usize].1 += third);
+        }
+        out
+    })
+}
+
 /// Where the line from `o` along `n` meets the face.
 fn meets(o: V, n: V, [a, b, c]: [V; 3]) -> Option<f32> {
     let (e, f) = (sub(b, a), sub(c, a));
@@ -152,7 +171,31 @@ impl Grid {
     }
 }
 
+/// A garment that lies over the breasts, kept so that any place on the skin can be compared with it later.
+pub struct Cloth {
+    grid: Grid,
+    /// Places on the skin with cloth over them, and without.
+    under: Vec<V>,
+    bare: Vec<V>,
+    pub cells: Cells,
+}
+
+impl Cloth {
+    /// The garment over a place on the skin that faces `n`.
+    fn cell(&self, p: V, n: V) -> Cell {
+        let height = self.grid.lowest(p, n);
+        let other = if height.is_some() { &self.bare } else { &self.under };
+        let way = other.iter().map(|q| len(sub(*q, p))).fold(f32::MAX, f32::min);
+        Cell { height, edge: if way < f32::MAX { (way - STEP * 0.5).max(0.0) } else { way } }
+    }
+}
+
+#[cfg(test)]
 pub fn cells(mesh: &Mesh) -> Over {
+    look(mesh).0
+}
+
+pub fn look(mesh: &Mesh) -> (Over, Option<Cloth>) {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for (_, _, p) in skin() {
         (0..3).for_each(|k| (lo[k], hi[k]) = (lo[k].min(p.0[k] - AROUND), hi[k].max(p.0[k] + AROUND)));
@@ -160,45 +203,60 @@ pub fn cells(mesh: &Mesh) -> Over {
     let near: Vec<[V; 3]> = mesh.faces.iter().map(|f| f.map(|i| mesh.points.get(i as usize).copied().unwrap_or([f32::NAN; 3]))).filter(|[a, b, c]| {
         (0..3).all(|k| a[k].min(b[k]).min(c[k]) <= hi[k] && a[k].max(b[k]).max(c[k]) >= lo[k])
     }).collect();
-    let grid = Grid::new(near, lo, hi);
-    let mut out = [[FREE; N]; 2];
-    let (mut covered, mut on_skin) = (0, 0);
+    let mut cloth = Cloth { grid: Grid::new(near, lo, hi), under: Vec::new(), bare: Vec::new(), cells: [[FREE; N]; 2] };
+    let heights: Vec<f32> = skin().filter_map(|(_, _, p)| cloth.grid.lowest(p.0, p.1)).collect();
+    if heights.len() < LEAST {
+        return (Over::Nothing, None);
+    }
+    if heights.iter().filter(|h| h.abs() < 0.0002).count() * 2 > heights.len() {
+        return (Over::Skin, None);
+    }
+    (cloth.under, cloth.bare) = {
+        let (under, bare): (Vec<_>, Vec<_>) = samples().into_iter().partition(|&(p, n)| cloth.grid.lowest(p, n).is_some());
+        (under.into_iter().map(|s| s.0).collect(), bare.into_iter().map(|s| s.0).collect())
+    };
     for (side, i, p) in skin() {
-        out[side][i].height = grid.lowest(p.0, p.1);
-        if let Some(h) = out[side][i].height {
-            covered += 1;
-            on_skin += usize::from(h.abs() < 0.0002);
-        }
+        cloth.cells[side][i] = cloth.cell(p.0, p.1);
     }
-    if covered < LEAST {
-        return Over::Nothing;
-    }
-    if on_skin * 2 > covered {
-        return Over::Skin;
-    }
-    let (under, bare): (Vec<_>, Vec<_>) = samples().into_iter().map(|(p, n)| (p, grid.lowest(p, n).is_some())).partition(|s| s.1);
-    for (side, i, p) in skin() {
-        let other = if out[side][i].height.is_some() { &bare } else { &under };
-        let way = other.iter().map(|(q, _)| len(sub(*q, p.0))).fold(f32::MAX, f32::min);
-        out[side][i].edge = if way < f32::MAX { (way - STEP * 0.5).max(0.0) } else { way };
-    }
-    Over::Cloth(out)
+    (Over::Cloth(cloth.cells), Some(cloth))
 }
 
-/// All that is worn over the breasts: the closest cloth at each point, and for the bare ones the nearest edge.
+/// Two garments over one place: the closer cloth counts, and a bare place has the nearer edge.
+fn both(a: Cell, b: Cell) -> Cell {
+    match (a.height, b.height) {
+        (Some(x), Some(y)) => Cell { height: Some(x.min(y)), edge: a.edge.max(b.edge) },
+        (Some(_), None) => a,
+        (None, Some(_)) => b,
+        (None, None) => Cell { height: None, edge: a.edge.min(b.edge) },
+    }
+}
+
+/// All that is worn over the breasts.
 pub fn together(worn: &[Cells]) -> Option<Cells> {
     let mut out = *worn.first()?;
     for c in &worn[1..] {
-        for (o, c) in out.iter_mut().flatten().zip(c.iter().flatten()) {
-            *o = match (o.height, c.height) {
-                (Some(a), Some(b)) => Cell { height: Some(a.min(b)), edge: o.edge.max(c.edge) },
-                (Some(_), None) => *o,
-                (None, Some(_)) => *c,
-                (None, None) => Cell { height: None, edge: o.edge.min(c.edge) },
-            };
-        }
+        out.iter_mut().flatten().zip(c.iter().flatten()).for_each(|(o, c)| *o = both(*o, *c));
     }
     Some(out)
+}
+
+/// The same over any places on the skin, each with the way it faces.
+pub fn cells_at(worn: &[Cloth], places: &[(V, V)]) -> Vec<Cell> {
+    places.iter().map(|&(p, n)| worn.iter().map(|c| c.cell(p, n)).fold(FREE, both)).collect()
+}
+
+/// `true` when two readings are of one outfit: ogc-cloth moves the points of the clothes she wears by a millimetre or
+/// two, and nothing should follow that.
+pub fn alike(a: &Cells, b: &Cells) -> bool {
+    let (mut flips, mut off) = (0, 0);
+    for (a, b) in a.iter().flatten().zip(b.iter().flatten()) {
+        match (a.height, b.height) {
+            (Some(x), Some(y)) => off += usize::from((x - y).abs() > 0.003),
+            (None, None) => {}
+            _ => flips += 1,
+        }
+    }
+    flips + off <= N / 8
 }
 
 /// How deep a tight top presses at the game's own size, and how much more for each time that size on top (metres shown).
@@ -214,6 +272,12 @@ const LOOSE: f32 = 0.022;
 const SPILL: f32 = 0.022;
 /// Share of what is pressed away that shows again; the rest goes up and back into the chest.
 const KEEPS: f32 = 0.8;
+/// The same for skin beside an edge of a garment: a tight cup moves much, and only a little of it is seen there.
+const KEEPS_BESIDE: f32 = 0.5;
+/// How far it comes out at most as shown, for each step of tightness.
+const MOST_BESIDE: f32 = 0.024;
+/// Way over which the skin turns in at an edge.
+const ROLL: f32 = 0.008;
 /// No point goes further than this in, and out (as shown).
 const MOST_IN: f32 = 0.025;
 const MOST_OUT: f32 = 0.014;
@@ -226,29 +290,79 @@ fn ease(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// How deep a top presses away from its edges, and how much deeper at `edge` from one. Metres in the mesh as made.
+fn deep(tight: f32, size: f32) -> f32 {
+    tight * (PRESS + PRESS_BIG * (size - 1.0).max(0.0)) / size
+}
+fn line(tight: f32, size: f32, edge: f32) -> f32 {
+    tight * CREASE / size * (1.0 - ease(edge / CREASE_WIDE))
+}
+/// 1 for cloth that lies on the skin, 0 for cloth that hangs off it.
+fn snug(height: f32) -> f32 {
+    1.0 - ease((height - TIGHT) / (LOOSE - TIGHT))
+}
+/// How much skin gives that the breast bones hold with this share: skin on the ribs has little to give.
+fn gives(share: f32) -> f32 {
+    ease((share - 0.2) / 0.4)
+}
+
+/// Which breast a place on the skin belongs to, and how much it gives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Held {
+    pub side: usize,
+    /// How far it goes in under cloth, and how far it comes out beside cloth: soft skin above the breast bulges too,
+    /// though the breast bones hardly hold it.
+    pub gives: f32,
+    pub swells: f32,
+}
+
+/// Past the known points the skin stops giving within this way.
+const FADE: f32 = 0.014;
+const FADE_OUT: f32 = 0.030;
+
+/// `None`: this place is not on a breast and never moves.
+pub fn held(p: V) -> Option<Held> {
+    let (mut near, mut side, mut sum, mut all) = (f32::MAX, 0, 0.0f32, 0.0f32);
+    for (s, _, q) in skin() {
+        let d = len(sub(q.0, p));
+        if d < near {
+            (near, side) = (d, s);
+        }
+        let w = 1.0 / (d * d + 9e-6).powi(2);
+        sum += w * q.3;
+        all += w;
+    }
+    let gives = gives(sum / all) * (1.0 - ease((near - 0.004) / FADE));
+    let swells = ease((sum / all + 0.1) / 0.5) * (1.0 - ease((near - 0.004) / FADE_OUT));
+    (gives.max(swells) > 1e-3).then_some(Held { side, gives, swells })
+}
+
 /// How far each point of the skin moves along its outward direction, metres in the space of the mesh as made.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Field(pub [[f32; N]; 2]);
+pub struct Field {
+    pub way: [[f32; N]; 2],
+    /// How far bare skin right beside the cloth comes out.
+    swell: [f32; 2],
+    tight: f32,
+    size: f32,
+}
 
 impl Field {
     /// `tight`: 0 presses nothing, 1 as such a top does, 2 far too small. `size`: of the breasts, 1 = the game's own.
     pub fn solve(cells: &Cells, tight: f32, size: f32) -> Field {
         let size = size.clamp(0.5, 4.0);
-        let mut out = Field([[0.0; N]; 2]);
+        let tight = tight.max(0.0);
+        let mut out = Field { way: [[0.0; N]; 2], swell: [0.0; 2], tight, size };
         for (side, points) in [&LEFT, &RIGHT].into_iter().enumerate() {
             let cells = &cells[side];
-            let deep = tight.max(0.0) * (PRESS + PRESS_BIG * (size - 1.0).max(0.0)) / size;
+            let deep = deep(tight, size);
             // Skin that hangs on the ribs has little to give.
-            let gives: [f32; N] = std::array::from_fn(|i| ease((points[i].3 - 0.2) / 0.4));
+            let gives: [f32; N] = std::array::from_fn(|i| gives(points[i].3));
             let mut want = [0.0f32; N];
             let mut spill = [0.0f32; N];
             for i in 0..N {
                 match cells[i].height {
-                    Some(h) => {
-                        let near = 1.0 - ease((h - TIGHT) / (LOOSE - TIGHT));
-                        let line = tight.max(0.0) * CREASE / size * (1.0 - ease(cells[i].edge / CREASE_WIDE));
-                        want[i] = -(deep + line) * near * gives[i];
-                    }
+                    Some(h) => want[i] = -(deep + line(tight, size, cells[i].edge)) * snug(h) * gives[i],
                     None => spill[i] = gives[i] * (-cells[i].edge / SPILL).exp(),
                 }
             }
@@ -259,7 +373,7 @@ impl Field {
             if gone <= 0.0 {
                 continue;
             }
-            let d = &mut out.0[side];
+            let d = &mut out.way[side];
             *d = want;
             let mut swell = if open > 1e-7 { (KEEPS * gone / open).min(most_out) } else { 0.0 };
             for _ in 0..ROUNDS {
@@ -281,8 +395,44 @@ impl Field {
                     swell = (swell - 0.5 * (moved + (1.0 - KEEPS) * pressed) / open).clamp(0.0, most_out);
                 }
             }
+            out.swell[side] = swell;
         }
         out
+    }
+
+    /// How far bare skin comes out: what the cloth presses away on each breast goes to the skin beside it. `cells`: over
+    /// [`patch`].
+    pub fn swell(&mut self, cells: &[Cell]) {
+        let (mut gone, mut open) = ([0.0f32; 2], [0.0f32; 2]);
+        self.swell = [1.0; 2];
+        for (&(held, area), cell) in patch_holds().iter().zip(cells) {
+            let Some(held) = held else { continue };
+            let way = self.at_most(held, *cell, f32::MAX);
+            if way > 0.0 { open[held.side] += way * area } else { gone[held.side] -= way * area }
+        }
+        let most = self.most_beside();
+        self.swell = std::array::from_fn(|s| if open[s] > 1e-7 { (KEEPS_BESIDE * gone[s] / open[s]).min(most) } else { 0.0 });
+    }
+
+    /// The way of any place on the skin. The 130 points are too far apart to show an edge, so a finer mesh gets the
+    /// shape itself, with the swelling that was found for the breast it belongs to.
+    pub fn at(&self, held: Held, cell: Cell) -> f32 {
+        self.at_most(held, cell, self.most_beside())
+    }
+
+    fn most_beside(&self) -> f32 {
+        MOST_BESIDE * self.tight.min(1.7) / self.size
+    }
+
+    fn at_most(&self, held: Held, cell: Cell, most: f32) -> f32 {
+        let way = match cell.height {
+            // The skin goes under the cloth over a few millimetres, not in one step.
+            Some(h) => -(deep(self.tight, self.size) + line(self.tight, self.size, cell.edge)) * snug(h) * ease(0.5 + cell.edge / ROLL),
+            None if self.tight > 0.0 => self.swell[held.side] * (-cell.edge / SPILL).exp() * ease(0.5 + cell.edge / ROLL),
+            None => 0.0,
+        };
+        let much = if way > 0.0 { held.swells } else { held.gives };
+        (way * much).clamp(-MOST_IN / self.size, most)
     }
 
     /// What the breast bones can show of it: the way along the chest (up, together). A bone cannot flatten a breast,
@@ -291,7 +441,7 @@ impl Field {
         let mut way = [[0.0; 3]; 2];
         for (side, (points, turn)) in [(&LEFT, &TO_PARENT_L), (&RIGHT, &TO_PARENT_R)].into_iter().enumerate() {
             let (mut sum, mut face, mut all, mut held) = ([0.0; 3], [0.0; 3], 0.0, 0.0);
-            for (p, d) in points.iter().zip(&self.0[side]) {
+            for (p, d) in points.iter().zip(&self.way[side]) {
                 sum = add(sum, mul(p.1, d * p.2));
                 face = add(face, mul(p.1, p.2));
                 all += p.2;

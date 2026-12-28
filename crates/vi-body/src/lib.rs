@@ -682,6 +682,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
     workout::tick(now);
     face_mesh::tick(now, wardrobe_studio::race_menu::is_open());
     cloth_marks::tick(now);
+    top_press::skin::tick(now);
     accessory_guard::tick(now);
 
     // 2b. Track Safehouse Wardrobe open/close transitions at 60 Hz on the script thread so

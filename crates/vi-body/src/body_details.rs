@@ -1213,6 +1213,10 @@ fn collect_active_overlays_dyn(
         if let Some((lo, pct)) = d.lower.filter(|_| zone_filter == 0 || zone_filter == 2) {
             push(lo, pct);
         }
+        // Face and neck with the upper body, as the head oil goes in with the upper zone.
+        if let Some((face, pct)) = d.face.filter(|_| zone_filter == 0 || zone_filter == 1) {
+            push(face, pct);
+        }
     }
     let tan_pct = if dyn_tan.is_some() { 0 } else { (details.tanlines.clamp(0.0, 1.0) * 100.0).round() as i32 };
     if tan_pct > 0 {
@@ -4014,6 +4018,40 @@ unsafe extern "win64" fn hook_compose_variation(compose_var: usize) {
 // and `+0x20` (normal) for `SLOT_EYES` (`EyeColor`) and `SLOT_HEADS` (`HeadEthnicity`) ONLY for
 // the tracked player slot, restoring `piece_desc` immediately and retrying original hashes if needed.
 unsafe extern "win64" fn hook_resolve_piece_assets(
+    piece_desc: usize,
+    out_resolved: usize,
+    out_flex: usize,
+    tbl_idx: u32,
+    bodytype_tag: u32,
+) -> u8 {
+    let resolve = || unsafe { resolve_piece_textures(piece_desc, out_resolved, out_flex, tbl_idx, bodytype_tag) };
+    // Lucia's trunk gets a mesh of her own, so that a top can shape her skin and nobody else's (`top_press::skin`).
+    let hers = slot_from_idx(CURRENT_RESOLVE_SLOT.with(|c| c.get())) == Some(CharacterSlot::Lucia)
+        && is_valid_ptr(piece_desc)
+        && is_valid_ptr(out_resolved)
+        && unsafe { rd::<u32>(piece_desc + 0x50) }.is_some_and(|item| rva::LUCIA_BODYUPPERS.contains(&item));
+    // `+0x10`: the drawable's name, looked up at `0x1427906AC`; the result goes to `out_resolved + 0`.
+    let model = if hers { unsafe { rd::<u64>(piece_desc + 0x10) }.unwrap_or(0) } else { 0 };
+    let Some(own) = crate::top_press::skin::own_model(model) else { return resolve() };
+    let name = (piece_desc + 0x10) as *mut u64;
+    unsafe { std::ptr::write_unaligned(name, own) };
+    let ok = resolve();
+    unsafe { std::ptr::write_unaligned(name, model) };
+    if ok != 0 && unsafe { rd::<usize>(out_resolved) }.unwrap_or(0) != 0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!("vi_body [top press]: Lucia's trunk is made with her own body mesh");
+        }
+        return ok;
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("vi_body [top press]: the game does not know her own body mesh, she keeps the shared one");
+    }
+    resolve()
+}
+
+unsafe fn resolve_piece_textures(
     piece_desc: usize,
     out_resolved: usize,
     out_flex: usize,
