@@ -667,7 +667,7 @@ impl Quat {
     }
 
     #[inline]
-    fn mul(self, b: Self) -> Self {
+    pub(crate) fn mul(self, b: Self) -> Self {
         Self {
             x: self.w * b.x + self.x * b.w + self.y * b.z - self.z * b.y,
             y: self.w * b.y - self.x * b.z + self.y * b.w + self.z * b.x,
@@ -682,7 +682,7 @@ impl Quat {
     }
 
     #[inline]
-    fn normalize(self) -> Self {
+    pub(crate) fn normalize(self) -> Self {
         let len = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
         if len > 1e-6 {
             Self { x: self.x / len, y: self.y / len, z: self.z / len, w: self.w / len }

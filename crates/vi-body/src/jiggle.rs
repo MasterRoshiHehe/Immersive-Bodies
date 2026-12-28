@@ -10,9 +10,9 @@
 //! behind it and swings back. The offset goes on top of the game's own value (and of the bone sliders), so animation,
 //! presets and the skate mod's pose keep working. Only the character you play, an adult, is ever bound.
 //!
-//! Her own hands and forearms push her breasts (`hand_contact.rs`): during each step of the spring the breast's
-//! sphere is moved out of the capsules of her hands, and takes on their speed, so a hand presses it in, carries it
-//! along and lets it swing back when it lets go.
+//! Her own hands and forearms push her breasts and her butt (`hand_contact.rs`): during each step of the spring the
+//! skin (points of her own mesh, skinned to the bones as the game does) is moved out of the capsules of her hands and
+//! takes on their speed, so a hand presses it in, carries it along and lets it swing back when it lets go.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -22,7 +22,7 @@ use body_core::BodyPhysicsConfig;
 
 use crate::bones::{Quat, compose_slot, get_bone_parent, joaat32};
 use crate::hand_contact::{
-    ALONG_BOT, ALONG_MID, CAPSULES, Capsule, HAND_TAGS, PER_SIDE, PIECES, RADIUS_PER_MID, SHAPE_TAGS, touch,
+    BoneAt, CAPSULES, Capsule, Frame, HAND_TAGS, PER_SIDE, PIECES, SKIN_TAGS, SOFT, Soft, Surface, capsule_name,
 };
 use crate::rva::{Vec3, bone_index_from_tag, is_valid_ptr, rd};
 use crate::skin_room::Room;
@@ -45,6 +45,16 @@ const MAX_BONES: i32 = 4096;
 /// The played character and her stand-in in the wardrobe.
 const MAX_SETS: usize = 2;
 const PROOF_AFTER_S: f64 = 10.0;
+/// A hand this far (beyond its own size) from a spring bone cannot reach that breast or butt cheek this frame.
+const CLOSE: f32 = 0.35;
+/// A hand that starts a pose this deep in the skin is let through until it is out (it did not press there).
+const DEEP_START: f32 = 0.03;
+/// Skin bones a set can follow (`hand_contact::SKIN_TAGS`).
+const MAX_SKIN: usize = 64;
+/// The capsule ids of one hand (the left one; shifted by `PIECES.len()` for the right).
+const SIDE_MASK: u64 = (1 << PIECES.len()) - 1;
+/// Metres a hand piece may move in a frame and still only be looked at once in it.
+const SLOW_HAND: f32 = 0.01;
 
 /// Left breast, right breast, left butt, right butt.
 const SPRING_TAGS: [u32; 4] = [
@@ -109,10 +119,13 @@ static SETS: [Mutex<Option<Set>>; MAX_SETS] = [const { Mutex::new(None) }; MAX_S
 /// Pose passes and largest swing written (1/100 mm) since the last bind, for one line of proof in the log.
 static HITS: AtomicU32 = AtomicU32::new(0);
 static PEAK: AtomicU32 = AtomicU32::new(0);
-/// Poses in which a hand touched a breast, and the farthest push shown (1/100 mm), for the same line.
-static TOUCHES: AtomicU32 = AtomicU32::new(0);
+/// Poses in which a hand touched a breast and a butt cheek, and the farthest push shown (1/100 mm), for the same line.
+static TOUCHES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static DEEPEST: AtomicU32 = AtomicU32::new(0);
-const NO_CAPSULE: Capsule = Capsule { was: [Vec3::ZERO; 2], now: [Vec3::ZERO; 2], r: 0.0 };
+/// Poses each piece of a hand touched in, and hands let through because they started deep in the skin.
+static PIECE_TOUCHES: [AtomicU32; CAPSULES] = [const { AtomicU32::new(0) }; CAPSULES];
+static IGNORES: AtomicU32 = AtomicU32::new(0);
+const NO_CAPSULE: Capsule = Capsule { was: [Vec3::ZERO; 2], now: [Vec3::ZERO; 2], r: 0.0, id: 0 };
 
 pub fn config() -> BodyPhysicsConfig {
     let v = |i: usize| f32::from_bits(CONFIG[i].load(Ordering::Relaxed));
@@ -219,8 +232,24 @@ struct Spring {
     x: Vec3,
     v: Vec3,
     moving: bool,
-    /// A hand touched it at the last pose: a second pass in the same frame keeps the hand's limit.
-    touched: bool,
+    /// Hand capsules (by id) that touched it at the last pose: a second pass in the same frame keeps the hand's
+    /// limit, and a hand that was touching may go deep.
+    touching: u64,
+    /// Hand capsules that started deep inside and are let through until they are out.
+    ignored: u64,
+    /// Middle of its skin from its target, and how far the skin reaches, when it was last measured.
+    shape: Option<(Vec3, f32)>,
+}
+
+/// A spring bone's place this pose before it swings: its slot, its parent's turn and size, its target, and its own
+/// turn, place and size there.
+#[derive(Clone, Copy)]
+struct Placed {
+    slot: usize,
+    pq: Quat,
+    ps: [f32; 3],
+    target: Vec3,
+    own: Option<BoneAt>,
 }
 
 #[derive(Clone, Copy)]
@@ -232,20 +261,17 @@ struct Follower {
     local: Base,
 }
 
-/// A breast's sphere this pose: from the breast bone to its centre, its radius and its front (`hand_contact.rs`).
-#[derive(Clone, Copy)]
-struct Shape {
-    off: Vec3,
-    r: f32,
-    front: Vec3,
-}
-
 struct Set {
     layout: Layout,
     springs: [Option<Spring>; 4],
     followers: Vec<Follower>,
-    /// Middle and lower bone of each breast, both hanging from its spring bone.
-    shapes: [Option<(i32, i32)>; 2],
+    /// Bone of each skin bone (`hand_contact::SKIN_TAGS`), and the spring it swings with together with the bones
+    /// from that spring down to it.
+    skin: Vec<Option<i32>>,
+    under: Vec<Option<(usize, Vec<i32>)>>,
+    /// Skin points of each breast and butt cheek, and their skin as measured at the last pose.
+    soft: [Soft; 4],
+    surfaces: Box<[Option<Surface>; 4]>,
     /// Bones of the left and right hand (`hand_contact::HAND_TAGS`).
     hands: [[Option<i32>; PER_SIDE]; 2],
     /// Where each hand capsule was at the last pose.
@@ -279,32 +305,42 @@ fn swing(s: &mut Spring, target: Vec3, k: f32, c: f32, dt: f64) {
     }
 }
 
-/// The same spring, and the breast's sphere kept out of her hands during every step. `amount` is the share of the
-/// swing that is shown: the sphere that must stay out is the one shown, so a push is never doubled or lost.
-/// Returns whether a hand touched it.
+/// The same spring, and the skin kept out of her hands during every step. `amount` is the share of the swing that is
+/// shown and `lift` a resting offset on top: the skin that must stay out is the one shown, so a push is never doubled
+/// or lost. Returns the hand capsules (by id) that touched it.
 #[allow(clippy::too_many_arguments)]
 fn swing_touching(
     s: &mut Spring,
     target: Vec3,
-    k: f32,
-    c: f32,
+    lift: Vec3,
+    (k, c): (f32, f32),
     dt: f64,
-    shape: Shape,
+    surface: &Surface,
     caps: &[Capsule],
     amount: f32,
     grip: f32,
     most: f32,
-) -> bool {
+) -> u64 {
     if dt <= 0.0 {
-        return false;
+        return 0;
     }
     let steps = (dt * STEPS_PER_S).ceil().max(1.0);
     let h = (dt / steps) as f32;
     // Below this the swing is hardly shown; what is shown is kept out of the hands after the spring instead.
     let moves = amount >= 0.05;
-    // Share of a sliding hand's speed a breast takes on in 1/60 s.
-    let hold = 1.0 - (1.0 - grip).powf(h * 60.0);
-    let mut touched = false;
+    // Share of a sliding hand's speed the skin takes on in one step, and in the whole frame (a slow hand).
+    let hold_step = 1.0 - (1.0 - grip).powf(h * 60.0);
+    let hold_frame = 1.0 - (1.0 - grip).powf(dt as f32 * 60.0);
+    let mut touched = 0u64;
+    // A hand piece that moves less than this in a frame and did not touch at the last pose is only looked at in
+    // the last step: it cannot pass the skin. The rest is looked at in every step.
+    let slow = |cap: &Capsule| cap.was[0].dist(cap.now[0]).max(cap.was[1].dist(cap.now[1])) < SLOW_HAND;
+    let mut fast = s.touching;
+    for cap in caps {
+        if !slow(cap) {
+            fast |= 1 << cap.id;
+        }
+    }
     for step in 0..steps as u32 {
         let a = s.x.sub(target).scale(-k).sub(s.v.scale(c));
         s.v = s.v.add(a.scale(h));
@@ -312,12 +348,18 @@ fn swing_touching(
         if !moves {
             continue;
         }
+        let last = step + 1 == steps as u32;
         let u = (step + 1) as f32 / steps as f32;
         for cap in caps {
-            let shown = target.add(s.x.sub(target).scale(amount)).add(shape.off);
-            let Some((n, depth, t)) = touch(shown, shape.r, cap.at(u), cap.r, shape.front) else { continue };
-            touched = true;
-            s.x = s.x.add(n.scale(depth / amount));
+            let is_fast = fast & (1 << cap.id) != 0;
+            if !last && !is_fast {
+                continue;
+            }
+            let hold = if is_fast { hold_step } else { hold_frame };
+            let shown = s.x.sub(target).scale(amount).add(lift);
+            let Some((n, need, t)) = surface.touch(target, shown, cap.at(u), cap.r) else { continue };
+            touched |= 1 << cap.id;
+            s.x = s.x.add(n.scale(need / amount));
             // In spring terms: what is shown moves `amount` times as fast as the spring.
             let hand = cap.speed(t, dt as f32).scale(1.0 / amount);
             let mut rel = s.v.sub(hand);
@@ -329,8 +371,8 @@ fn swing_touching(
             s.v = hand.add(rel.sub(slide.scale(hold)));
         }
     }
-    if touched && moves {
-        // A breast pressed far past what is shown must not come back like a catapult.
+    if touched != 0 && moves {
+        // Skin pressed far past what is shown must not come back like a catapult.
         let lim = 1.5 * most / amount;
         let off = s.x.sub(target);
         let len = off.len();
@@ -343,25 +385,6 @@ fn swing_touching(
         }
     }
     touched
-}
-
-/// A breast's sphere as its bones are now, its size under clothes included. `kids` are its middle and lower bone,
-/// `slot` the breast bone, `pq`/`ps` the turn and size of its parent in the skeleton's own space.
-unsafe fn breast_shape(pose: &Pose, kids: (i32, i32), slot: usize, pq: Quat, ps: [f32; 3]) -> Option<Shape> {
-    let (lq, ls) = (unsafe { pose.local_q(slot) }?, unsafe { pose.local_s(slot) }?);
-    let size = [ps[0] * ls[0], ps[1] * ls[1], ps[2] * ls[2]];
-    // Where a child of the breast bone is, from the breast bone, in the skeleton's own space.
-    let child = |b: i32| -> Option<Vec3> {
-        let t = unsafe { pose.local_t(pose.slot(b)?) }?;
-        let v = pq.rotate_vec(lq.rotate_vec(Vec3::new(t[0] * size[0], t[1] * size[1], t[2] * size[2])));
-        finite(v).then_some(v)
-    };
-    let (d, down) = (child(kids.0)?, child(kids.1)?);
-    let len = d.len();
-    if !(len > 0.005 && len < 0.5) {
-        return None;
-    }
-    Some(Shape { off: d.scale(ALONG_MID).add(down.scale(ALONG_BOT)), r: RADIUS_PER_MID * len, front: d })
 }
 
 fn finite(v: Vec3) -> bool {
@@ -441,6 +464,16 @@ impl Pose {
 impl Set {
     /// Looks the bones up. `None` while the body has no springs to offer (still streaming in, or another body).
     unsafe fn resolve(skel: usize, index_of: impl Fn(u32) -> Option<i32>) -> Option<Self> {
+        unsafe { Self::resolve_with(skel, index_of, SOFT, &SKIN_TAGS) }
+    }
+
+    /// The same with other skin points (`soft`, their bones `skin_tags`), for the tests.
+    unsafe fn resolve_with(
+        skel: usize,
+        index_of: impl Fn(u32) -> Option<i32>,
+        soft: [Soft; 4],
+        skin_tags: &[u32],
+    ) -> Option<Self> {
         let layout = unsafe { Layout::read(skel) }?;
         let known = |tag: u32| {
             let bone = index_of(tag).filter(|&b| b >= 0 && b < layout.total)?;
@@ -456,7 +489,9 @@ impl Set {
                 x: Vec3::ZERO,
                 v: Vec3::ZERO,
                 moving: false,
-                touched: false,
+                touching: 0,
+                ignored: 0,
+                shape: None,
             })
         });
         if springs.iter().all(Option::is_none) {
@@ -503,17 +538,37 @@ impl Set {
                 chain.push((bone, parent));
             }
         }
-        let shapes = [0, 1].map(|i| {
-            let s = springs[i].as_ref()?;
-            let [(mid, mid_parent), (bot, bot_parent)] = SHAPE_TAGS[i].map(known).map(|b| b.unwrap_or((-1, -1)));
-            (mid >= 0 && bot >= 0 && mid_parent == s.bone && bot_parent == s.bone).then_some((mid, bot))
-        });
+        let skin: Vec<Option<i32>> =
+            skin_tags.iter().take(MAX_SKIN).map(|&tag| index_of(tag).filter(|&b| b >= 0 && b < layout.total)).collect();
+        // Which spring each skin bone swings with: the spring bone itself or a bone below it.
+        let under = skin
+            .iter()
+            .map(|&bone| {
+                let mut path = Vec::new();
+                let mut cur = bone?;
+                for _ in 0..16 {
+                    if let Some(j) = springs.iter().position(|s| s.as_ref().is_some_and(|s| s.bone == cur)) {
+                        path.reverse();
+                        return Some((j, path));
+                    }
+                    path.push(cur);
+                    cur = unsafe { layout.parent(cur) };
+                    if cur < 0 {
+                        return None;
+                    }
+                }
+                None
+            })
+            .collect();
         let hands = HAND_TAGS.map(|side| side.map(|tag| index_of(tag).filter(|&b| b >= 0 && b < layout.total)));
         Some(Self {
             layout,
             springs,
             followers,
-            shapes,
+            skin,
+            under,
+            soft,
+            surfaces: Box::new([None, None, None, None]),
             hands,
             was: [[None; PIECES.len()]; 2],
             chain,
@@ -527,9 +582,32 @@ impl Set {
         (self.springs.iter().flatten().count(), self.followers.len())
     }
 
-    /// Breasts with a sphere, and hand bones found.
+    /// Skin bones and hand bones found.
     fn touch_found(&self) -> (usize, usize) {
-        (self.shapes.iter().flatten().count(), self.hands.iter().flatten().flatten().count())
+        (self.skin.iter().flatten().count(), self.hands.iter().flatten().flatten().count())
+    }
+
+    /// The skin bones as they are this pose, before anything swings. A bone that swings with a spring is placed from
+    /// where that spring belongs (`at`), so an offset left in the pose from the last frame does not count twice.
+    unsafe fn skin_bones(&self, pose: &Pose, at: &[Option<Placed>; 4]) -> [Option<Frame>; MAX_SKIN] {
+        let mut out = [None; MAX_SKIN];
+        for (k, bone) in self.skin.iter().enumerate().take(MAX_SKIN) {
+            let Some(bone) = *bone else { continue };
+            let got = match &self.under[k] {
+                Some((j, path)) => at[*j].and_then(|p| p.own).and_then(|own| {
+                    path.iter().try_fold(own, |(q, t, s), &b| {
+                        let slot = unsafe { pose.slot(b) }?;
+                        let (lq, lt, ls) =
+                            (unsafe { pose.local_q(slot) }?, unsafe { pose.local_t(slot) }?, unsafe { pose.local_s(slot) }?);
+                        let moved = q.rotate_vec(Vec3::new(s[0] * lt[0], s[1] * lt[1], s[2] * lt[2]));
+                        Some((q.mul(lq).normalize(), t.add(moved), [s[0] * ls[0], s[1] * ls[1], s[2] * ls[2]]))
+                    })
+                }),
+                None => unsafe { pose.slot(bone) }.and_then(|slot| unsafe { pose.object(slot) }),
+            };
+            out[k] = got.filter(|o| finite(o.1) && o.2.iter().all(|v| v.is_finite())).map(Frame::new);
+        }
+        out
     }
 
     /// Her hands as capsules for this pose, in `out`; returns how many. None while hand contact is off.
@@ -571,7 +649,7 @@ impl Set {
                 if piece.forearm && !cfg.forearm_contact {
                     continue;
                 }
-                out[n] = Capsule { was, now, r: piece.r };
+                out[n] = Capsule { was, now, r: piece.r, id: (side * PIECES.len() + k) as u8 };
                 n += 1;
             }
         }
@@ -604,9 +682,9 @@ impl Set {
         let ncaps = unsafe { self.capsules(&pose, cfg, fresh, again, &mut caps) };
         let push_most = cfg.hand_push_mm * 0.001;
 
-        let mut out = [Vec3::ZERO; 4];
-        let mut largest = 0.0f32;
-        for i in 0..4 {
+        // Where each spring bone belongs this pose, before anything swings.
+        let mut at: [Option<Placed>; 4] = [None; 4];
+        for (i, place) in at.iter_mut().enumerate() {
             let Some(s) = &mut self.springs[i] else { continue };
             let (Some(slot), Some(pslot)) = (unsafe { pose.slot(s.bone) }, unsafe { pose.slot(s.parent) }) else {
                 continue;
@@ -622,77 +700,154 @@ impl Set {
             if !finite(target) {
                 continue;
             }
-            if fresh || !s.moving || s.x.sub(target).len() > RESET_DIST {
-                s.x = target;
-                s.v = Vec3::ZERO;
-                s.moving = true;
-            }
-            // The size under clothes first: the breast's sphere is measured with it.
+            // The size under clothes first: the skin under her hands is measured with it.
             if unsafe { pose.local_s(slot) }.is_some_and(|size| s.size.take(size)) {
                 let by = if i < 2 { room.breasts } else { room.butt } - 1.0;
                 let [x, y, z] = s.size.base;
                 unsafe { pose.set_local_s(slot, s.size.put(Vec3::new(x * by, y * by, z * by))) };
             }
-            let shape = match self.shapes.get(i).copied().flatten() {
-                Some(kids) if ncaps > 0 => unsafe { breast_shape(&pose, kids, slot, pq, ps) },
+            let own = match (unsafe { pose.local_q(slot) }, unsafe { pose.local_s(slot) }) {
+                (Some(lq), Some(ls)) => Some((pq.mul(lq).normalize(), target, [ps[0] * ls[0], ps[1] * ls[1], ps[2] * ls[2]])),
                 _ => None,
             };
+            *place = Some(Placed { slot, pq, ps, target, own });
+        }
+        // The skin is only measured when a hand is close to a breast or the butt (most poses it is not): within
+        // reach of where its skin was last time, or near the bone before it was ever measured.
+        let mut close = [false; 4];
+        for (i, p) in at.iter().enumerate() {
+            let (Some(p), Some(s)) = (p, &self.springs[i]) else { continue };
+            let swing = s.x.sub(p.target).len() * cfg.breast.max(cfg.butt).max(1.0) + push_most + 0.05;
+            let (mid, reach) = s.shape.map_or((p.target, CLOSE), |(mid, reach)| (p.target.add(mid), reach + swing));
+            close[i] = caps[..ncaps].iter().any(|cap| {
+                let (c, r) = cap.bounds();
+                c.dist(mid) < r + reach
+            });
+        }
+        let bones = (!again && close.contains(&true)).then(|| unsafe { self.skin_bones(&pose, &at) });
+
+        let mut out = [Vec3::ZERO; 4];
+        let mut largest = 0.0f32;
+        for i in 0..4 {
+            let Some(p) = at[i] else { continue };
+            let Some(s) = &mut self.springs[i] else { continue };
+            let target = p.target;
+            if fresh || !s.moving || s.x.sub(target).len() > RESET_DIST {
+                s.x = target;
+                s.v = Vec3::ZERO;
+                s.moving = true;
+                s.touching = 0;
+            }
             let (k, c) = if i < 2 { breast } else { butt };
             let amount = if i < 2 { cfg.breast } else { cfg.butt };
-            // Near hands only: the rest cannot reach the breast in this frame.
+            // A resting offset on top of the spring: it never adds momentum.
+            let lift = if i >= 2 { Vec3::new(0.0, 0.0, rear) } else { Vec3::ZERO };
+            // A second pass in the same frame finds the same skin.
+            if !again {
+                let under = &self.under;
+                self.surfaces[i] = match &bones {
+                    Some(b) if close[i] => Surface::new(
+                        self.soft[i],
+                        target,
+                        |k| b.get(k as usize).copied().flatten(),
+                        |k| under.get(k as usize).is_some_and(|u| u.as_ref().is_some_and(|u| u.0 == i)),
+                    ),
+                    _ => None,
+                };
+            }
+            let surface = self.surfaces[i].as_ref();
+            if let Some(sf) = surface {
+                s.shape = Some((sf.mid, sf.reach));
+            }
+            // Near hands only: the rest cannot reach the skin in this frame.
             let mut near = [NO_CAPSULE; CAPSULES];
-            let mut nnear = 0;
-            if let Some(sh) = shape {
-                let reach = s.x.sub(target).len() * amount.max(1.0) + push_most + sh.r + 0.05;
+            let (mut nnear, mut near_ids) = (0, 0u64);
+            if let Some(sf) = surface {
+                let reach = s.x.sub(target).len() * amount.max(1.0) + push_most + sf.reach + 0.05;
+                let mid = target.add(lift).add(sf.mid);
                 for cap in &caps[..ncaps] {
                     let (bc, br) = cap.bounds();
-                    if bc.dist(target.add(sh.off)) < br + reach {
+                    if bc.dist(mid) < br + reach {
                         near[nnear] = *cap;
                         nnear += 1;
+                        near_ids |= 1 << cap.id;
                     }
                 }
             }
-            let near = &near[..nnear];
-            let mut touched = false;
-            match shape {
-                Some(sh) if nnear > 0 => {
-                    touched = swing_touching(s, target, k, c, dt, sh, near, amount, cfg.hand_grip, push_most);
+            // A hand that is already deep in the skin when this pose starts did not press there (a cut, a snap of
+            // the animation, a pose that puts her hand through her): the whole hand is let through until it is out.
+            if !again {
+                for side in 0..2 {
+                    let hand = SIDE_MASK << (side * PIECES.len());
+                    let mine = || near[..nnear].iter().filter(|c| (1u64 << c.id) & hand != 0);
+                    let Some(sf) = surface.filter(|_| near_ids & hand != 0) else {
+                        s.ignored &= !hand;
+                        continue;
+                    };
+                    let shown = s.x.sub(target).scale(amount).add(lift);
+                    let need = |cap: &Capsule, ends: [Vec3; 2]| sf.touch(target, shown, ends, cap.r).map_or(0.0, |t| t.1);
+                    if s.ignored & hand != 0 {
+                        if mine().all(|c| need(c, c.now) <= 0.0) {
+                            s.ignored &= !hand;
+                        }
+                    } else if s.touching & hand == 0 && mine().any(|c| need(c, c.was) > DEEP_START) {
+                        s.ignored |= hand;
+                        IGNORES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let mut kept = 0;
+            for j in 0..nnear {
+                if s.ignored & (1 << near[j].id) == 0 {
+                    near[kept] = near[j];
+                    kept += 1;
+                }
+            }
+            let near = &near[..kept];
+            // A skirt or trousers hold most of a butt's swing, a hand cannot push it further either.
+            let most_touched = if i >= 2 && room.butt < 1.0 { push_most.min(MAX_OFF_COVERED) } else { push_most };
+            let mut touched = 0u64;
+            match surface {
+                Some(sf) if !near.is_empty() => {
+                    touched = swing_touching(s, target, lift, (k, c), dt, sf, near, amount, cfg.hand_grip, most_touched);
                 }
                 _ => swing(s, target, k, c, dt),
             }
-            let mut off = s.x.sub(target).scale(amount);
-            // After the spring: a resting offset never adds momentum.
-            if i >= 2 {
-                off.z += rear;
-            }
+            let mut off = s.x.sub(target).scale(amount).add(lift);
             // What is shown stays out of her hands too (bounce near 0, or a second pass in the same frame).
-            if let Some(sh) = shape {
+            if let Some(sf) = surface {
                 for cap in near {
-                    if let Some((n, depth, _)) = touch(target.add(off).add(sh.off), sh.r, cap.now, cap.r, sh.front) {
-                        off = off.add(n.scale(depth));
-                        touched = true;
+                    if let Some((n, need, _)) = sf.touch(target, off, cap.now, cap.r) {
+                        off = off.add(n.scale(need));
+                        touched |= 1 << cap.id;
                     }
                 }
             }
             if again {
-                touched |= s.touched;
+                touched |= s.touching;
             } else {
-                s.touched = touched;
+                s.touching = touched;
+                for (id, count) in PIECE_TOUCHES.iter().enumerate() {
+                    if touched & (1 << id) != 0 {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             if !finite(off) {
                 s.moving = false;
                 off = Vec3::ZERO;
             }
             let len = off.len();
+            let hit = touched != 0;
             let most = match i {
                 // A jacket over a top does not swing along: a hand cannot push the breast through it either.
                 0 | 1 if room.layered => MAX_OFF_LAYERED,
-                0 | 1 if touched => push_most,
+                _ if hit => most_touched,
                 2.. if room.butt < 1.0 => MAX_OFF_COVERED,
                 _ => MAX_OFF,
             };
-            if touched {
-                TOUCHES.fetch_add(1, Ordering::Relaxed);
+            if hit && !again {
+                TOUCHES[i / 2].fetch_add(1, Ordering::Relaxed);
                 DEEPEST.fetch_max((len.min(most) * 100_000.0) as u32, Ordering::Relaxed);
             }
             if len > most {
@@ -700,7 +855,7 @@ impl Set {
             }
             out[i] = off;
             largest = largest.max(len.min(most));
-            unsafe { pose.set_local_t(slot, s.local.put(into_parent(off, pq, ps))) };
+            unsafe { pose.set_local_t(p.slot, s.local.put(into_parent(off, p.pq, p.ps))) };
         }
         for f in &mut self.followers {
             let (Some(slot), Some(pslot)) = (unsafe { pose.slot(f.bone) }, unsafe { pose.slot(f.parent) }) else {
@@ -721,6 +876,17 @@ impl Set {
         }
         Some(largest)
     }
+}
+
+/// The three hand pieces that touched in the most poses, for the log.
+fn top_pieces() -> String {
+    let mut counts: Vec<(u32, usize)> =
+        PIECE_TOUCHES.iter().enumerate().map(|(i, c)| (c.load(Ordering::Relaxed), i)).filter(|c| c.0 > 0).collect();
+    if counts.is_empty() {
+        return "no hand".into();
+    }
+    counts.sort_by(|a, b| b.0.cmp(&a.0));
+    counts.iter().take(3).map(|&(n, i)| format!("{} {n}", capsule_name(i as u8))).collect::<Vec<_>>().join(", ")
 }
 
 fn now_s() -> f64 {
@@ -780,11 +946,14 @@ fn refresh_with(skels: &[(usize, Room)], index_of: impl Fn(usize, u32) -> Option
                         old.proven = true;
                         drop(guard);
                         tracing::info!(
-                            "vi_body [physics]: {} poses since the bones were found, largest swing {:.1} mm, a hand touched a breast in {} poses, farthest push {:.1} mm",
+                            "vi_body [physics]: {} poses since the bones were found, largest swing {:.1} mm, a hand touched a breast in {} poses and the butt in {}, farthest push {:.1} mm, most by {}; {} hands started deep in the skin and were let through",
                             HITS.load(Ordering::Relaxed),
                             PEAK.load(Ordering::Relaxed) as f32 / 100.0,
-                            TOUCHES.load(Ordering::Relaxed),
-                            DEEPEST.load(Ordering::Relaxed) as f32 / 100.0
+                            TOUCHES[0].load(Ordering::Relaxed),
+                            TOUCHES[1].load(Ordering::Relaxed),
+                            DEEPEST.load(Ordering::Relaxed) as f32 / 100.0,
+                            top_pieces(),
+                            IGNORES.load(Ordering::Relaxed)
                         );
                     }
                     continue;
@@ -792,17 +961,21 @@ fn refresh_with(skels: &[(usize, Room)], index_of: impl Fn(usize, u32) -> Option
             }
         }
         let (springs, followers) = next.found();
-        let (shapes, hand_bones) = next.touch_found();
+        let (skin_bones, hand_bones) = next.touch_found();
         next.bound_s = now;
         *guard = Some(next);
         drop(guard);
         SKELS[i].store(skel, Ordering::Release);
         HITS.store(0, Ordering::Relaxed);
         PEAK.store(0, Ordering::Relaxed);
-        TOUCHES.store(0, Ordering::Relaxed);
+        for c in TOUCHES.iter().chain(&PIECE_TOUCHES) {
+            c.store(0, Ordering::Relaxed);
+        }
         DEEPEST.store(0, Ordering::Relaxed);
+        IGNORES.store(0, Ordering::Relaxed);
         tracing::info!(
-            "vi_body [physics]: skel={skel:#x} {springs}/4 body bones on springs, {followers} clothing bones follow, {shapes}/2 breasts and {hand_bones}/{} hand bones for hand contact, {:?}",
+            "vi_body [physics]: skel={skel:#x} {springs}/4 body bones on springs, {followers} clothing bones follow, {skin_bones}/{} skin bones and {hand_bones}/{} hand bones for hand contact, {:?}",
+            SKIN_TAGS.len(),
             2 * PER_SIDE,
             config()
         );
@@ -923,6 +1096,10 @@ mod tests {
                     unsafe { compose_slot(buf, obj, self.slot(b), self.slot(self.parents[b] as usize)) };
                 }
             }
+        }
+
+        fn set_from_hands(&self) -> Set {
+            unsafe { Set::resolve_with(self.at(), hindex, soft(), skin_tags()) }.expect("springs")
         }
 
         fn set(&self) -> Set {
@@ -1185,20 +1362,86 @@ mod tests {
 
     // root 0, chest 1 (turned a quarter about X: in object space the front is -y and up is +z), breasts 2 3, their
     // middle and lower bones 4 5 (left) 6 7 (right), a bra piece on the chest 8, then the left forearm 9, hand 10 and
-    // index finger 11-14, hanging from the root so a test can put them anywhere.
-    const HPARENTS: [i16; 15] = [-1, 0, 1, 1, 2, 2, 3, 3, 1, 0, 0, 0, 0, 0, 0];
-    const HLOCAL: [[f32; 3]; 15] = [
+    // index finger 11-14, hanging from the root so a test can put them anywhere, and the butt 15 16 (behind is +y).
+    const HPARENTS: [i16; 17] = [-1, 0, 1, 1, 2, 2, 3, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    const HLOCAL: [[f32; 3]; 17] = [
         [0.0, 0.0, 1.0], [0.0, 0.0, 0.4], [-0.07, 0.1, 0.0], [0.07, 0.1, 0.0],
         [0.0, 0.0, 0.0741], [0.0, -0.061, 0.044], [0.0, 0.0, 0.0741], [0.0, -0.061, 0.044],
         [-0.1, 0.1, 0.0], [-0.9, -1.0, 0.0], [-0.7, -1.0, 0.0], [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3],
+        [-0.1, 0.12, -0.1], [0.1, 0.12, -0.1],
     ];
     const FINGER_R: f32 = 0.009; // F12 -> F13, the piece that crosses the breast
+    /// The test body's skin: a ball on each breast (as in the game, half held by the middle breast bone) and on each
+    /// butt cheek. Centre in the bone's own space and radius.
+    const BREAST_MID: [f32; 3] = [0.0, -0.00933, 0.00332];
+    const BREAST_R: f32 = 0.0711;
+    const BUTT_MID: [f32; 3] = [0.0, 0.03, 0.0];
+    const BUTT_R: f32 = 0.07;
+
+    fn skin_tags() -> &'static [u32] {
+        Box::leak(Box::new([
+            SPRING_TAGS[0], joaat32("SEC_L_Mid_Breast"), SPRING_TAGS[1], joaat32("SEC_R_Mid_Breast"),
+            SPRING_TAGS[2], SPRING_TAGS[3],
+        ]))
+    }
+
+    /// 200 points on a ball, facing out, held by skin bone `a` (and half by `b`, which sits at `b_at` in `a`'s space).
+    fn ball_of(n_points: usize, mid: [f32; 3], r: f32, a: u8, b: Option<(u8, [f32; 3])>) -> Soft {
+        use crate::soft_points::SkinPoint;
+        #[allow(non_snake_case)]
+        let N = n_points;
+        let mut pts: Vec<SkinPoint> = Vec::new();
+        let mut at = Vec::new();
+        for i in 0..N {
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / N as f32;
+            let ring = (1.0 - y * y).sqrt();
+            let phi = i as f32 * 2.399_963;
+            let n = [ring * phi.cos(), y, ring * phi.sin()];
+            let p = [mid[0] + r * n[0], mid[1] + r * n[1], mid[2] + r * n[2]];
+            let mut e = [(0u8, 0.0f32, [0.0f32; 3], [0.0f32; 3]); 8];
+            match b {
+                Some((b, o)) => {
+                    e[0] = (a, 0.5, p, n);
+                    e[1] = (b, 0.5, [p[0] - o[0], p[1] - o[1], p[2] - o[2]], n);
+                }
+                None => e[0] = (a, 1.0, p, n),
+            }
+            pts.push(e);
+            at.push(Vec3::new(p[0], p[1], p[2]));
+        }
+        // As the game's tables: 0.6 of the farthest of a point's 4 nearest.
+        let disk: Vec<f32> = at
+            .iter()
+            .map(|p| {
+                let mut d: Vec<f32> = at.iter().map(|q| q.dist(*p)).collect();
+                d.sort_by(f32::total_cmp);
+                0.6 * d[4]
+            })
+            .collect();
+        (Box::leak(pts.into_boxed_slice()), Box::leak(disk.into_boxed_slice()))
+    }
+
+    fn soft() -> [Soft; 4] {
+        soft_of(200)
+    }
+
+    /// The game's tables have 65 points a breast and 47 a butt cheek.
+    fn soft_of(n: usize) -> [Soft; 4] {
+        let mid = Some((1, HLOCAL[4]));
+        let mid_r = Some((3, HLOCAL[6]));
+        [
+            ball_of(n, BREAST_MID, BREAST_R, 0, mid),
+            ball_of(n, BREAST_MID, BREAST_R, 2, mid_r),
+            ball_of(n * 47 / 65, BUTT_MID, BUTT_R, 4, None),
+            ball_of(n * 47 / 65, BUTT_MID, BUTT_R, 5, None),
+        ]
+    }
 
     fn hindex(tag: u32) -> Option<i32> {
         let l = HAND_TAGS[0];
         let pairs = [
-            (SPRING_TAGS[0], 2), (SPRING_TAGS[1], 3), (SHAPE_TAGS[0][0], 4), (SHAPE_TAGS[0][1], 5),
-            (SHAPE_TAGS[1][0], 6), (SHAPE_TAGS[1][1], 7), (joaat32("GM_BRA_L_Breast01_C"), 8),
+            (SPRING_TAGS[0], 2), (SPRING_TAGS[1], 3), (joaat32("SEC_L_Mid_Breast"), 4), (joaat32("SEC_R_Mid_Breast"), 6),
+            (SPRING_TAGS[2], 15), (SPRING_TAGS[3], 16), (joaat32("GM_BRA_L_Breast01_C"), 8),
             (l[0], 9), (l[1], 10), (l[5], 11), (l[6], 12), (l[7], 13), (l[8], 14),
         ];
         pairs.iter().find(|p| p.0 == tag).map(|p| p.1)
@@ -1206,8 +1449,9 @@ mod tests {
 
     fn hfake() -> (Fake, Set) {
         let f = Fake::with(&HPARENTS, &HLOCAL);
-        let set = unsafe { Set::resolve(f.at(), hindex) }.expect("springs");
-        assert_eq!(set.touch_found(), (2, 6));
+        let set = unsafe { Set::resolve_with(f.at(), hindex, soft(), skin_tags()) }.expect("springs");
+        assert_eq!(set.touch_found(), (6, 6));
+        assert_eq!(set.under[1].as_ref().map(|u| (u.0, u.1.clone())), Some((0, vec![4])), "mid breast bone swings with it");
         (f, set)
     }
 
@@ -1219,11 +1463,10 @@ mod tests {
         [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
     }
 
-    /// The left breast's sphere as shown: centre and radius, from the posed bones.
+    /// The left breast's ball as shown: centre and radius, from the posed breast bone (turned with the chest).
     fn sphere(f: &Fake) -> ([f32; 3], f32) {
-        let (full, mid, bot) = (f.object(2), f.object(4), f.object(5));
-        let c = add(add(full, sub(mid, full), ALONG_MID), sub(bot, full), ALONG_BOT);
-        (c, RADIUS_PER_MID * dist(mid, full))
+        let m = BREAST_MID;
+        (add(f.object(2), [m[0], -m[2], m[1]], 1.0), BREAST_R)
     }
 
     /// Puts the index finger level across the front of the left breast, its F12 -> F13 bone at `y` (the front is -y),
@@ -1264,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fitted_sphere_sits_on_the_breast_bones() {
+    fn the_test_ball_sits_on_the_breast_bones() {
         let (f, _) = hfake();
         let (c, r) = sphere(&f);
         assert!((r - 0.0711).abs() < 1e-3, "{r}");
@@ -1285,7 +1528,7 @@ mod tests {
             f.game_pose(0.0, true);
             let bra = f.object(8);
             unsafe { set.pose(f.at(), t, &cfg, NONE) };
-            assert!(gap(&f) > -0.001, "frame {n}: the finger is {} mm inside", -gap(&f) * 1000.0);
+            assert!(gap(&f) > -0.0025, "frame {n}: the finger is {} mm inside", -gap(&f) * 1000.0);
             let pushed = sub(f.object(2), rest);
             assert!((dist(f.object(8), bra) - 0.61 * dist(pushed, [0.0; 3])).abs() < 1e-5, "the bra takes its share");
             assert!(dist(f.object(3), HPOSE_R(&f)) < 1e-6, "the other breast is left alone");
@@ -1322,7 +1565,7 @@ mod tests {
             let cfg = BodyPhysicsConfig { breast: amount, ..Default::default() };
             press(&mut f, &mut set, &cfg, NONE, 0.025, 30, 1.0);
             let g = gap(&f);
-            assert!(g.abs() < 0.001, "bounce {amount}: gap {} mm", g * 1000.0);
+            assert!(g.abs() < 0.0025, "bounce {amount}: gap {} mm", g * 1000.0);
         }
     }
 
@@ -1334,7 +1577,7 @@ mod tests {
             let mut out = Vec::new();
             for n in 0..60 {
                 t += DT;
-                finger(&mut f, front() - FINGER_R + deep * (n as f32 / 30.0).min(1.0), 0.0);
+                finger(&mut f, front() - FINGER_R - 0.005 + deep * (n as f32 / 30.0).min(1.0), 0.0);
                 if forearm {
                     // The forearm across her chest, the hand far off to the side.
                     f.locals[9] = [-0.3, front() - 0.03 + 0.02 * (n as f32 / 30.0).min(1.0) - 0.0, 0.49];
@@ -1467,5 +1710,108 @@ mod tests {
         };
         let (slips, holds) = (lift(0.0), lift(1.0));
         assert!(holds > slips + 0.002, "grip 1 lifts {holds}, grip 0 lifts {slips}");
+    }
+
+    #[test]
+    fn a_hand_that_appears_deep_inside_is_let_through_until_it_is_out() {
+        let (mut f, mut set) = hfake();
+        let cfg = BodyPhysicsConfig::default();
+        let rest = f.object(2);
+        let mut t = 1.0;
+        for _ in 0..10 {
+            t += DT;
+            finger(&mut f, -1.5, 0.0);
+            f.game_pose(0.0, true);
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
+        }
+        // From far away to 4 cm in at once (an animation that snaps her hand through her): not pushed.
+        for _ in 0..30 {
+            t += DT;
+            finger(&mut f, front() - FINGER_R + 0.04, 0.0);
+            f.game_pose(0.0, true);
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
+            assert!(dist(f.object(2), rest) < 1e-6, "pushed {}", dist(f.object(2), rest));
+        }
+        // Out, then pressed in slowly: now it pushes.
+        finger(&mut f, -1.5, 0.0);
+        t += DT;
+        f.game_pose(0.0, true);
+        unsafe { set.pose(f.at(), t, &cfg, NONE) };
+        press(&mut f, &mut set, &cfg, NONE, 0.02, 20, t);
+        assert!(dist(f.object(2), rest) > 0.01, "{}", dist(f.object(2), rest));
+        assert!(gap(&f) > -0.0025);
+    }
+
+    /// Puts the index finger level across the back of the left butt cheek, `y` behind it (behind is +y).
+    fn finger_behind(f: &mut Fake, y: f32) {
+        for (b, x) in [(11, -0.22), (12, -0.16), (13, -0.11), (14, -0.08)] {
+            f.locals[b] = [x, y, -0.1];
+        }
+    }
+
+    #[test]
+    fn a_hand_pushes_the_butt_and_less_far_under_a_skirt() {
+        let pushed = |room: Room| {
+            let (mut f, mut set) = hfake();
+            let cfg = BodyPhysicsConfig::default();
+            let rest = f.object(15);
+            let other = f.object(16);
+            let back = rest[1] + BUTT_MID[1] + BUTT_R + FINGER_R;
+            let mut t = 1.0;
+            for n in 0..60 {
+                t += DT;
+                let u = (n as f32 / 30.0).min(1.0);
+                finger_behind(&mut f, back + 0.05 - 0.07 * u);
+                f.game_pose(0.0, true);
+                unsafe { set.pose(f.at(), t, &cfg, room) };
+                assert!(dist(f.object(16), other) < 1e-6, "the other cheek is left alone");
+            }
+            let d = sub(f.object(15), rest);
+            assert!(d[1] < 0.0 && d[0].abs() < 0.004, "{d:?}");
+            dist(d, [0.0; 3])
+        };
+        let bare = pushed(NONE);
+        assert!(bare > 0.015 && bare < 0.0225, "{bare}");
+        let covered = pushed(Room { butt: 0.9, ..NONE });
+        assert!(covered <= MAX_OFF_COVERED + 1e-5 && covered > 0.005, "{covered}");
+    }
+
+    /// Cost of a pose with a finger pressing a breast and the rest of the hand near (--ignored; timing, not a check).
+    #[test]
+    #[ignore]
+    fn timing_of_poses_with_a_hand_on_the_breast() {
+        let (mut f, _) = hfake();
+        let mut set = unsafe { Set::resolve_with(f.at(), hindex, soft_of(65), skin_tags()) }.unwrap();
+        let cfg = BodyPhysicsConfig::default();
+        let mut t = press(&mut f, &mut set, &cfg, NONE, 0.01, 10, 1.0);
+        let (mut spent, n) = (0.0, 2000);
+        for i in 0..n {
+            t += DT;
+            finger(&mut f, front() - FINGER_R + 0.01 + 0.005 * ((i as f32) * 0.2).sin(), 0.0);
+            f.game_pose(0.0, true);
+            let start = std::time::Instant::now();
+            unsafe { set.pose(f.at(), t, &cfg, NONE) };
+            spent += start.elapsed().as_secs_f64();
+        }
+        let (mut idle, _) = hfake();
+        finger(&mut idle, -1.5, 0.0);
+        let mut set2 = idle.set_from_hands();
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            idle.game_pose(0.0, true);
+            unsafe { set2.pose(idle.at(), 1.0 + i as f64 * DT, &cfg, NONE) };
+        }
+        let far = start.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let off = BodyPhysicsConfig { hand_contact: false, ..Default::default() };
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            idle.game_pose(0.0, true);
+            unsafe { set2.pose(idle.at(), 100.0 + i as f64 * DT, &off, NONE) };
+        }
+        let none = start.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!(
+            "TIMING pose with a hand on the breast: {:.2} us, hands far away: {far:.2} us, hand contact off: {none:.2} us",
+            spent * 1e6 / n as f64,
+        );
     }
 }

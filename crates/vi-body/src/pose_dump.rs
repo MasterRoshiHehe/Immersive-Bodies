@@ -8,7 +8,7 @@ use crate::jiggle::{Layout, Pose};
 use crate::rva::bone_index_from_tag;
 
 /// Bones that carry the body and the clothes, without face, hands and feet.
-const NAMES: [&str; 518] = [
+const NAMES: [&str; 560] = [
     "SKEL_ROOT", "SKEL_Pelvis", "SKEL_L_Thigh", "SKEL_L_Calf", "BM_L_Metatarsals", "BM_L_Sole",
     "PH_L_GroundReference", "PH_L_Heel", "BM_L_Calf", "BM_L_AnkleCounter", "MH_L_Knee", "MH_L_KneeCrease",
     "MH_L_Calf", "RB_L_Thigh01", "BM_L_Thigh", "BM_L_ThighInner", "MH_L_Thigh", "RB_L_Thigh03", "MH_L_KneeRear",
@@ -112,6 +112,14 @@ const NAMES: [&str; 518] = [
     "GM_U02_C_Spine0_R", "GM_U02_C_Spine0_RB", "GM_U02_C_Spine0_RF", "GM_U02_L_Thigh01_CB",
     "GM_U02_L_Thigh01_CF", "GM_U02_L_Thigh01_O", "GM_U02_R_Thigh01_CB", "GM_U02_R_Thigh01_CF",
     "GM_U02_R_Thigh01_O",
+    // Her hands, for hand contact (physics overhaul).
+    "SKEL_L_Forearm", "SKEL_L_Hand", "SKEL_L_Finger00", "SKEL_L_Finger01", "SKEL_L_Finger02", "SKEL_L_Finger10",
+    "SKEL_L_Finger11", "SKEL_L_Finger12", "SKEL_L_Finger13", "SKEL_L_Finger20", "SKEL_L_Finger21", "SKEL_L_Finger22",
+    "SKEL_L_Finger23", "SKEL_L_Finger30", "SKEL_L_Finger31", "SKEL_L_Finger32", "SKEL_L_Finger33", "SKEL_L_Finger40",
+    "SKEL_L_Finger41", "SKEL_L_Finger42", "SKEL_L_Finger43", "SKEL_R_Forearm", "SKEL_R_Hand", "SKEL_R_Finger00",
+    "SKEL_R_Finger01", "SKEL_R_Finger02", "SKEL_R_Finger10", "SKEL_R_Finger11", "SKEL_R_Finger12", "SKEL_R_Finger13",
+    "SKEL_R_Finger20", "SKEL_R_Finger21", "SKEL_R_Finger22", "SKEL_R_Finger23", "SKEL_R_Finger30", "SKEL_R_Finger31",
+    "SKEL_R_Finger32", "SKEL_R_Finger33", "SKEL_R_Finger40", "SKEL_R_Finger41", "SKEL_R_Finger42", "SKEL_R_Finger43",
 ];
 
 /// Clothing bones whose name is not known.

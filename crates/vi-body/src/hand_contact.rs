@@ -1,15 +1,24 @@
 //! Her own hands push her breasts.
 //!
-//! The idea is the "collision proxy" of soft-body tools (GuunEngine's jiggle setup, for one): the soft part is a
-//! simple shape that rides on its spring, and the things that can touch it are capsules along bones. Here each breast
-//! is a sphere fitted to Lucia's body mesh, placed from her own breast bones so that it follows the bone sliders and
-//! the size under clothes. Each hand is 19 capsules (palm, thumb, four fingers) and a forearm, placed from her
-//! hand bones as the game posed them. Only the breast moves; the hands go where the animation puts them.
+//! The idea is the "collision proxy" of soft-body tools (GuunEngine's jiggle setup, for one): the soft part rides on
+//! its spring, and the things that can touch it are capsules along bones. The soft part here is its own skin: the 65
+//! points of each breast and 47 of each butt cheek of Lucia's body mesh, skinned to the bones exactly as the game does
+//! it (`soft_points.rs`), so the shape follows every slider, the size under clothes and the pose. Each point stands for
+//! the skin around it as a small disc that faces out. Each hand is 19 capsules (palm, thumb, four fingers) and a
+//! forearm, placed from her hand bones as the game posed them. Only the soft part moves; the hands go where the
+//! animation puts them.
+//!
+//! The first build used one sphere sized from the breast bones. Breast sliders scale those bones by 1.8 and more,
+//! which made the sphere three times too big and put her arms inside it all the time; the skin points do not guess.
 //!
 //! Everything is in the skeleton's own space, so walking or driving gives a hand no speed of its own.
 
-use crate::bones::joaat32;
+use crate::bones::{Quat, joaat32};
 use crate::rva::Vec3;
+use crate::soft_points::{
+    LEFT_BREAST, LEFT_BREAST_DISK, LEFT_BUTT, LEFT_BUTT_DISK, RIGHT_BREAST, RIGHT_BREAST_DISK, RIGHT_BUTT,
+    RIGHT_BUTT_DISK, SKIN_BONES, SkinPoint,
+};
 
 /// Bones of one hand, in this order. `SIDE` has the left hand first, then the right.
 const HAND_BONES: [&str; 21] = [
@@ -43,17 +52,184 @@ const fn side_tags(left: bool) -> [u32; PER_SIDE] {
 /// Left hand's bones, then the right hand's.
 pub(crate) const HAND_TAGS: [[u32; PER_SIDE]; 2] = [side_tags(true), side_tags(false)];
 
-/// The middle and lower breast bones hang from `SEC_*_Full_Breast` and give the sphere its size and place.
-pub(crate) const SHAPE_TAGS: [[u32; 2]; 2] = [
-    [joaat32("SEC_L_Mid_Breast"), joaat32("BM_L_Bot_Breast")],
-    [joaat32("SEC_R_Mid_Breast"), joaat32("BM_R_Bot_Breast")],
+/// The skin of each spring of `jiggle.rs` (left breast, right breast, left butt, right butt) and how far around
+/// each point it reaches.
+pub(crate) type Soft = (&'static [SkinPoint], &'static [f32]);
+pub(crate) const SOFT: [Soft; 4] = [
+    (&LEFT_BREAST, &LEFT_BREAST_DISK),
+    (&RIGHT_BREAST, &RIGHT_BREAST_DISK),
+    (&LEFT_BUTT, &LEFT_BUTT_DISK),
+    (&RIGHT_BUTT, &RIGHT_BUTT_DISK),
 ];
+pub(crate) const MAX_POINTS: usize = 200;
 
-/// Sphere through the front of Lucia's breast, fitted to her body mesh (both sides, front points, 90% within 2.2 mm):
-/// centre = full + ALONG_MID * (mid - full) + ALONG_BOT * (bot - full), radius = RADIUS_PER_MID * |mid - full|.
-pub(crate) const ALONG_MID: f32 = -0.046;
-pub(crate) const ALONG_BOT: f32 = 0.153;
-pub(crate) const RADIUS_PER_MID: f32 = 0.96;
+const fn skin_tags() -> [u32; SKIN_BONES.len()] {
+    let mut out = [0; SKIN_BONES.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = joaat32(SKIN_BONES[i]);
+        i += 1;
+    }
+    out
+}
+/// `SKIN_BONES` by tag.
+pub(crate) const SKIN_TAGS: [u32; SKIN_BONES.len()] = skin_tags();
+
+/// A capsule that is behind the skin by more than this is on the other side, not in it.
+const BEHIND: f32 = 0.06;
+/// Skin points that swing less than this share with the spring are not soft enough to push.
+const MIN_FOLLOW: f32 = 0.3;
+
+/// Turn, place and size of a bone in the skeleton's own space.
+pub(crate) type BoneAt = (Quat, Vec3, [f32; 3]);
+
+/// A bone ready for skinning: turn times size (columns), the same for normals (turn over size), place, mean size.
+#[derive(Clone, Copy)]
+pub(crate) struct Frame {
+    m: [Vec3; 3],
+    nm: [Vec3; 3],
+    t: Vec3,
+    size: f32,
+}
+
+impl Frame {
+    pub(crate) fn new((q, t, s): BoneAt) -> Self {
+        let axis = |v: Vec3| q.rotate_vec(v);
+        let cols = [axis(Vec3::new(1.0, 0.0, 0.0)), axis(Vec3::new(0.0, 1.0, 0.0)), axis(Vec3::new(0.0, 0.0, 1.0))];
+        // A normal goes through a size change the other way round.
+        let div = |s: f32| if s.abs() > 1e-4 { 1.0 / s } else { 0.0 };
+        Self {
+            m: [cols[0].scale(s[0]), cols[1].scale(s[1]), cols[2].scale(s[2])],
+            nm: [cols[0].scale(div(s[0])), cols[1].scale(div(s[1])), cols[2].scale(div(s[2]))],
+            t,
+            size: (s[0].abs() + s[1].abs() + s[2].abs()) / 3.0,
+        }
+    }
+}
+
+fn mat(m: &[Vec3; 3], v: [f32; 3]) -> Vec3 {
+    m[0].scale(v[0]).add(m[1].scale(v[1])).add(m[2].scale(v[2]))
+}
+
+/// Where a point of the skin is and which way it faces as the bones are now, how much the bones under it are
+/// scaled, and the share of it that `soft` bones hold (the share that swings). `None` when the bones that hold most
+/// of it are not known.
+pub(crate) fn skin(
+    point: &SkinPoint,
+    bone: impl Fn(u8) -> Option<Frame>,
+    soft: impl Fn(u8) -> bool,
+) -> Option<(Vec3, Vec3, f32, f32)> {
+    let (mut p, mut n, mut size, mut known, mut swings) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0, 0.0);
+    for &(b, w, at, face) in point {
+        if !(w > 0.0) {
+            continue;
+        }
+        let Some(f) = bone(b) else { continue };
+        p = p.add(f.t.add(mat(&f.m, at)).scale(w));
+        n = n.add(mat(&f.nm, face).scale(w));
+        size += w * f.size;
+        known += w;
+        if soft(b) {
+            swings += w;
+        }
+    }
+    if known < 0.7 || n.len() < 1e-6 {
+        return None;
+    }
+    let p = p.scale(1.0 / known);
+    (p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then(|| (p, n.normalize(), size / known, swings / known))
+}
+
+/// A soft part's skin for one pose, measured from its spring bone.
+pub(crate) struct Surface {
+    pub(crate) rel: [Vec3; MAX_POINTS],
+    pub(crate) face: [Vec3; MAX_POINTS],
+    pub(crate) disk: [f32; MAX_POINTS],
+    /// Share of each point that moves with the spring bone: 1 on the breast itself, 0 on the ribs.
+    pub(crate) follow: [f32; MAX_POINTS],
+    pub(crate) n: usize,
+    /// Middle of the points and how far the farthest one (with its disc) is from it.
+    pub(crate) mid: Vec3,
+    pub(crate) reach: f32,
+}
+
+impl Surface {
+    /// The skin of `soft` around the spring bone at `bone_at`; `moves` tells the bones that swing with the spring
+    /// (the spring bone and what hangs from it). `None` when fewer than half of its points are known.
+    pub(crate) fn new(
+        soft: Soft,
+        bone_at: Vec3,
+        bone: impl Fn(u8) -> Option<Frame>,
+        moves: impl Fn(u8) -> bool,
+    ) -> Option<Self> {
+        let mut s = Self {
+            rel: [Vec3::ZERO; MAX_POINTS],
+            face: [Vec3::ZERO; MAX_POINTS],
+            disk: [0.0; MAX_POINTS],
+            follow: [0.0; MAX_POINTS],
+            n: 0,
+            mid: Vec3::ZERO,
+            reach: 0.0,
+        };
+        for (point, &disk) in soft.0.iter().zip(soft.1).take(MAX_POINTS) {
+            let Some((p, face, size, follow)) = skin(point, &bone, &moves) else { continue };
+            s.rel[s.n] = p.sub(bone_at);
+            s.face[s.n] = face;
+            s.follow[s.n] = follow;
+            // Skin stretched by the sliders: the points stand further apart.
+            s.disk[s.n] = disk * size.clamp(1.0, 3.0);
+            s.n += 1;
+        }
+        if s.n * 2 < soft.0.len() || s.n == 0 {
+            return None;
+        }
+        s.mid = s.rel[..s.n].iter().fold(Vec3::ZERO, |a, p| a.add(*p)).scale(1.0 / s.n as f32);
+        s.reach = (0..s.n).map(|i| s.rel[i].dist(s.mid) + s.disk[i]).fold(0.0, f32::max);
+        // Points far from the rest are a broken pose, not a body.
+        (s.reach < 0.5).then_some(s)
+    }
+
+    /// How far the capsule `ends`/`r` is in the skin while the spring bone is at `at` and has swung `off`: the way
+    /// the swing must go to get the skin out (away from the hand), how far it must go, and where along the capsule.
+    /// The point that needs the most counts. Skin that hardly swings (ribs, thighs) is not pushed: a hand there does
+    /// not move the breast or the butt.
+    pub(crate) fn touch(&self, at: Vec3, off: Vec3, ends: [Vec3; 2], r: f32) -> Option<(Vec3, f32, f32)> {
+        let [a, b] = ends;
+        let ab = b.sub(a);
+        let len2 = ab.dot(ab);
+        let inv = if len2 > 1e-12 { 1.0 / len2 } else { 0.0 };
+        // Nowhere near this skin: done before any point.
+        let (c, _) = closest(at.add(off).add(self.mid), a, b);
+        let far = self.reach + r + off.len();
+        if c.dist(at.add(off).add(self.mid)) > far {
+            return None;
+        }
+        let mut best: Option<(Vec3, f32, f32)> = None;
+        for i in 0..self.n {
+            let follow = self.follow[i];
+            if follow < MIN_FOLLOW {
+                continue;
+            }
+            let p = at.add(self.rel[i]).add(off.scale(follow));
+            let n = self.face[i];
+            let t = (p.sub(a).dot(ab) * inv).clamp(0.0, 1.0);
+            let v = a.add(ab.scale(t)).sub(p);
+            let along = v.dot(n);
+            if along < -BEHIND || along > r {
+                continue;
+            }
+            let disk = self.disk[i];
+            if v.dot(v) - along * along > disk * disk {
+                continue;
+            }
+            let need = (r - along) / follow;
+            if best.is_none_or(|b| need > b.1) {
+                best = Some((n.scale(-1.0), need, t));
+            }
+        }
+        best
+    }
+}
 
 /// One end of a capsule: a bone, or a point past bone `b` along `a -> b` (finger tips have no bone of their own).
 #[derive(Clone, Copy, Debug)]
@@ -69,42 +245,43 @@ pub(crate) struct Piece {
     pub(crate) b: End,
     pub(crate) r: f32,
     pub(crate) forearm: bool,
+    pub(crate) name: &'static str,
 }
 
 const fn bone(i: u8) -> End {
     End::Bone(i)
 }
 
-const fn piece(a: End, b: End, r: f32) -> Piece {
-    Piece { a, b, r, forearm: false }
+const fn piece(a: End, b: End, r: f32, name: &'static str) -> Piece {
+    Piece { a, b, r, forearm: false, name }
 }
 
 /// Radii measured on her hand and arm mesh: fingers 9 to 10 mm, thumb 11, palm 14 (half its thickness), forearm 30.
 /// The tips reach as far past the last joint as the mesh does (about one joint's length, the cap included).
 pub(crate) const PIECES: [Piece; 20] = [
-    Piece { a: bone(0), b: bone(1), r: 0.030, forearm: true },
+    Piece { a: bone(0), b: bone(1), r: 0.030, forearm: true, name: "forearm" },
     // Palm: one capsule along each bone from the wrist to a knuckle.
-    piece(bone(5), bone(6), 0.014),
-    piece(bone(9), bone(10), 0.014),
-    piece(bone(13), bone(14), 0.014),
-    piece(bone(17), bone(18), 0.014),
+    piece(bone(5), bone(6), 0.014, "palm (index)"),
+    piece(bone(9), bone(10), 0.014, "palm (middle)"),
+    piece(bone(13), bone(14), 0.014, "palm (ring)"),
+    piece(bone(17), bone(18), 0.014, "palm (little)"),
     // Thumb.
-    piece(bone(2), bone(3), 0.013),
-    piece(bone(3), bone(4), 0.011),
-    piece(bone(4), End::Past(3, 4, 0.8), 0.010),
+    piece(bone(2), bone(3), 0.013, "thumb base"),
+    piece(bone(3), bone(4), 0.011, "thumb"),
+    piece(bone(4), End::Past(3, 4, 0.8), 0.010, "thumb tip"),
     // Fingers, index to little.
-    piece(bone(6), bone(7), 0.0095),
-    piece(bone(7), bone(8), 0.009),
-    piece(bone(8), End::Past(7, 8, 0.7), 0.008),
-    piece(bone(10), bone(11), 0.0095),
-    piece(bone(11), bone(12), 0.009),
-    piece(bone(12), End::Past(11, 12, 0.7), 0.008),
-    piece(bone(14), bone(15), 0.0095),
-    piece(bone(15), bone(16), 0.009),
-    piece(bone(16), End::Past(15, 16, 0.7), 0.008),
-    piece(bone(18), bone(19), 0.009),
-    piece(bone(19), bone(20), 0.0085),
-    piece(bone(20), End::Past(19, 20, 0.7), 0.0075),
+    piece(bone(6), bone(7), 0.0095, "index finger"),
+    piece(bone(7), bone(8), 0.009, "index finger"),
+    piece(bone(8), End::Past(7, 8, 0.7), 0.008, "index tip"),
+    piece(bone(10), bone(11), 0.0095, "middle finger"),
+    piece(bone(11), bone(12), 0.009, "middle finger"),
+    piece(bone(12), End::Past(11, 12, 0.7), 0.008, "middle tip"),
+    piece(bone(14), bone(15), 0.0095, "ring finger"),
+    piece(bone(15), bone(16), 0.009, "ring finger"),
+    piece(bone(16), End::Past(15, 16, 0.7), 0.008, "ring tip"),
+    piece(bone(18), bone(19), 0.009, "little finger"),
+    piece(bone(19), bone(20), 0.0085, "little finger"),
+    piece(bone(20), End::Past(19, 20, 0.7), 0.0075, "little tip"),
 ];
 pub(crate) const CAPSULES: usize = PIECES.len() * 2;
 
@@ -126,6 +303,14 @@ pub(crate) struct Capsule {
     pub(crate) was: [Vec3; 2],
     pub(crate) now: [Vec3; 2],
     pub(crate) r: f32,
+    /// `side * PIECES.len() + piece`, below 64.
+    pub(crate) id: u8,
+}
+
+/// "right hand's index tip" for a capsule id.
+pub(crate) fn capsule_name(id: u8) -> String {
+    let (side, k) = (id as usize / PIECES.len(), id as usize % PIECES.len());
+    format!("{} {}", if side == 0 { "left" } else { "right" }, PIECES.get(k).map_or("?", |p| p.name))
 }
 
 impl Capsule {
@@ -162,20 +347,6 @@ pub(crate) fn closest(p: Vec3, a: Vec3, b: Vec3) -> (Vec3, f32) {
     (a.add(ab.scale(t)), t)
 }
 
-/// How far a sphere (centre `c`, radius `r`) is inside the capsule `ends`/`cr`: the way out, the depth and where on
-/// the capsule it touches. `None` when they do not touch. A centre right on the bone goes out along `fallback`.
-pub(crate) fn touch(c: Vec3, r: f32, ends: [Vec3; 2], cr: f32, fallback: Vec3) -> Option<(Vec3, f32, f32)> {
-    let (p, t) = closest(c, ends[0], ends[1]);
-    let away = c.sub(p);
-    let d = away.len();
-    let depth = r + cr - d;
-    if !(depth > 0.0) {
-        return None;
-    }
-    let n = if d > 1e-6 { away.scale(1.0 / d) } else { fallback.normalize() };
-    Some((n, depth, t))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,7 +357,7 @@ mod tests {
 
     #[test]
     fn tables_hold_together() {
-        let mut all: Vec<u32> = HAND_TAGS.iter().flatten().chain(SHAPE_TAGS.iter().flatten()).copied().collect();
+        let mut all: Vec<u32> = HAND_TAGS.iter().flatten().copied().collect();
         let n = all.len();
         all.sort_unstable();
         all.dedup();
@@ -207,28 +378,8 @@ mod tests {
     }
 
     #[test]
-    fn sphere_and_capsule_touch_where_they_should() {
-        let bone = [v(-0.1, 0.0, 0.0), v(0.1, 0.0, 0.0)];
-        // Apart, just touching, and 5 mm in.
-        assert!(touch(v(0.0, 0.0, 0.2), 0.07, bone, 0.01, v(0.0, 0.0, 1.0)).is_none());
-        assert!(touch(v(0.0, 0.0, 0.08), 0.07, bone, 0.01, v(0.0, 0.0, 1.0)).is_none());
-        let (n, depth, t) = touch(v(0.05, 0.0, 0.075), 0.07, bone, 0.01, v(0.0, 0.0, 1.0)).unwrap();
-        assert!((depth - 0.005).abs() < 1e-6 && (t - 0.75).abs() < 1e-6);
-        assert!((n.z - 1.0).abs() < 1e-6);
-        // Past the end: the rounded cap.
-        let (n, depth, t) = touch(v(0.17, 0.0, 0.0), 0.07, bone, 0.01, v(0.0, 0.0, 1.0)).unwrap();
-        assert!((depth - 0.01).abs() < 1e-6 && t == 1.0 && (n.x - 1.0).abs() < 1e-6);
-        // Centre right on the bone: out along the fallback, never NaN.
-        let (n, depth, _) = touch(v(0.0, 0.0, 0.0), 0.07, bone, 0.01, v(0.0, -2.0, 0.0)).unwrap();
-        assert!((n.y + 1.0).abs() < 1e-6 && (depth - 0.08).abs() < 1e-6);
-        // A bone of no length is a sphere.
-        let dot = [v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0)];
-        assert!(touch(v(0.0, 0.0, 0.079), 0.07, dot, 0.01, v(0.0, 0.0, 1.0)).is_some());
-    }
-
-    #[test]
     fn a_swept_capsule_moves_and_has_the_speed_of_its_point() {
-        let c = Capsule { was: [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)], now: [v(0.0, 1.0, 0.0), v(1.0, 3.0, 0.0)], r: 0.01 };
+        let c = Capsule { was: [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)], now: [v(0.0, 1.0, 0.0), v(1.0, 3.0, 0.0)], r: 0.01, id: 0 };
         let mid = c.at(0.5);
         assert!((mid[0].y - 0.5).abs() < 1e-6 && (mid[1].y - 1.5).abs() < 1e-6);
         assert!((c.speed(0.5, 0.5).y - 4.0).abs() < 1e-5);
@@ -247,5 +398,138 @@ mod tests {
         let tip = End::Past(7, 8, 0.7).at(&bones).unwrap();
         assert!((tip.z - 0.0459).abs() < 1e-4);
         assert!(End::Past(11, 12, 0.7).at(&bones).is_none(), "a missing bone gives no capsule");
+    }
+
+    fn bone_from(table: &'static [([f32; 4], [f32; 3], [f32; 3])]) -> impl Fn(u8) -> Option<Frame> {
+        let frames: Vec<Frame> =
+            table.iter().map(|&(q, t, s)| Frame::new((Quat::from_arr(q), Vec3::new(t[0], t[1], t[2]), s))).collect();
+        move |b| frames.get(b as usize).copied()
+    }
+
+    /// The bones that swing with each soft part's spring in the game's skeleton (`body.glb`).
+    fn swings(k: usize) -> impl Fn(u8) -> bool {
+        const NAMES: [&[&str]; 4] = [
+            &["SEC_L_Full_Breast", "SEC_L_Mid_Breast", "BM_L_Bot_Breast"],
+            &["SEC_R_Full_Breast", "SEC_R_Mid_Breast", "BM_R_Bot_Breast"],
+            &["BM_L_Butt", "MH_L_Butt"],
+            &["BM_R_Butt", "MH_R_Butt"],
+        ];
+        move |b| NAMES[k].contains(&SKIN_BONES[b as usize])
+    }
+
+    fn near(a: Vec3, b: [f32; 3], tol: f32) -> bool {
+        a.dist(Vec3::new(b[0], b[1], b[2])) < tol
+    }
+
+    #[test]
+    fn skin_points_land_where_the_mesh_is_at_rest_and_in_a_real_pose() {
+        use crate::soft_points::{POSED, POSED_LEFT_FIRST, REST, REST_LEFT_FIRST, REST_LEFT_FIRST_NORMAL};
+        assert_eq!(SKIN_TAGS.len(), REST.len());
+        for i in 0..4 {
+            let (p, n, size, _) = skin(&LEFT_BREAST[i], bone_from(&REST), swings(0)).unwrap();
+            assert!(near(p, REST_LEFT_FIRST[i], 1e-4), "{i}: {p:?}");
+            assert!(near(n, REST_LEFT_FIRST_NORMAL[i], 1e-3), "{i}: {n:?}");
+            assert!((size - 1.0).abs() < 1e-3);
+            // The user's sliders, as the game posed her in clip report 2026-12-25_19-56-22_001.
+            let (p, _, size, _) = skin(&LEFT_BREAST[i], bone_from(&POSED), swings(0)).unwrap();
+            assert!(near(p, POSED_LEFT_FIRST[i], 1e-4), "{i}: {p:?}");
+            assert!(size > 1.0);
+        }
+    }
+
+    #[test]
+    fn every_soft_part_has_its_skin_and_it_is_breast_or_butt_sized() {
+        use crate::soft_points::{POSED, REST};
+        for (k, soft) in SOFT.iter().enumerate() {
+            assert_eq!(soft.0.len(), soft.1.len());
+            assert!(soft.0.len() <= MAX_POINTS);
+            for p in soft.0 {
+                let w: f32 = p.iter().map(|e| e.1).sum();
+                assert!((w - 1.0).abs() < 1e-3 && p.iter().all(|e| (e.0 as usize) < SKIN_BONES.len()));
+            }
+            for (label, table) in [("rest", &REST), ("posed", &POSED)] {
+                let s = Surface::new(*soft, Vec3::ZERO, bone_from(table), swings(k)).unwrap();
+                assert_eq!(s.n, soft.0.len(), "{k} {label}");
+                // Most of it swings with the spring.
+                let soft_points = s.follow[..s.n].iter().filter(|&&f| f >= MIN_FOLLOW).count();
+                assert!(soft_points * 3 > s.n, "{k} {label}: {soft_points} of {} swing", s.n);
+                // Half a breast or butt cheek: wider than a hand, far smaller than an arm's reach.
+                assert!(s.reach > 0.05 && s.reach < 0.25, "{k} {label}: reach {}", s.reach);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_touches_the_skin_surface_not_a_guess_around_it() {
+        use crate::soft_points::REST;
+        let s = Surface::new(SOFT[0], Vec3::ZERO, bone_from(&REST), swings(0)).unwrap();
+        // In the game about half of each breast point swings with the spring (the rest is held by the chest).
+        assert!(s.follow[..s.n].iter().all(|&f| f > 0.3 && f < 0.7));
+        // The most forward point of the left breast that swings the most, and the way it faces.
+        let i = (0..s.n)
+            .filter(|&i| s.follow[i] > 0.6)
+            .max_by(|&a, &b| s.rel[a].dot(s.face[a]).total_cmp(&s.rel[b].dot(s.face[b])))
+            .unwrap();
+        let (p, n) = (s.rel[i], s.face[i]);
+        let side = n.cross(Vec3::new(0.0, 0.0, 1.0)).normalize().scale(0.03);
+        let finger = |gap: f32| {
+            let c = p.add(n.scale(0.009 + gap));
+            [c.sub(side), c.add(side)]
+        };
+        let z = Vec3::ZERO;
+        assert!(s.touch(z, z, finger(0.003), 0.009).is_none(), "3 mm in front: no touch");
+        // 5 mm in: the spring must go back 5 mm / the share of the skin that swings with it, or more.
+        let (push, depth, _) = s.touch(z, z, finger(-0.005), 0.009).unwrap();
+        assert!(depth > 0.0045 / s.follow[i] && depth < 0.007 / MIN_FOLLOW, "{depth}");
+        assert!(push.dot(n) < -0.8, "the skin goes in, away from the finger");
+        // Swung back by what it needs: out of the finger.
+        let back = push.scale(depth + 0.0005);
+        assert!(s.touch(z, back, finger(-0.005), 0.009).is_none());
+        // Far behind the skin (the other side of her body): not in it.
+        assert!(s.touch(z, z, finger(-0.2), 0.009).is_none());
+        // A finger on skin that does not swing (ribs, a thigh) pushes nothing: the same point, held by other bones.
+        let ribs = Surface { follow: [0.1; MAX_POINTS], ..s };
+        assert!(ribs.touch(z, z, finger(-0.005), 0.009).is_none());
+    }
+
+    /// Cost of one pose with both hands on her breasts (run with --ignored; timing, not a check).
+    #[test]
+    #[ignore]
+    fn timing_of_a_pose_with_hands_on_the_skin() {
+        use crate::soft_points::POSED;
+        let posed = bone_from(&POSED);
+        let swings = |k: usize| {
+            let table: Vec<bool> = (0..SKIN_BONES.len() as u8).map(swings(k)).collect();
+            move |b: u8| table[b as usize]
+        };
+        let s0 = Surface::new(SOFT[0], Vec3::ZERO, &posed, swings(0)).unwrap();
+        let i = (0..s0.n).max_by(|&a, &b| s0.rel[a].dot(s0.face[a]).total_cmp(&s0.rel[b].dot(s0.face[b]))).unwrap();
+        let c = s0.rel[i].add(s0.face[i].scale(0.005));
+        let cap = Capsule { was: [c, c.add(Vec3::new(0.03, 0.0, 0.0))], now: [c, c.add(Vec3::new(0.03, 0.0, 0.0))], r: 0.009, id: 0 };
+        let runs = 2000;
+        let start = std::time::Instant::now();
+        let mut hits = 0;
+        for _ in 0..runs {
+            // Every soft part measured (both hands close to all four), then 4 spring steps x 20 hand pieces on each breast.
+            for k in 0..4 {
+                let s = Surface::new(SOFT[k], Vec3::ZERO, &posed, swings(k)).unwrap();
+                if k < 2 {
+                    for step in 0..4 {
+                        for _ in 0..20 {
+                            hits += s.touch(Vec3::ZERO, Vec3::new(0.0, 0.0, step as f32 * 1e-4), cap.at(0.5), cap.r).is_some() as u32;
+                        }
+                    }
+                }
+            }
+        }
+        let us = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+        println!("TIMING one pose, hands on both breasts: {us:.1} us ({hits} touches)");
+        let start = std::time::Instant::now();
+        for _ in 0..runs {
+            for k in 0..4 {
+                std::hint::black_box(Surface::new(SOFT[k], Vec3::ZERO, &posed, swings(k)).unwrap());
+            }
+        }
+        println!("TIMING  of it measuring the skin: {:.1} us", start.elapsed().as_secs_f64() * 1e6 / runs as f64);
     }
 }
