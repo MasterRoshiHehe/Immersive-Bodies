@@ -19,6 +19,7 @@ use body_core::face_shape::{self, FACE_CONTROLS, How};
 
 use super::*;
 use crate::obody_target::{self, TargetedPed};
+use crate::char_people::KINDS;
 use crate::{face_mesh, obody_naked, obody_ui, underwear};
 
 /// The menu's tabs, and under each one its headings in order. A heading belongs to one tab.
@@ -426,6 +427,17 @@ fn put_number(row: Row, d: &mut BodyPreset, v: f32) {
     }
 }
 
+/// What a character swap row takes from the chosen one.
+fn channel_of(kind: WardrobeRowKind) -> Option<MixChannel> {
+    use WardrobeRowKind as W;
+    match kind {
+        W::CharFace => Some(MixChannel::Face),
+        W::CharHair => Some(MixChannel::Hair),
+        W::CharBody => Some(MixChannel::Body),
+        _ => None,
+    }
+}
+
 /// Whether the choices of a row get pictures. Not for what only shows without clothes, and not for what no picture shows.
 fn has_pictures(kind: WardrobeRowKind) -> bool {
     use GroomCategory as G;
@@ -805,7 +817,7 @@ struct Menu {
     redo: Vec<(String, Shot)>,
     last_edit: Option<(String, u64)>,
     /// While pictures are made: how the character was before, and the choice that is tried on.
-    trying: Option<(Shot, usize)>,
+    trying: Option<(Shot, usize, Option<MixChannel>)>,
     silent: u32,
 }
 
@@ -884,8 +896,8 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
         }
     }
     let open = menu.is_some();
-    if let Some(m) = &menu {
-        m.live(now);
+    if let Some(said) = menu.as_ref().and_then(|m| m.live(now)) {
+        notice = (notice.0 + 1, said);
     }
     OPEN.store(open, Ordering::Release);
     let text = (busy || !open || now >= next_read).then(|| write_state(menu.as_ref(), &notice));
@@ -1018,44 +1030,45 @@ impl Menu {
 
     /// Puts one choice on for its picture. Nothing of it can be undone or is kept, see [`Self::end_trying`].
     fn try_on(&mut self, row: Row, to: usize, now: u64) -> Option<String> {
-        if !matches!(row, Row::Studio(_, kind) if has_pictures(kind)) {
+        let Row::Studio(_, kind) = row else { return None };
+        if !has_pictures(kind) {
             return None;
         }
         if obody_naked::toggle_label(self.ped, self.handle) != "OFF" {
             return Some("Put the clothes on first.".to_owned());
         }
         let before = match self.trying.take() {
-            Some((before, _)) => before,
+            Some((before, ..)) => before,
             None => Shot::take(self.slot)?,
         };
-        self.trying = Some((before, to));
+        self.trying = Some((before, to, channel_of(kind)));
         choose(row, to, self.slot, now);
         None
     }
 
     /// The character is again as before the pictures.
     fn end_trying(&mut self, now: u64) {
-        if let Some((before, _)) = self.trying.take() {
+        if let Some((before, ..)) = self.trying.take() {
             before.restore(self.slot, &self.start, now);
         }
     }
 
     /// Every tick while it is open: a swapped character streams in, and mouth or arms open for what is looked at.
-    fn live(&self, now: u64) {
+    /// Returns what to tell about it.
+    fn live(&self, now: u64) -> Option<String> {
+        let mut said = None;
         if char_mix::tick_pending_live_apply(self.ped, now) {
             refresh_all_labels(now);
+            if self.trying.is_none() {
+                said = char_mix::failed_name(self.slot).map(|name| format!("{name} does not fit."));
+            }
         }
         use WardrobeRowKind as W;
         let row = match self.focus {
             Some(Row::Studio(_, k)) => Some(k),
             _ => None,
         };
-        let channel = match row {
-            Some(W::CharFace) => Some(MixChannel::Face),
-            Some(W::CharHair) => Some(MixChannel::Hair),
-            Some(W::CharBody) => Some(MixChannel::Body),
-            _ => None,
-        };
+        let channel = row.and_then(channel_of);
         if channel.is_some() {
             char_mix::tick_prefetch(self.slot, channel, now);
         }
@@ -1067,6 +1080,7 @@ impl Menu {
         bones::set_armpit_preview(arms, &bones_for(arms), now);
         // Companions of the story have scripts that do not stand being held, see the body window.
         obody_ui::hold_still(self.seen_her().filter(|h| h.story_slot.is_none()).map_or(0, |h| h.ped));
+        said
     }
 
     /// The woman in front, while she is there.
@@ -1467,9 +1481,18 @@ impl Menu {
             let kind: String = format!("{kind:?}").chars().filter(char::is_ascii_alphanumeric).collect();
             let _ = write!(out, "\t{}.{kind}", self.slot.display_name());
         }
+        // The characters come with what they are, so that the long list can be narrowed.
+        let people = channel_of(kind).is_some();
+        if people {
+            let _ = write!(out, "\t{}", KINDS.join("|"));
+        }
         out.push('\n');
         for (n, name) in list {
-            let _ = writeln!(out, "{n}\t{}", clean(&name));
+            let _ = write!(out, "{n}\t{}", clean(&name));
+            if people && n > 0 {
+                let _ = write!(out, "\t{}", char_mix::kind_of(self.slot, n) + 1);
+            }
+            out.push('\n');
         }
         out
     }
@@ -1668,9 +1691,16 @@ fn write_state(menu: Option<&Menu>, notice: &(u32, String)) -> String {
     put("tabs", &TABS.iter().map(|t| t.0).collect::<Vec<_>>().join("|"));
     put("tab", &m.tab.to_string());
     put("find", &m.search);
-    if let Some((_, to)) = m.trying {
-        let busy = char_mix::is_putting_on() || hair_makeup::is_putting_on();
-        put("trying", &format!("{to} {}", u8::from(busy)));
+    if let Some((_, to, channel)) = m.trying {
+        // 0 it is on, 1 not yet, 2 it does not fit
+        let how = if char_mix::is_putting_on() || hair_makeup::is_putting_on() {
+            1
+        } else if channel.is_some_and(|ch| char_mix::did_not_fit(m.slot, ch, to)) {
+            2
+        } else {
+            0
+        };
+        put("trying", &format!("{to} {how}"));
     }
 
     let (mut draft, mut saved) = (is.draft.clone(), m.saved.draft.clone());
@@ -2106,12 +2136,30 @@ mod tests {
             calves("1.6", &mut m, &mut list);
             m.run("step", &jaw, "1", "1", &mut list, 20_000);
 
+            // The long list of characters says what each one is, and what does not fit gets no picture.
+            char_mix::fill_for_tests();
+            m.run("list", &id("Character Face"), "", "", &mut list, 40_000);
+            let people = list.take().unwrap();
+            let head: Vec<_> = people.lines().next().unwrap().split('\t').collect();
+            assert_eq!((head.len(), head[3]), (4, KINDS.join("|").as_str()), "{head:?}");
+            assert!(people.lines().count() > 1300);
+            assert_eq!(people.lines().nth(1).unwrap().split('\t').count(), 2, "her own face is of no kind");
+            let cop = people.lines().find(|l| l.contains("\tPolice Beach VB")).unwrap();
+            assert!(cop.ends_with("\t4"), "{cop}");
+            let (cop, _) = cop.split_once('\t').unwrap();
+            m.run("try", &id("Character Face"), cop, "", &mut list, 40_100);
+            assert_eq!(trying(&m), Some(format!("{cop} 1")));
+            char_mix::fail_for_tests();
+            assert_eq!(trying(&m), Some(format!("{cop} 2")));
+            m.run("tried", "", "", "", &mut list, 40_200);
+
             if let Ok(dir) = std::env::var("RACEMENU_SAMPLES") {
                 let write = |name: String, text: &str| std::fs::write(std::path::Path::new(&dir).join(name), text).unwrap();
                 let who = slot.display_name().to_lowercase();
                 write(format!("{who}-find.txt"), &found);
                 write(format!("{who}-list.txt"), &eyes);
                 write(format!("{who}-presets.txt"), &presets);
+                write(format!("{who}-people.txt"), &people);
                 for t in 0..TABS.len() {
                     m.run("tab", &t.to_string(), "", "", &mut list, 9_300);
                     write(format!("{who}-{t}.txt"), &write_state(Some(&m), &(0, String::new())));

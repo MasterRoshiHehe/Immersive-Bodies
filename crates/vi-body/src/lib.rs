@@ -15,6 +15,7 @@ mod body_details;
 mod bones;
 mod char_catalog;
 mod char_mix;
+mod char_people;
 mod detour;
 mod face_bones;
 mod face_lips;
@@ -29,6 +30,7 @@ mod obody_target;
 mod obody_ui;
 mod outfitters;
 mod runner_callback;
+mod saved_look;
 mod rva;
 mod sdk;
 mod state;
@@ -1638,6 +1640,7 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
         obody_ui::install(base);
         accessory_guard::install(base);
         live_preview::install(base);
+        saved_look::install(base);
         mod_settings::register_all();
         // Registration replays saved switches synchronously, before any ped can spawn.
         morphs::update_desired_tiers();

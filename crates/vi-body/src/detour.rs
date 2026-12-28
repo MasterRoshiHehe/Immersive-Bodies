@@ -296,6 +296,51 @@ pub unsafe fn detour_or_chain(
     Ok("fresh")
 }
 
+/// Sends the `call rel32` at `at` to `hook` instead of `expected`; `original` gets `expected`.
+/// Fails when the call no longer goes there (another build of the game, or another mod's patch).
+///
+/// # Safety
+/// As for [`detour_or_chain`]; `hook` must take the arguments of `expected`.
+pub unsafe fn redirect_call(
+    at: usize,
+    expected: usize,
+    hook: usize,
+    original: &AtomicUsize,
+) -> Result<(), String> {
+    let cur = unsafe { std::slice::from_raw_parts(at as *const u8, 5) };
+    let aim = i32::from_le_bytes([cur[1], cur[2], cur[3], cur[4]]);
+    if cur[0] != 0xE8 || (at + 5).wrapping_add_signed(aim as isize) != expected {
+        return Err(format!("no call to {expected:#x} at {at:#x} (got {cur:02x?})"));
+    }
+    let (page, relay) = alloc_slot(at)?;
+    let new = i32::try_from(relay as i64 - (at + 5) as i64)
+        .map_err(|_| format!("relay {relay:#x} out of rel32 reach"))?;
+    let mut stub = [0u8; JUMP_LEN];
+    stub[0..6].copy_from_slice(&JUMP);
+    stub[6..14].copy_from_slice(&(hook as u64).to_le_bytes());
+    unsafe {
+        let mut old = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(format!("VirtualProtect(relay {page:#x}) failed"));
+        }
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), relay as *mut u8, stub.len());
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), relay as *const _, stub.len());
+
+        original.store(expected, Ordering::Release);
+
+        if VirtualProtect(at as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(format!("VirtualProtect(call {at:#x}) failed"));
+        }
+        let written = patch_code(at, 5, || {
+            std::ptr::copy_nonoverlapping(new.to_le_bytes().as_ptr(), (at + 1) as *mut u8, 4);
+        });
+        VirtualProtect(at as *const _, 5, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, 5);
+        written
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +373,32 @@ mod tests {
         busy.join().unwrap();
         assert!(ok);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_call_is_redirected_once_and_only_when_it_goes_where_expected() {
+        extern "win64" fn ours() -> u32 {
+            2
+        }
+        // caller: sub rsp,28h; call +7; add rsp,28h; ret. callee at 0x10: mov eax,1; ret.
+        let mut code = [0xCCu8; 0x16];
+        code[..14].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0xE8, 7, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        code[0x10..].copy_from_slice(&[0xB8, 1, 0, 0, 0, 0xC3]);
+        let page = alloc_near(alloc_near as *const () as usize).unwrap();
+        let original = AtomicUsize::new(0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+            let mut old = 0u32;
+            assert!(VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old) != 0);
+            let run: extern "win64" fn() -> u32 = std::mem::transmute(page);
+            assert_eq!(run(), 1);
+            let hook = ours as *const () as usize;
+            assert!(redirect_call(page + 4, page + 0x11, hook, &original).is_err());
+            assert_eq!(run(), 1);
+            redirect_call(page + 4, page + 0x10, hook, &original).unwrap();
+            assert_eq!(run(), 2);
+            assert_eq!(original.load(Ordering::Acquire), page + 0x10);
+            assert!(redirect_call(page + 4, page + 0x10, hook, &original).is_err());
+        }
     }
 }

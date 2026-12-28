@@ -24,6 +24,7 @@ use crate::body_details::{
     SLOT_FEMALE_GENITALS, SLOT_HEADS, SLOT_MALE_GENITALS, SLOT_SKINTONE,
 };
 use crate::char_catalog::CHAR_CATALOG;
+use crate::char_people::{ADULT_HEADS, ADULT_MODELS, CHILD_ITEMS, CHILD_MODELS, PEOPLE};
 use crate::hair_makeup;
 use crate::rva::{self, base, is_valid_ptr, rd, PedGender};
 use crate::state;
@@ -94,6 +95,8 @@ pub struct CharOption {
     pub model_num: u32,
     pub filed_hash: u32,
     pub label: String,
+    /// Place in [`char_people::KINDS`].
+    pub kind: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,6 +140,7 @@ impl ExtractedCharParts {
 enum ExtractOutcome {
     Ready(ExtractedCharParts),
     StillStreaming,
+    /// Its rig is another one, or it is not known to be an adult, see [`adult`].
     IncompatibleRig,
 }
 
@@ -230,6 +234,8 @@ struct MixState {
     parts_cache: HashMap<u64, ExtractedCharParts>,
     /// Keys confirmed at runtime to use an incompatible skeleton rig (`mb1`/`fb1`/`mo1`/`fo1`/kid).
     incompatible_keys: HashSet<u64>,
+    /// The last choice that could not be put on, until the next one: channel and key.
+    failed: Option<(MixChannel, u64)>,
     /// Active Body Studio selection indices per channel (`0` = Stock / Custom).
     active_slot: CharacterSlot,
     indices: [usize; 3],
@@ -254,6 +260,7 @@ impl MixState {
             male: Vec::new(),
             parts_cache: HashMap::new(),
             incompatible_keys: HashSet::new(),
+            failed: None,
             active_slot: CharacterSlot::Lucia,
             indices: [0, 0, 0],
             last_scroll_dir: 1,
@@ -795,6 +802,21 @@ pub fn has_pending_mix_apply(now_ms: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the last choice for `ch` could not be put on: it does not fit, or has no such part.
+pub(crate) fn did_not_fit(slot: CharacterSlot, ch: MixChannel, index: usize) -> bool {
+    STATE.try_lock().is_ok_and(|st| {
+        let key = st.roster(slot.is_male()).get(index).map(|o| o.key64);
+        st.failed.is_some_and(|(c, k)| c == ch && Some(k) == key)
+    })
+}
+
+/// The name of the last choice, if it could not be put on.
+pub(crate) fn failed_name(slot: CharacterSlot) -> Option<String> {
+    let st = STATE.try_lock().ok()?;
+    let (_, key) = st.failed?;
+    find_option_by_key(st.roster(slot.is_male()), key).filter(|_| key != 0).map(|(_, o)| o.label.clone())
+}
+
 /// Whether a chosen character is still being put on.
 pub(crate) fn is_putting_on() -> bool {
     STATE.try_lock().map_or(true, |st| !st.pending.is_empty())
@@ -1090,6 +1112,14 @@ fn model_gender_and_wardrobe(record: usize) -> Option<(PedGender, u32)> {
     Some((gender, filed))
 }
 
+/// Name, kind and key of all there is to choose: the named characters first, then the others in the order of `PEOPLE`.
+/// Some are there twice, the first one counts.
+fn everybody() -> impl Iterator<Item = (&'static str, u8, u64)> {
+    let named = CHAR_CATALOG.iter().filter(|e| e.is_story).map(|e| (e.label, 0, e.key64));
+    let rest = CHAR_CATALOG.iter().filter(|e| !e.is_story).map(|e| (e.label, 1, e.key64));
+    named.chain(PEOPLE).chain(rest)
+}
+
 fn ensure_catalog_loaded_inner(st: &mut MixState) {
     if st.catalog_loaded && (!st.female.is_empty() || !st.male.is_empty()) {
         return;
@@ -1111,12 +1141,14 @@ fn ensure_catalog_loaded_inner(st: &mut MixState) {
         model_num: 0,
         filed_hash: 0,
         label: "Stock (Default)".to_owned(),
+        kind: 0,
     });
     mal.push(CharOption {
         key64: 0,
         model_num: 0,
         filed_hash: 0,
         label: "Stock (Default)".to_owned(),
+        kind: 0,
     });
 
     // Include Lucia in Female list (useful when playing as Mandy/Vicky via Character Swap)
@@ -1131,6 +1163,7 @@ fn ensure_catalog_loaded_inner(st: &mut MixState) {
                     model_num: num,
                     filed_hash: filed,
                     label: "Lucia".to_owned(),
+                    kind: 0,
                 });
             }
         }
@@ -1144,6 +1177,7 @@ fn ensure_catalog_loaded_inner(st: &mut MixState) {
                     model_num: num,
                     filed_hash: filed,
                     label: "Jason".to_owned(),
+                    kind: 0,
                 });
             }
         }
@@ -1152,11 +1186,11 @@ fn ensure_catalog_loaded_inner(st: &mut MixState) {
     let mut skipped_missing = 0usize;
     let mut skipped_nonhuman = 0usize;
     let mut skipped_nolook = 0usize;
-    for entry in CHAR_CATALOG {
-        if !seen_keys.insert(entry.key64) {
+    for (label, kind, key64) in everybody() {
+        if !seen_keys.insert(key64) {
             continue;
         }
-        let Some((num, rec)) = rva::lookup_model(entry.key64) else {
+        let Some((num, rec)) = rva::lookup_model(key64) else {
             skipped_missing += 1;
             continue;
         };
@@ -1177,10 +1211,11 @@ fn ensure_catalog_loaded_inner(st: &mut MixState) {
             continue;
         }
         let opt = CharOption {
-            key64: entry.key64,
+            key64,
             model_num: num,
             filed_hash: filed,
-            label: entry.label.to_owned(),
+            label: label.to_owned(),
+            kind,
         };
         if gender.is_male() {
             mal.push(opt);
@@ -1454,6 +1489,27 @@ fn read_look_pieces(look_bytes: &[u8; 16]) -> Option<Vec<(u32, u32)>> {
     }
 }
 
+/// ADULTS ONLY: whether somebody's face, hair and body may be offered, by what the game has them wear. A child's
+/// model or clothes: never. The named characters of the catalog were chosen by hand; anybody else also needs a head
+/// that the game's data names an adult's. What is not known is a no. Fixed in the code on purpose: not a setting.
+fn adult(key64: u64, look: &[(u32, u32)]) -> Result<(), &'static str> {
+    if CHILD_MODELS.binary_search(&key64).is_ok() {
+        return Err("a child by name");
+    }
+    if look.iter().any(|(item, _)| CHILD_ITEMS.binary_search(item).is_ok()) {
+        return Err("wears a child's clothes");
+    }
+    let chosen = key64 == rva::LUCIA_MODEL_KEY
+        || key64 == rva::JASON_MODEL_KEY
+        || CHAR_CATALOG.iter().any(|e| e.is_story && e.key64 == key64)
+        || ADULT_MODELS.binary_search(&key64).is_ok();
+    if chosen || look.iter().any(|(item, _)| ADULT_HEADS.binary_search(item).is_ok()) {
+        Ok(())
+    } else {
+        Err("no head that is known to be an adult's")
+    }
+}
+
 /// Extracts and classifies a character's Face, Hair, and Body pieces from `look_0` (plus `look_1`
 /// on demand when `want_hair_fallback` is true and `look_0` lacked `SLOT_HAIR`).
 /// Enforces:
@@ -1462,6 +1518,7 @@ fn read_look_pieces(look_bytes: &[u8; 16]) -> Option<Vec<(u32, u32)>> {
 /// 2. Strict skeleton rig gate (`TAG_KEY_RIG = 0x3A57_A0FC`): rejects `mb1`/`fb1`/`mo1`/`fo1`/
 ///    kid/infant rigs (`IncompatibleRig`) so incompatible heads/bodies can never distort the player.
 fn extract_parts_from_model(
+    key64: u64,
     model_num: u32,
     filed: u32,
     expect_male: bool,
@@ -1558,6 +1615,11 @@ fn extract_parts_from_model(
     // wait cleanly instead of caching a half-streamed character!
     if missing_defs > 0 && !parts.has_channel(MixChannel::Face) {
         return ExtractOutcome::StillStreaming;
+    }
+
+    if let Err(why) = adult(key64, &raw0) {
+        tracing::info!("vi_body [char_mix]: key={key64:#018x} is left out: {why}");
+        return ExtractOutcome::IncompatibleRig;
     }
 
     // Strict rig compatibility check (`TAG_KEY_RIG = 0x3A57_A0FC`) on `SLOT_HEADS`:
@@ -1803,6 +1865,11 @@ pub fn step(slot: CharacterSlot, ch: MixChannel, delta: i32, now_ms: u64) -> Str
     put_on(&mut st, slot, ch, next, now_ms)
 }
 
+/// What a choice of the race menu's list is, a place in [`crate::char_people::KINDS`].
+pub(crate) fn kind_of(slot: CharacterSlot, index: usize) -> u8 {
+    STATE.try_lock().ok().and_then(|st| st.roster(slot.is_male()).get(index).map(|o| o.kind)).unwrap_or(0)
+}
+
 /// The race menu's list of choices: place in the roster and name, without the characters that do not fit.
 pub(crate) fn choices(slot: CharacterSlot, ch: MixChannel) -> (usize, Vec<(usize, String)>) {
     let Ok(mut st) = STATE.lock() else { return (0, Vec::new()) };
@@ -1837,6 +1904,7 @@ pub(crate) fn choose(slot: CharacterSlot, ch: MixChannel, next: usize, now_ms: u
 
 fn put_on(st: &mut MixState, slot: CharacterSlot, ch: MixChannel, next: usize, now_ms: u64) -> String {
     st.indices[ch_idx(ch)] = next;
+    st.failed = None;
     let opt = st.roster(slot.is_male())[next].clone();
 
     let prev_key = persisted_mix(slot).key_for(ch);
@@ -1965,7 +2033,7 @@ pub fn tick_prefetch(slot: CharacterSlot, focused_ch: Option<MixChannel>, now_ms
     let mut dropped = Vec::new();
     let mut incompat = Vec::new();
     for (key, src_num, filed, qms) in inflight_check {
-        match extract_parts_from_model(src_num, filed, slot.is_male(), false) {
+        match extract_parts_from_model(key, src_num, filed, slot.is_male(), false) {
             ExtractOutcome::Ready(parts) => {
                 resolved.push((key, parts));
             }
@@ -2156,7 +2224,7 @@ fn resolve_channel_pieces(
                 queue_stream_look(target_num, effective_key, src_num, filed, 1, now_ms);
             }
         }
-        match extract_parts_from_model(src_num, filed, slot.is_male(), want_hair_fallback) {
+        match extract_parts_from_model(effective_key, src_num, filed, slot.is_male(), want_hair_fallback) {
             ExtractOutcome::Ready(extracted) => {
                 if let Ok(mut st) = STATE.lock() {
                     st.parts_cache.insert(effective_key, extracted.clone());
@@ -2537,6 +2605,11 @@ pub fn tick_pending_live_apply(target_ped: usize, now_ms: u64) -> bool {
     let Some(mut job) = job_opt else {
         return false;
     };
+    let failed = |job: &PendingMixApply| {
+        if let Ok(mut st) = STATE.lock() {
+            st.failed = Some((job.channel, job.target_key));
+        }
+    };
 
     let cur_worn = wardrobe_naked::worn_pieces(target_ped);
     if cur_worn.is_empty() {
@@ -2608,6 +2681,7 @@ pub fn tick_pending_live_apply(target_ped: usize, now_ms: u64) -> bool {
                             job.channel.label(),
                             job.target_key
                         );
+                        failed(&job);
                         true
                     } else {
                         job.run_after_ms = now_ms.saturating_add(120);
@@ -2630,6 +2704,7 @@ pub fn tick_pending_live_apply(target_ped: usize, now_ms: u64) -> bool {
                     job.target_key,
                     job.slot.display_name()
                 );
+                failed(&job);
                 true
             } else {
                 job.run_after_ms = now_ms.saturating_add(25);
@@ -2645,6 +2720,7 @@ pub fn tick_pending_live_apply(target_ped: usize, now_ms: u64) -> bool {
                 job.channel.label(),
                 job.target_key
             );
+            failed(&job);
             // If an incompatible rig slipped into persisted state, revert persisted key to 0 so
             // it won't persist or re-try on reload.
             if reason == "incompatible_rig" && job.target_key != 0 {
@@ -2781,9 +2857,65 @@ pub fn ensure_persisted_mix_on_ped(
     }
 }
 
+/// A list as long as it can get, without a game to ask: everybody is a woman and a man in it.
+#[cfg(test)]
+pub(crate) fn fill_for_tests() {
+    let mut st = STATE.lock().unwrap();
+    let mut seen = HashSet::new();
+    let all = std::iter::once(("Stock (Default)", 0, 0)).chain(everybody());
+    let all = all.filter(|p| seen.insert(p.2)).map(|(label, kind, key64)| CharOption {
+        key64, model_num: 1, filed_hash: 1, label: label.to_owned(), kind,
+    });
+    st.female = all.collect();
+    st.male = st.female.clone();
+    st.catalog_loaded = true;
+}
+
+/// The choice that waits could not be put on.
+#[cfg(test)]
+pub(crate) fn fail_for_tests() {
+    let mut st = STATE.lock().unwrap();
+    let job = st.pending.pop_front().unwrap();
+    st.failed = Some((job.channel, job.target_key));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_adults_are_offered() {
+        for list in [&ADULT_HEADS[..], &CHILD_ITEMS[..]] {
+            assert!(list.is_sorted());
+        }
+        for list in [&ADULT_MODELS[..], &CHILD_MODELS[..]] {
+            assert!(list.is_sorted());
+        }
+        assert!(!ADULT_HEADS.iter().any(|h| CHILD_ITEMS.contains(h)));
+        assert!(!ADULT_MODELS.iter().any(|m| CHILD_MODELS.contains(m)));
+        let mut seen = HashSet::new();
+        for (label, kind, key) in everybody() {
+            assert!(!CHILD_MODELS.contains(&key), "{label}");
+            assert!((kind as usize) < crate::char_people::KINDS.len() && !label.contains(['\t', '\n']));
+            seen.insert(key);
+        }
+        assert!(seen.len() > 1300, "{}", seen.len());
+
+        let head = (ADULT_HEADS[7], 0);
+        let shirt = (0x0000_0001, 0);
+        let walker = PEOPLE.iter().find(|p| p.1 == 1).unwrap().2;
+        assert!(adult(walker, &[shirt, head]).is_ok());
+        assert!(adult(walker, &[shirt]).is_err(), "a head nobody knows");
+        assert!(adult(walker, &[]).is_err());
+        assert!(adult(walker, &[head, (CHILD_ITEMS[3], 0)]).is_err());
+        assert!(adult(CHILD_MODELS[2], &[head]).is_err());
+        let named = CHAR_CATALOG.iter().find(|e| e.model_name == "cs_cal").unwrap().key64;
+        assert!(adult(named, &[shirt]).is_ok(), "chosen by hand");
+        assert!(adult(named, &[(CHILD_ITEMS[0], 0)]).is_err());
+        for (_, _, key) in PEOPLE.iter().filter(|p| p.1 == 0) {
+            assert!(adult(*key, &[shirt]).is_ok(), "a head of their own that is an adult's");
+        }
+    }
 
     #[test]
     fn explicit_stock_survives_restart_and_legacy_missing_keys_inherit() {
@@ -2814,7 +2946,7 @@ mod tests {
     #[test]
     fn fast_jump_wraps_only_eligible_choices() {
         let roster: Vec<_> = (0..4).map(|key64| CharOption {
-            key64, model_num: 0, filed_hash: 0, label: String::new()
+            key64, model_num: 0, filed_hash: 0, label: String::new(), kind: 0
         }).collect();
         for delta in [10, -10, 1, -1] {
             assert_eq!(scroll_index(&roster, &HashSet::from([2,3]), 1, 0, delta), Some(0));
