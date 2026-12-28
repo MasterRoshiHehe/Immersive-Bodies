@@ -19,7 +19,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use body_core::{
-    ArmpitHairStyle, BodyGender, BodyPreset, BodySkinShade, CharacterSlot, EyeColor,
+    ArmpitHairStyle, BodyGender, BodyPhysicsConfig, BodyPreset, WorkoutConfig, WorkoutProgress, BodySkinShade, CharacterSlot, EyeColor,
     FacePreset, FacepaintColor, FacepaintFinish, FacepaintStyle, HairColorChoice, HeadEthnicity,
     LipShapePreset, NormalTier, PubicHairStyle, StretchmarksStyle, TanlinesStyle,
 };
@@ -37,10 +37,13 @@ use crate::char_mix::{self, MixChannel};
 use crate::detour;
 use crate::face_lips;
 use crate::hair_makeup::{self, GroomCategory};
+use crate::jiggle;
 use crate::rva::{self, base, is_valid_ptr, rd};
 use crate::state;
 use crate::wardrobe_cam::{self, ZoomZone};
 use crate::wardrobe_naked;
+
+pub(crate) mod race_menu;
 
 // Verified the Xbox title (1.0.2.1) Wardrobe / SHOP_MENU RVAs & prologues (proven live in `wardrobe.rs` & `undress.rs`).
 const RVA_CATALOG_TREE: usize = 0x0ABB_8E50;
@@ -288,7 +291,7 @@ struct CatalogNode {
 
 const _: () = assert!(size_of::<CatalogNode>() == 0x38);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WardrobeRowKind {
     PresetCycle,
     SaveNewPreset,
@@ -324,6 +327,11 @@ enum WardrobeRowKind {
     WaistBone,
     ThighBone,
     CalfBone,
+    BreastBounce,
+    ButtBounce,
+    BounceSoftness,
+    BounceSettling,
+    ButtHeight,
     PenisLength,
     PenisGirth,
     PenisHead,
@@ -344,6 +352,12 @@ enum WardrobeRowKind {
     RemoveAllBodyHair,
     Uncapped,
     DeleteCustomPreset,
+    WorkoutBody,
+    WorkoutMuscular,
+    WorkoutFat,
+    WorkoutBoth,
+    WorkoutBreasts,
+    WorkoutSpeed,
     ResetAll,
 }
 
@@ -354,6 +368,12 @@ const FEMALE_ROWS: &[WardrobeRowKind] = &[
     WardrobeRowKind::SaveCurrentPreset,
     WardrobeRowKind::RenamePreset,
     WardrobeRowKind::DeleteCustomPreset,
+    WardrobeRowKind::WorkoutBody,
+    WardrobeRowKind::WorkoutMuscular,
+    WardrobeRowKind::WorkoutFat,
+    WardrobeRowKind::WorkoutBoth,
+    WardrobeRowKind::WorkoutBreasts,
+    WardrobeRowKind::WorkoutSpeed,
     WardrobeRowKind::FacePresetCycle,
     WardrobeRowKind::SaveNewFacePreset,
     WardrobeRowKind::SaveCurrentFacePreset,
@@ -444,6 +464,11 @@ const FEMALE_ROWS: &[WardrobeRowKind] = &[
     WardrobeRowKind::WaistBone,
     WardrobeRowKind::ThighBone,
     WardrobeRowKind::CalfBone,
+    WardrobeRowKind::BreastBounce,
+    WardrobeRowKind::ButtBounce,
+    WardrobeRowKind::BounceSoftness,
+    WardrobeRowKind::BounceSettling,
+    WardrobeRowKind::ButtHeight,
     WardrobeRowKind::NormalTier,
     WardrobeRowKind::Cellulite,
     WardrobeRowKind::StretchmarksStyle,
@@ -468,6 +493,11 @@ const MALE_ROWS: &[WardrobeRowKind] = &[
     WardrobeRowKind::SaveCurrentPreset,
     WardrobeRowKind::RenamePreset,
     WardrobeRowKind::DeleteCustomPreset,
+    WardrobeRowKind::WorkoutBody,
+    WardrobeRowKind::WorkoutMuscular,
+    WardrobeRowKind::WorkoutFat,
+    WardrobeRowKind::WorkoutBoth,
+    WardrobeRowKind::WorkoutSpeed,
     WardrobeRowKind::FacePresetCycle,
     WardrobeRowKind::SaveNewFacePreset,
     WardrobeRowKind::SaveCurrentFacePreset,
@@ -594,6 +624,12 @@ const fn row_category(row: WardrobeRowKind) -> StudioCategory {
         | WardrobeRowKind::RenameFacePreset
         | WardrobeRowKind::DeleteFacePreset
         | WardrobeRowKind::Uncapped
+        | WardrobeRowKind::WorkoutBody
+        | WardrobeRowKind::WorkoutMuscular
+        | WardrobeRowKind::WorkoutFat
+        | WardrobeRowKind::WorkoutBoth
+        | WardrobeRowKind::WorkoutBreasts
+        | WardrobeRowKind::WorkoutSpeed
         | WardrobeRowKind::ResetAll => StudioCategory::Presets,
 
         WardrobeRowKind::CharFace
@@ -669,6 +705,11 @@ const fn row_category(row: WardrobeRowKind) -> StudioCategory {
         | WardrobeRowKind::WaistBone
         | WardrobeRowKind::ThighBone
         | WardrobeRowKind::CalfBone
+        | WardrobeRowKind::BreastBounce
+        | WardrobeRowKind::ButtBounce
+        | WardrobeRowKind::BounceSoftness
+        | WardrobeRowKind::BounceSettling
+        | WardrobeRowKind::ButtHeight
         | WardrobeRowKind::PenisLength
         | WardrobeRowKind::PenisGirth
         | WardrobeRowKind::PenisHead
@@ -1191,8 +1232,13 @@ pub(crate) fn read_safe<T: Copy>(at: usize) -> Option<T> {
     (ok != 0 && got == size_of::<T>()).then(|| unsafe { v.assume_init() })
 }
 
+/// The TLS slot of the game's thread block, `u32::MAX` when unknown.
+pub(crate) fn title_tls_index() -> u32 {
+    crate::vise_host::tls_index().unwrap_or_else(|| rva::TLS_INDEX.load(Ordering::Acquire))
+}
+
 pub(crate) fn current_script_ctx() -> usize {
-    let idx = rva::TLS_INDEX.load(Ordering::Acquire);
+    let idx = title_tls_index();
     if idx == u32::MAX {
         return 0;
     }
@@ -3266,6 +3312,35 @@ fn format_row_label(row: WardrobeRowKind, view: &LabelView, draft: &BodyPreset) 
             let v = draft.bones.calf_bone_scale;
             format!("Calf Bone: {} {:.0}%", slider_bar(v, 0.70, 1.75), v * 100.0)
         }
+        WardrobeRowKind::BreastBounce => {
+            let v = jiggle::config().breast;
+            format!("Breast Bounce: {} {:.0}%", slider_bar(v, 0.0, 2.0), v * 100.0)
+        }
+        WardrobeRowKind::ButtBounce => {
+            let v = jiggle::config().butt;
+            format!("Butt Bounce: {} {:.0}%", slider_bar(v, 0.0, 2.0), v * 100.0)
+        }
+        WardrobeRowKind::BounceSoftness => {
+            let v = jiggle::config().softness;
+            format!("Bounce Softness: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
+        }
+        WardrobeRowKind::BounceSettling => {
+            let v = jiggle::config().settling;
+            format!("Bounce Settling: {} {:.0}%", slider_bar(v, 0.0, 1.0), v * 100.0)
+        }
+        WardrobeRowKind::ButtHeight => {
+            let v = jiggle::config().butt_height_mm;
+            format!("Butt Height: {} {v:+.0} mm", slider_bar(v, -25.0, 25.0))
+        }
+        WardrobeRowKind::WorkoutBody
+        | WardrobeRowKind::WorkoutMuscular
+        | WardrobeRowKind::WorkoutFat
+        | WardrobeRowKind::WorkoutBoth
+        | WardrobeRowKind::WorkoutBreasts
+        | WardrobeRowKind::WorkoutSpeed => {
+            let lead = workout_lead(active_player_slot());
+            workout_label(&state::workout(lead), state::workout_progress(lead), row)
+        }
         WardrobeRowKind::NormalTier => format!("Skin Normals: {} (L/R)", draft.normal_tier.label()),
         WardrobeRowKind::Cellulite => {
             let v = draft.details.cellulite;
@@ -4347,6 +4422,18 @@ fn select_row(idx: usize, now_ms: u64) {
         WardrobeRowKind::ResetAll => {
             reset_to_stock(now_ms);
         }
+        // Body physics is saved with every step: nothing to commit, and no preset to write.
+        WardrobeRowKind::BreastBounce
+        | WardrobeRowKind::ButtBounce
+        | WardrobeRowKind::BounceSoftness
+        | WardrobeRowKind::BounceSettling
+        | WardrobeRowKind::ButtHeight => refresh_all_labels(now_ms),
+        WardrobeRowKind::WorkoutBody
+        | WardrobeRowKind::WorkoutMuscular
+        | WardrobeRowKind::WorkoutFat
+        | WardrobeRowKind::WorkoutBoth
+        | WardrobeRowKind::WorkoutBreasts
+        | WardrobeRowKind::WorkoutSpeed => step_row(idx, 1.0, false, now_ms),
         // Pressing A / Enter on `Body Preset` or any body slider row saves & applies your current body
         // without changing the highlighted row.
         _ => {
@@ -4378,6 +4465,14 @@ fn step_row(idx: usize, dir: f32, fine: bool, now_ms: u64) {
             | WardrobeRowKind::DeleteCustomPreset
             | WardrobeRowKind::ResetAll
     ) {
+        return;
+    }
+    if is_workout_row(row) {
+        // These settings belong to the lead, not to a preset: saved at once, no draft touched.
+        let lead = workout_lead(slot_hint);
+        let cfg = step_workout(state::workout(lead), row, dir, fine, &state::preset_list_for_slot(lead));
+        state::set_workout(lead, cfg);
+        refresh_all_labels(now_ms);
         return;
     }
     let (slot, mut draft) = state::get_ingame_draft().unwrap_or_else(|| {
@@ -4679,6 +4774,16 @@ fn step_row(idx: usize, dir: f32, fine: bool, now_ms: u64) {
                 s.dirty_session = true;
                 s.pending_delete_slug = None;
             }
+        }
+        WardrobeRowKind::BreastBounce
+        | WardrobeRowKind::ButtBounce
+        | WardrobeRowKind::BounceSoftness
+        | WardrobeRowKind::BounceSettling
+        | WardrobeRowKind::ButtHeight => {
+            // Physics belongs to the character, not to a preset: saved at once, no draft touched.
+            state::set_body_physics(step_physics(jiggle::config(), row, dir, fine));
+            refresh_all_labels(now_ms);
+            return;
         }
         WardrobeRowKind::NormalTier => {
             let all = NormalTier::ALL;
@@ -4992,6 +5097,12 @@ fn step_row(idx: usize, dir: f32, fine: bool, now_ms: u64) {
         | WardrobeRowKind::ClearAllMakeup
         | WardrobeRowKind::RemoveAllBodyHair
         | WardrobeRowKind::DeleteCustomPreset
+        | WardrobeRowKind::WorkoutBody
+        | WardrobeRowKind::WorkoutMuscular
+        | WardrobeRowKind::WorkoutFat
+        | WardrobeRowKind::WorkoutBoth
+        | WardrobeRowKind::WorkoutBreasts
+        | WardrobeRowKind::WorkoutSpeed
         | WardrobeRowKind::ResetAll => return,
     }
 
@@ -5024,6 +5135,126 @@ pub(crate) fn is_face_groom_category(cat: GroomCategory) -> bool {
             | GroomCategory::TattooLeftLeg
             | GroomCategory::TattooRightLeg
     )
+}
+
+/// One step of a body physics row (same step sizes as the bone sliders).
+fn step_physics(mut c: BodyPhysicsConfig, row: WardrobeRowKind, dir: f32, fine: bool) -> BodyPhysicsConfig {
+    let step = |v: f32, hi: f32| {
+        let d = if fine { 0.02 } else { 0.10 } * dir;
+        ((v + d).clamp(0.0, hi) * 100.0).round() / 100.0
+    };
+    match row {
+        WardrobeRowKind::BreastBounce => c.breast = step(c.breast, 2.0),
+        WardrobeRowKind::ButtBounce => c.butt = step(c.butt, 2.0),
+        WardrobeRowKind::BounceSoftness => c.softness = step(c.softness, 1.0),
+        WardrobeRowKind::BounceSettling => c.settling = step(c.settling, 1.0),
+        WardrobeRowKind::ButtHeight => {
+            let d = if fine { 1.0 } else { 5.0 } * dir;
+            c.butt_height_mm = (c.butt_height_mm + d).clamp(-25.0, 25.0).round();
+        }
+        _ => {}
+    }
+    c
+}
+
+/// The other women show Lucia's settings.
+fn workout_lead(slot: CharacterSlot) -> CharacterSlot {
+    if slot.is_male() { CharacterSlot::Jason } else { CharacterSlot::Lucia }
+}
+
+fn is_workout_row(row: WardrobeRowKind) -> bool {
+    matches!(
+        row,
+        WardrobeRowKind::WorkoutBody
+            | WardrobeRowKind::WorkoutMuscular
+            | WardrobeRowKind::WorkoutFat
+            | WardrobeRowKind::WorkoutBoth
+            | WardrobeRowKind::WorkoutBreasts
+            | WardrobeRowKind::WorkoutSpeed
+    )
+}
+
+/// `presets` is the list the `Body Preset` row cycles through; its first entry (stock) here means "no change".
+fn step_workout(
+    mut c: WorkoutConfig,
+    row: WardrobeRowKind,
+    dir: f32,
+    fine: bool,
+    presets: &[(String, String)],
+) -> WorkoutConfig {
+    let cycle = |slug: &mut String| {
+        let at = presets.iter().position(|(s, _)| s == slug).unwrap_or(0) as isize;
+        let next = at + if dir >= 0.0 { 1 } else { -1 };
+        if let Some((s, _)) = presets.get(next.rem_euclid(presets.len().max(1) as isize) as usize) {
+            *slug = s.clone();
+        }
+    };
+    match row {
+        WardrobeRowKind::WorkoutBody => c.enabled = !c.enabled,
+        WardrobeRowKind::WorkoutMuscular => cycle(&mut c.muscular_preset),
+        WardrobeRowKind::WorkoutFat => cycle(&mut c.fat_preset),
+        WardrobeRowKind::WorkoutBoth => cycle(&mut c.muscular_fat_preset),
+        WardrobeRowKind::WorkoutBreasts => {
+            let step = if fine { 0.01 } else { 0.05 };
+            c.default_breasts = ((c.default_breasts + dir * step) * 100.0).round() / 100.0;
+        }
+        WardrobeRowKind::WorkoutSpeed => {
+            c.days = (c.days + if fine { 1.0 } else { 7.0 } * dir).round().max(1.0);
+        }
+        _ => {}
+    }
+    c.sanitized()
+}
+
+fn reset_workout(mut c: WorkoutConfig, row: WardrobeRowKind) -> WorkoutConfig {
+    let d = WorkoutConfig::default();
+    match row {
+        WardrobeRowKind::WorkoutBody => c.enabled = d.enabled,
+        WardrobeRowKind::WorkoutMuscular => c.muscular_preset = d.muscular_preset,
+        WardrobeRowKind::WorkoutFat => c.fat_preset = d.fat_preset,
+        WardrobeRowKind::WorkoutBoth => c.muscular_fat_preset = d.muscular_fat_preset,
+        WardrobeRowKind::WorkoutBreasts => c.default_breasts = d.default_breasts,
+        WardrobeRowKind::WorkoutSpeed => c.days = d.days,
+        _ => {}
+    }
+    c
+}
+
+fn workout_label(c: &WorkoutConfig, p: WorkoutProgress, row: WardrobeRowKind) -> String {
+    let name = |slug: &str| match state::load_preset_by_slug(slug) {
+        Some(p) => p.name,
+        None => "None".to_owned(),
+    };
+    match row {
+        WardrobeRowKind::WorkoutBody if c.enabled => {
+            format!("Workout Body: On, muscle {:.0}% fat {:.0}% (L/R)", p.muscle * 100.0, p.fat * 100.0)
+        }
+        WardrobeRowKind::WorkoutBody => "Workout Body: Off (L/R)".to_owned(),
+        WardrobeRowKind::WorkoutMuscular => format!("Muscular Preset: {} (L/R)", name(&c.muscular_preset)),
+        WardrobeRowKind::WorkoutFat => format!("Fat Preset: {} (L/R)", name(&c.fat_preset)),
+        WardrobeRowKind::WorkoutBoth if c.muscular_fat_preset.is_empty() => {
+            "Muscular + Fat Preset: Mix of both (L/R)".to_owned()
+        }
+        WardrobeRowKind::WorkoutBoth => format!("Muscular + Fat Preset: {} (L/R)", name(&c.muscular_fat_preset)),
+        WardrobeRowKind::WorkoutBreasts => {
+            format!("Keep Default Breasts: {:.0}% (L/R)", c.default_breasts * 100.0)
+        }
+        _ if c.days > 0.0 => format!("Full Body Change Takes: {:.0} game days (L/R)", c.days),
+        _ => format!("Full Body Change Takes: {:.0} min (L/R)", c.minutes),
+    }
+}
+
+fn reset_physics(mut c: BodyPhysicsConfig, row: WardrobeRowKind) -> BodyPhysicsConfig {
+    let d = BodyPhysicsConfig::default();
+    match row {
+        WardrobeRowKind::BreastBounce => c.breast = d.breast,
+        WardrobeRowKind::ButtBounce => c.butt = d.butt,
+        WardrobeRowKind::BounceSoftness => c.softness = d.softness,
+        WardrobeRowKind::BounceSettling => c.settling = d.settling,
+        WardrobeRowKind::ButtHeight => c.butt_height_mm = d.butt_height_mm,
+        _ => {}
+    }
+    c
 }
 
 fn is_face_row(row: WardrobeRowKind) -> bool {
@@ -5145,6 +5376,26 @@ fn reset_single_row(idx: usize, now_ms: u64) {
         WardrobeRowKind::WaistBone => draft.bones.waist_bone_scale = 1.0,
         WardrobeRowKind::ThighBone => draft.bones.thigh_bone_scale = 1.0,
         WardrobeRowKind::CalfBone => draft.bones.calf_bone_scale = 1.0,
+        WardrobeRowKind::BreastBounce
+        | WardrobeRowKind::ButtBounce
+        | WardrobeRowKind::BounceSoftness
+        | WardrobeRowKind::BounceSettling
+        | WardrobeRowKind::ButtHeight => {
+            state::set_body_physics(reset_physics(jiggle::config(), row));
+            refresh_all_labels(now_ms);
+            return;
+        }
+        WardrobeRowKind::WorkoutBody
+        | WardrobeRowKind::WorkoutMuscular
+        | WardrobeRowKind::WorkoutFat
+        | WardrobeRowKind::WorkoutBoth
+        | WardrobeRowKind::WorkoutBreasts
+        | WardrobeRowKind::WorkoutSpeed => {
+            let lead = workout_lead(active_player_slot());
+            state::set_workout(lead, reset_workout(state::workout(lead), row));
+            refresh_all_labels(now_ms);
+            return;
+        }
         WardrobeRowKind::NormalTier => draft.normal_tier = NormalTier::Auto,
         WardrobeRowKind::Cellulite => draft.details.cellulite = 0.0,
         WardrobeRowKind::StretchmarksStyle | WardrobeRowKind::Stretchmarks => {
@@ -5189,8 +5440,8 @@ fn reset_single_row(idx: usize, now_ms: u64) {
     refresh_all_labels(now_ms);
 }
 
-fn enter_body_tab(now_ms: u64) {
-    let slot = active_player_slot();
+/// Fills the session with what `slot` has on now. The answer is the draft to edit. The race menu starts here too.
+fn start_session(s: &mut SessionState, slot: CharacterSlot) -> BodyPreset {
     let cur_slug = state::assigned_slug(slot);
     let list = state::preset_list_for_slot(slot);
     let cycle_idx = list.iter().position(|(slug, _)| slug == &cur_slug).unwrap_or(0);
@@ -5216,31 +5467,36 @@ fn enter_body_tab(now_ms: u64) {
         })
         .unwrap_or_else(|| (String::new(), None));
 
+    s.active_slot = slot;
+    s.active_category = None;
+    s.pending_category_enter = None;
+    s.focused_idx = 0;
+    s.preset_cycle_idx = cycle_idx;
+    s.selected_slug = Some(valid_slug);
+    s.modified_sliders = false;
+    s.face_preset_cycle_idx = face_cycle_idx;
+    s.selected_face_slug = Some(valid_face_slug);
+    s.selected_face_name = valid_face_name;
+    s.modified_face_sliders = false;
+    s.dirty_session = false;
+    s.saved_notice_until = 0;
+    s.saved_notice_is_face = false;
+    s.notice_was_active = false;
+    s.pending_delete_slug = None;
+    s.pending_delete_face_slug = None;
+    state::effective_preset(slot).unwrap_or_else(|| {
+        BodyPreset::stock(
+            "Vanilla Stock",
+            if slot.is_male() { BodyGender::Male } else { BodyGender::Female },
+        )
+    })
+}
+
+fn enter_body_tab(now_ms: u64) {
+    let slot = active_player_slot();
     let mut s = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if !s.on_body_tab {
-        s.active_slot = slot;
-        s.active_category = None;
-        s.pending_category_enter = None;
-        s.focused_idx = 0;
-        s.preset_cycle_idx = cycle_idx;
-        s.selected_slug = Some(valid_slug);
-        s.modified_sliders = false;
-        s.face_preset_cycle_idx = face_cycle_idx;
-        s.selected_face_slug = Some(valid_face_slug);
-        s.selected_face_name = valid_face_name;
-        s.modified_face_sliders = false;
-        s.dirty_session = false;
-        s.saved_notice_until = 0;
-        s.saved_notice_is_face = false;
-        s.notice_was_active = false;
-        s.pending_delete_slug = None;
-        s.pending_delete_face_slug = None;
-        let draft = state::effective_preset(slot).unwrap_or_else(|| {
-            BodyPreset::stock(
-                "Vanilla Stock",
-                if slot.is_male() { BodyGender::Male } else { BodyGender::Female },
-            )
-        });
+        let draft = start_session(&mut s, slot);
         drop(s);
         IN_WARDROBE.store(true, Ordering::Release);
         // Clear stale GC `shop_item` pointers & list pointers so re-entering `Body Studio`
@@ -5415,6 +5671,7 @@ fn leave_body_tab(reason: &str) {
 /// plus smooth hold-repeat Left/Right scrubbing (D-Pad, Left Stick, Arrow keys, or A/D) while
 /// the player is inside our native Wardrobe `"Body Studio"` tab.
 pub fn tick(now_ms: u64) {
+    place_waiting_push_event_hook(now_ms);
     // Drain any queued save/delete/reset feed toast safely on the game script thread.
     if let Some((title, body)) = PENDING_TOAST.try_lock().ok().and_then(|mut g| g.take()) {
         unsafe {
@@ -5499,6 +5756,9 @@ pub fn tick(now_ms: u64) {
                 _ => None,
             });
         char_mix::tick_prefetch(prefetch_slot, focused_mix_ch, now_ms);
+    }
+    if race_menu::tick(now_ms, in_wardrobe) {
+        return;
     }
     // Self-heal if `SHOP_ROOT` just populated Body Studio rows or categories while `in_wardrobe` had drifted false.
     if !in_wardrobe && !is_non_wardrobe_catalog_active(last_cat) {
@@ -7928,6 +8188,15 @@ pub fn install(base_addr: usize) {
         Err(e) => tracing::warn!("vi_body: Wardrobe GET_CATALOG_ITEMS_BY_HASH hook failed: {e}"),
     }
 
+    if crate::vise_host::is_active() && tie_up_hair_loaded() {
+        PUSH_EVENT_WAITS.store(true, Ordering::Release);
+        tracing::info!("vi_body: Wardrobe UI_PUSH_EVENT hook waits for Tie Up Hair's check of the game's code");
+    } else {
+        hook_push_event(base_addr);
+    }
+}
+
+fn hook_push_event(base_addr: usize) {
     match unsafe {
         detour::detour_or_chain(
             base_addr + RVA_UI_PUSH_EVENT,
@@ -7940,6 +8209,54 @@ pub fn install(base_addr: usize) {
         Ok(mode) => tracing::info!("vi_body: Wardrobe UI_PUSH_EVENT hook placed ({mode})"),
         Err(e) => tracing::warn!("vi_body: Wardrobe UI_PUSH_EVENT hook failed: {e}"),
     }
+}
+
+/// A call to `UI_PUSH_EVENT` that Tie Up Hair redirects to itself once its check has passed.
+const RVA_TIE_UP_HAIR_CALL: usize = 0x0232_4B83;
+/// Tie Up Hair checks on its first script tick. If it finds another reason to keep out, the call never changes.
+const TIE_UP_HAIR_WAIT_MS: u64 = 30_000;
+static PUSH_EVENT_WAITS: AtomicBool = AtomicBool::new(false);
+
+fn tie_up_hair_loaded() -> bool {
+    let m = unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(b"tie_up_hair.asi\0".as_ptr())
+    };
+    !m.is_null()
+}
+
+fn call_target(at: usize) -> Option<usize> {
+    match read_safe::<[u8; 5]>(at)? {
+        [0xE8, a, b, c, d] => (at + 5).checked_add_signed(i32::from_le_bytes([a, b, c, d]) as isize),
+        _ => None,
+    }
+}
+
+/// Tie Up Hair compares the first bytes of `UI_PUSH_EVENT` with the unmodified game once, after the player has loaded
+/// in, and leaves its wheel prompt out when they differ. It then calls that function normally, so hooking it later is
+/// fine for both.
+fn place_waiting_push_event_hook(now_ms: u64) {
+    static PLAYER_SINCE: AtomicU64 = AtomicU64::new(0);
+    if !PUSH_EVENT_WAITS.load(Ordering::Acquire) {
+        return;
+    }
+    let base = rva::BASE.load(Ordering::Acquire);
+    let checked = call_target(base + RVA_TIE_UP_HAIR_CALL) != Some(base + RVA_UI_PUSH_EVENT);
+    if !checked {
+        if rva::local_player_ped().is_none() {
+            return;
+        }
+        let since = PLAYER_SINCE.load(Ordering::Relaxed);
+        if since == 0 {
+            PLAYER_SINCE.store(now_ms.max(1), Ordering::Relaxed);
+            return;
+        }
+        if now_ms.saturating_sub(since) < TIE_UP_HAIR_WAIT_MS {
+            return;
+        }
+    }
+    PUSH_EVENT_WAITS.store(false, Ordering::Release);
+    tracing::info!("vi_body: Tie Up Hair {}", if checked { "has hooked the wheel" } else { "did not hook the wheel" });
+    hook_push_event(base);
 }
 
 #[cfg(test)]
@@ -8188,7 +8505,8 @@ mod tests {
         // Same list address, stale catalog, new contents. One remaining row is insufficient.
         rows[1][10] = 0;
         assert_eq!(slider_category_at_root(ptr, CAT_WARDROBE_JASON, CharacterSlot::Jason), None);
-        rows[1][10] = TXT_ROW_BASE_A + 10; // Character Swap, not Presets
+        let other = MALE_ROWS.iter().position(|r| row_category(*r) != StudioCategory::Presets).unwrap();
+        rows[1][10] = TXT_ROW_BASE_A + other as u32;
         assert_eq!(slider_category_at_root(ptr, CAT_WARDROBE_JASON, CharacterSlot::Jason), None);
         rows[1][10] = TXT_ROW_BASE_A + 1;
         root[0x108 / 8] = list.as_ptr() as usize;
@@ -8263,6 +8581,66 @@ mod tests {
         assert_eq!(kept2, vec![2, 4]);
         assert_eq!(h_ex2, 2);
         assert_eq!(s_cnt2, 2);
+    }
+
+    #[test]
+    fn workout_rows_step_through_the_presets_and_reset() {
+        use WardrobeRowKind::*;
+        assert_eq!(rows_for_slot(CharacterSlot::Lucia).iter().filter(|r| is_workout_row(**r)).count(), 6);
+        assert_eq!(rows_for_slot(CharacterSlot::Jason).iter().filter(|r| is_workout_row(**r)).count(), 5);
+        let list: Vec<_> = ["", "a", "b"].map(|s| (s.to_owned(), s.to_owned())).into();
+        let d = WorkoutConfig::default();
+        let on = step_workout(d.clone(), WorkoutBody, 1.0, false, &list);
+        assert!(on.enabled && !step_workout(on, WorkoutBody, -1.0, false, &list).enabled);
+        let mut c = d.clone();
+        for want in ["a", "b", "", "a"] {
+            c = step_workout(c, WorkoutMuscular, 1.0, false, &list);
+            assert_eq!((c.muscular_preset.as_str(), c.fat_preset.as_str()), (want, ""));
+        }
+        assert_eq!(step_workout(d.clone(), WorkoutFat, -1.0, false, &list).fat_preset, "b");
+        c = step_workout(c, WorkoutBoth, 1.0, false, &list);
+        assert_eq!((c.muscular_fat_preset.as_str(), c.fat_preset.as_str()), ("a", ""));
+        c.muscular_preset = "gone".into();
+        assert_eq!(step_workout(c.clone(), WorkoutMuscular, 1.0, false, &list).muscular_preset, "a");
+        assert_eq!(step_workout(c.clone(), WorkoutMuscular, 1.0, false, &[]).muscular_preset, "gone");
+        for _ in 0..80 {
+            c = step_workout(c, WorkoutSpeed, -1.0, false, &list);
+        }
+        assert_eq!(c.days, 1.0);
+        assert_eq!(step_workout(d.clone(), WorkoutBreasts, 1.0, false, &list).default_breasts, 0.3);
+        for _ in 0..30 {
+            c = step_workout(c, WorkoutBreasts, -1.0, false, &list);
+        }
+        assert_eq!(c.default_breasts, 0.0);
+        for row in [WorkoutBody, WorkoutMuscular, WorkoutFat, WorkoutBoth, WorkoutBreasts, WorkoutSpeed] {
+            c = reset_workout(c, row);
+        }
+        assert_eq!(c, d);
+    }
+
+    #[test]
+    fn physics_rows_are_lucias_only_and_step_within_their_range() {
+        use WardrobeRowKind::*;
+        let is_physics = |r: &WardrobeRowKind| {
+            matches!(r, BreastBounce | ButtBounce | BounceSoftness | BounceSettling | ButtHeight)
+        };
+        assert_eq!(rows_for_slot(CharacterSlot::Lucia).iter().filter(|r| is_physics(r)).count(), 5);
+        assert_eq!(rows_for_slot(CharacterSlot::Jason).iter().filter(|r| is_physics(r)).count(), 0);
+        let d = BodyPhysicsConfig::default();
+        assert_eq!(step_physics(d, BreastBounce, 1.0, false).breast, 1.1);
+        assert_eq!(step_physics(d, ButtBounce, -1.0, true).butt, 0.98);
+        assert_eq!(step_physics(d, ButtHeight, 1.0, false).butt_height_mm, 5.0);
+        for row in [BreastBounce, ButtBounce, BounceSoftness, BounceSettling, ButtHeight] {
+            for dir in [-1.0, 1.0] {
+                let mut c = d;
+                for _ in 0..60 {
+                    c = step_physics(c, row, dir, false);
+                }
+                assert_ne!(c, d);
+                assert_eq!(c, c.sanitized());
+                assert_eq!(reset_physics(c, row), d);
+            }
+        }
     }
 
     #[test]

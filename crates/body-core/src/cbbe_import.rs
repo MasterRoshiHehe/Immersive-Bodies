@@ -56,8 +56,28 @@ struct RawXmlPreset {
 
 /// Imports every `<Preset>` from a single Skyrim BodySlide / CBBE / 3BA / BHUNP / HIMBO / OBody `.xml` file.
 pub fn import_xml_file(path: &Path, weight: WeightTarget) -> Result<Vec<ImportedPreset>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    import_xml_str(&raw, weight)
+    let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    import_xml_str(&decode_text_bytes(&raw), weight)
+}
+
+/// Decodes UTF-8 (with optional BOM) or UTF-16LE/BE XML files (common in older Skyrim presets).
+pub fn decode_text_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(slice).into_owned()
 }
 
 /// Batch-imports all `.xml` preset files inside a folder (e.g. an OBody NG / CBBE preset pack).
@@ -498,8 +518,9 @@ fn solve_female_calibrated(target_dm: &[f32; 24]) -> [f32; 20] {
 }
 
 fn convert_raw_preset(rp: RawXmlPreset, weight: WeightTarget) -> ImportedPreset {
-    let set_lower = rp.set.to_ascii_lowercase();
-    let name_lower = rp.name.to_ascii_lowercase();
+    // "female" contains "male".
+    let set_lower = rp.set.to_ascii_lowercase().replace("female", "");
+    let name_lower = rp.name.to_ascii_lowercase().replace("female", "");
     let is_male = set_lower.contains("himbo")
         || set_lower.contains("sos")
         || set_lower.contains("male")

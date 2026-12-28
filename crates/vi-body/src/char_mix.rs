@@ -1783,6 +1783,42 @@ pub fn step(slot: CharacterSlot, ch: MixChannel, delta: i32, now_ms: u64) -> Str
     let Some(next) = scroll_index(
         st.roster(slot.is_male()), &st.incompatible_keys, own_key, st.indices[ch_idx(ch)], delta,
     ) else { return "Loading...".to_owned() };
+    put_on(&mut st, slot, ch, next, now_ms)
+}
+
+/// The race menu's list of choices: place in the roster and name, without the characters that do not fit.
+pub(crate) fn choices(slot: CharacterSlot, ch: MixChannel) -> (usize, Vec<(usize, String)>) {
+    let Ok(mut st) = STATE.lock() else { return (0, Vec::new()) };
+    ensure_catalog_loaded_inner(&mut st);
+    if st.active_slot != slot {
+        st.active_slot = slot;
+        sync_indices_to_persisted(&mut st, slot);
+    }
+    let own = stock_model_key_for_slot(slot);
+    let list = st.roster(slot.is_male()).iter().enumerate();
+    let list = list.filter(|(_, o)| o.key64 == 0 || (o.key64 != own && !st.incompatible_keys.contains(&o.key64)));
+    let names = list.map(|(i, o)| match (i, ch) {
+        (0, MixChannel::Hair) => (0, "Custom / Salon".to_owned()),
+        (0, _) => (0, format!("Stock ({})", slot.display_name())),
+        _ => (i, o.label.clone()),
+    });
+    (st.indices[ch_idx(ch)], names.collect())
+}
+
+/// Puts on character `next` of the roster.
+pub(crate) fn choose(slot: CharacterSlot, ch: MixChannel, next: usize, now_ms: u64) {
+    let Ok(mut st) = STATE.lock() else { return };
+    ensure_catalog_loaded_inner(&mut st);
+    if st.active_slot != slot {
+        st.active_slot = slot;
+        sync_indices_to_persisted(&mut st, slot);
+    }
+    if next < st.roster(slot.is_male()).len() {
+        put_on(&mut st, slot, ch, next, now_ms);
+    }
+}
+
+fn put_on(st: &mut MixState, slot: CharacterSlot, ch: MixChannel, next: usize, now_ms: u64) -> String {
     st.indices[ch_idx(ch)] = next;
     let opt = st.roster(slot.is_male())[next].clone();
 
@@ -2359,6 +2395,7 @@ fn cached_steps(cache: &PreviewPlans, slot: CharacterSlot, mix: &PersistedCharMi
         clear.extend(plan.clear_slots.iter().copied()
             .filter(|&sl| sl != SLOT_SKINTONE || !mix.manual_skin_override));
     }
+    crate::outfitters::keep_hidden(slot, current, &mut pieces);
     build_atomic_channel_steps(current, &pieces, &clear)
 }
 
@@ -2670,6 +2707,12 @@ pub fn ensure_persisted_mix_on_ped(
 
     if waiting_stream {
         return Err(());
+    }
+    let wanted = combined_pieces.len();
+    crate::outfitters::keep_hidden(slot, cur_worn, &mut combined_pieces);
+    if combined_pieces.len() != wanted {
+        // A body part waits for a costume to come off, and so does putting the stock body back.
+        cleared_restore_bits &= !ch_bit(MixChannel::Body);
     }
     if combined_pieces.is_empty() && combined_clear.is_empty() {
         if cleared_restore_bits != 0 {

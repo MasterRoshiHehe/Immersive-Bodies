@@ -3303,7 +3303,7 @@ fn sanitize_scaleform_label(raw: &str) -> String {
     }
 }
 
-fn lookup_shop_meta_label(key: u32) -> Option<String> {
+pub(crate) fn lookup_shop_meta_label(key: u32) -> Option<String> {
     let b = base();
     if b == 0 || key == 0 {
         return None;
@@ -5318,7 +5318,7 @@ pub fn format_label(cat: GroomCategory) -> String {
 }
 
 pub fn step(cat: GroomCategory, dir: f32, now_ms: u64) {
-    let picked_skin = with_state(|st| {
+    let next = with_state(|st| {
         ensure_catalog_loaded(st);
         let count = total_options(st, cat);
         if count <= 1 {
@@ -5326,7 +5326,75 @@ pub fn step(cat: GroomCategory, dir: f32, now_ms: u64) {
         }
         let delta = if dir >= 0.0 { 1isize } else { -1isize };
         let cur = idx_val(st, cat) as isize;
-        let next = (cur + delta).rem_euclid(count as isize) as usize;
+        Some((cur + delta).rem_euclid(count as isize) as usize)
+    });
+    if let Some(next) = next {
+        choose(cat, next, now_ms);
+    }
+}
+
+/// What the race menu's list of choices shows: the names, and which one is worn.
+pub(crate) fn choices(cat: GroomCategory) -> (usize, Vec<String>) {
+    with_state(|st| {
+        ensure_catalog_loaded(st);
+        let names = (0..total_options(st, cat))
+            .map(|i| get_option(st, cat, i).map(|o| o.label.clone()).unwrap_or_default())
+            .collect();
+        (idx_val(st, cat), names)
+    })
+}
+
+/// The `(item, variant)` chosen in every category. Unlike the place in a list it stays true when a list changes.
+pub(crate) fn picks() -> HashMap<GroomCategory, (u32, u32)> {
+    with_state(|st| {
+        ensure_catalog_loaded(st);
+        ALL_CATEGORIES
+            .iter()
+            .filter_map(|&cat| get_option(st, cat, idx_val(st, cat)).map(|o| (cat, (o.item, o.variant))))
+            .collect()
+    })
+}
+
+/// Goes back from `now` to `want`, both from [`picks`]. A category that is again what it was in `start`, when the
+/// editor opened, gets the pieces that were worn then, also those that are in no list.
+pub(crate) fn restore_picks(
+    now: &HashMap<GroomCategory, (u32, u32)>,
+    want: &HashMap<GroomCategory, (u32, u32)>,
+    start: &HashMap<GroomCategory, (u32, u32)>,
+    now_ms: u64,
+) {
+    // The makeup preset takes the single layers with it, so those that are set go on again after it.
+    let preset = now.get(&GroomCategory::MakeupPreset) != want.get(&GroomCategory::MakeupPreset);
+    let layer = |cat| target_slots_for_category(cat).iter().any(|s| MAKEUP_PRESET_SLOTS.contains(s));
+    let first = std::iter::once(&GroomCategory::MakeupPreset);
+    for &cat in first.chain(ALL_CATEGORIES.iter().filter(|&&c| c != GroomCategory::MakeupPreset)) {
+        let Some(&pick) = want.get(&cat) else { continue };
+        if now.get(&cat) == Some(&pick) && !(preset && pick.0 != 0 && layer(cat)) {
+            continue;
+        }
+        let found = with_state(|st| {
+            (0..total_options(st, cat)).find(|&i| get_option(st, cat, i).is_some_and(|o| (o.item, o.variant) == pick))
+        });
+        let as_worn = start.get(&cat) == Some(&pick)
+            && !target_slots_for_category(cat).is_empty()
+            && !matches!(cat, GroomCategory::SkinTone | GroomCategory::ChestHair);
+        match found {
+            Some(i) if !as_worn => choose(cat, i, now_ms),
+            _ => with_state(|st| {
+                set_idx(st, cat, found.unwrap_or(0));
+                st.enqueue(PendingGroomApply::RestoreCategory { cat, run_after_ms: now_ms.saturating_add(75) });
+            }),
+        }
+    }
+}
+
+/// Puts on choice `next` of a category.
+pub(crate) fn choose(cat: GroomCategory, next: usize, now_ms: u64) {
+    let picked_skin = with_state(|st| {
+        ensure_catalog_loaded(st);
+        if next >= total_options(st, cat) {
+            return None;
+        }
         set_idx(st, cat, next);
         st.enqueue(PendingGroomApply::SetOption {
             cat,

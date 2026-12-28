@@ -8,7 +8,8 @@ use std::sync::{Mutex, OnceLock};
 
 use body_core::{
     BodyGender, BodyPreset, BodyStore, CharacterAssignments, CharacterSlot, FacePreset,
-    GarmentRefitConfig, LivePreviewPayload, ObodyConfig,
+    BodyPhysicsConfig, GarmentRefitConfig, LivePreviewPayload, ObodyConfig, WorkoutConfig,
+    UnderwearConfig, WorkoutProgress, WorkoutSave,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +41,24 @@ struct RuntimeState {
     obody_preview: Option<ObodyLivePreview>,
     /// Per-instance live OBody overrides keyed by `(ped_ptr, ent_handle)`.
     npc_overrides: HashMap<(usize, u32), NpcOverride>,
+    /// Lucia's and Jason's, see `workout_index`.
+    workouts: [Workout; 2],
     last_fingerprint: u64,
+}
+
+#[derive(Clone, Default)]
+struct Workout {
+    cfg: WorkoutConfig,
+    /// What the body shows now. The game's values are where it is heading (see `workout`).
+    progress: WorkoutProgress,
+    /// A preset just picked in the quick window, shown unmixed until it closes. Empty: the lead's own (default) preset.
+    look: Option<String>,
+}
+
+pub const WORKOUT_LEADS: [CharacterSlot; 2] = [CharacterSlot::Lucia, CharacterSlot::Jason];
+
+fn workout_index(slot: CharacterSlot) -> Option<usize> {
+    WORKOUT_LEADS.iter().position(|&s| s == slot)
 }
 
 static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
@@ -85,13 +103,26 @@ pub fn init() -> PathBuf {
     if let Err(e) = store.ensure_initialized() {
         tracing::warn!("vi_body: store init warning: {e}");
     }
+    tidy_presets(&store);
     let presets = store.load_all_presets();
     let face_presets = store.load_all_face_presets();
     let assignments = store.load_assignments();
     let garment_refit = store.load_garment_refit();
     let obody_config = store.load_obody_config();
     let live_preview = store.load_live_preview();
+    if let Err(e) = store
+        .write_missing_settings()
+        .and_then(|()| WORKOUT_LEADS.into_iter().try_for_each(|slot| store.save_preset_list(slot, &presets))) {
+        tracing::warn!("vi_body: files for the phone menu not written: {e}");
+    }
+    let workouts = WORKOUT_LEADS.map(|slot| Workout {
+        cfg: store.load_workout(slot),
+        progress: store.load_workout_progress(slot).now,
+        look: None,
+    });
     let fp = store.fingerprint();
+    crate::jiggle::set_config(store.load_physics());
+    crate::underwear::set_config(store.load_underwear().unwrap_or_default());
 
     ENABLED.store(assignments.enabled, Ordering::Release);
     APPLY_TO_NPCS.store(assignments.apply_to_npcs, Ordering::Release);
@@ -107,6 +138,7 @@ pub fn init() -> PathBuf {
         ingame_draft: None,
         obody_preview: None,
         npc_overrides: HashMap::new(),
+        workouts,
         last_fingerprint: fp,
     }));
     bump_generation();
@@ -173,13 +205,29 @@ pub fn poll_hot_reload() -> bool {
     if fp == st.last_fingerprint {
         return false;
     }
-    st.last_fingerprint = fp;
+    tidy_presets(&st.store);
+    st.last_fingerprint = st.store.fingerprint();
     st.presets = st.store.load_all_presets();
     st.face_presets = st.store.load_all_face_presets();
-    st.assignments = st.store.load_assignments();
+    // A file caught half written changes nothing: it is read again when the writer is done.
+    if let Some(a) = st.store.reload_assignments() {
+        st.assignments = a;
+    }
     st.garment_refit = st.store.load_garment_refit();
     st.obody_config = st.store.load_obody_config();
     st.live_preview = st.store.load_live_preview();
+    if let Some(p) = st.store.reload_physics() {
+        crate::jiggle::set_config(p);
+    }
+    if let Some(cfg) = st.store.load_underwear() {
+        crate::underwear::set_config(cfg);
+    }
+    for (i, slot) in WORKOUT_LEADS.into_iter().enumerate() {
+        if let Some(w) = st.store.reload_workout(slot) {
+            st.workouts[i].cfg = w;
+        }
+    }
+    save_preset_list(&st);
     ENABLED.store(st.assignments.enabled, Ordering::Release);
     APPLY_TO_NPCS.store(st.assignments.apply_to_npcs, Ordering::Release);
     bump_generation();
@@ -190,6 +238,138 @@ pub fn poll_hot_reload() -> bool {
         st.live_preview.is_some()
     );
     true
+}
+
+/// Sorts new files into the presets subfolders and turns BodySlide files into presets.
+fn tidy_presets(store: &BodyStore) {
+    let moved = store.sort_presets();
+    if moved > 0 {
+        tracing::info!("vi_body: moved {moved} files into presets\\female and presets\\male");
+    }
+    let (added, errors) = store.import_dropped_xml();
+    for name in added {
+        tracing::info!("vi_body: added preset {name:?} from a BodySlide file");
+    }
+    for e in errors {
+        tracing::warn!("vi_body: BodySlide file not used: {e}");
+    }
+}
+
+fn save_preset_list(st: &RuntimeState) {
+    for slot in WORKOUT_LEADS {
+        if let Err(e) = st.store.save_preset_list(slot, &st.presets) {
+            tracing::warn!("vi_body: list of {}'s presets not written: {e}", slot.display_name());
+        }
+    }
+}
+
+/// Applies and saves the body physics settings (they are not part of any preset).
+pub fn set_body_physics(cfg: BodyPhysicsConfig) {
+    let cfg = cfg.sanitized();
+    crate::jiggle::set_config(cfg);
+    let Some(m) = STATE.get() else { return };
+    let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = st.store.save_physics(&cfg) {
+        tracing::warn!("vi_body [physics]: settings not saved: {e}");
+    }
+    st.last_fingerprint = st.store.fingerprint();
+}
+
+pub fn workout(slot: CharacterSlot) -> WorkoutConfig {
+    read_workout(slot, |w| w.cfg.clone())
+}
+
+fn read_workout<T: Default>(slot: CharacterSlot, f: impl FnOnce(&Workout) -> T) -> T {
+    let (Some(m), Some(i)) = (STATE.get(), workout_index(slot)) else { return T::default() };
+    f(&m.lock().unwrap_or_else(|e| e.into_inner()).workouts[i])
+}
+
+/// Applies and saves the workout settings of a lead (they are not part of any preset).
+pub fn set_workout(slot: CharacterSlot, cfg: WorkoutConfig) {
+    let (Some(m), Some(i)) = (STATE.get(), workout_index(slot)) else { return };
+    let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+    st.workouts[i].cfg = cfg.sanitized();
+    if let Err(e) = st.store.save_workout(slot, &st.workouts[i].cfg) {
+        tracing::warn!("vi_body [workout]: settings not saved: {e}");
+    }
+    st.last_fingerprint = st.store.fingerprint();
+    drop(st);
+    bump_generation();
+}
+
+pub fn workout_progress(slot: CharacterSlot) -> WorkoutProgress {
+    read_workout(slot, |w| w.progress)
+}
+
+/// The body is written again only when `redraw` says the change is large enough to see.
+pub fn set_workout_progress(slot: CharacterSlot, p: WorkoutProgress, redraw: bool) {
+    let (Some(m), Some(i)) = (STATE.get(), workout_index(slot)) else { return };
+    m.lock().unwrap_or_else(|e| e.into_inner()).workouts[i].progress = p;
+    if redraw {
+        bump_generation();
+    }
+}
+
+/// Shows a lead one preset by itself instead of the mix (`Some("")`: the default preset), or the mix again (`None`).
+pub fn set_workout_look(slot: CharacterSlot, look: Option<&str>) {
+    let (Some(m), Some(i)) = (STATE.get(), workout_index(slot)) else { return };
+    let look = look.map(str::to_owned);
+    let changed = {
+        let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = st.workouts[i].look != look;
+        st.workouts[i].look = look;
+        changed
+    };
+    if changed {
+        bump_generation();
+    }
+}
+
+/// What a lead's body is made of now, for the log.
+pub fn workout_summary(slot: CharacterSlot) -> String {
+    let (Some(m), Some(i)) = (STATE.get(), workout_index(slot)) else { return String::new() };
+    let st = m.lock().unwrap_or_else(|e| e.into_inner());
+    let w = &st.workouts[i];
+    if !w.cfg.enabled {
+        return "off".to_owned();
+    }
+    let ends = workout_ends(&st, slot);
+    let own = 1.0 - ends.iter().map(|e| e.share).sum::<f32>().min(1.0);
+    let mut out = format!("{:.0}% default {:?}", own * 100.0, st.assignments.preset_for(slot));
+    for e in ends {
+        out += &format!(", {:.0}% {:?}", e.share * 100.0, e.slug);
+    }
+    if slot == CharacterSlot::Lucia {
+        out += &format!(", keeps {:.0}% of the default breasts", w.cfg.default_breasts * 100.0);
+    }
+    out
+}
+
+fn store() -> Option<BodyStore> {
+    STATE.get().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).store.clone())
+}
+
+pub fn save_underwear(cfg: &UnderwearConfig) {
+    let Some(m) = STATE.get() else { return };
+    let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = st.store.save_underwear(cfg) {
+        tracing::warn!("vi_body [underwear]: not saved: {e}");
+    }
+    st.last_fingerprint = st.store.fingerprint();
+}
+
+pub fn body_root() -> Option<PathBuf> {
+    store().map(|s| s.root().to_path_buf())
+}
+
+pub fn load_workout_save(slot: CharacterSlot) -> WorkoutSave {
+    store().map(|s| s.load_workout_progress(slot)).unwrap_or_default()
+}
+
+pub fn store_workout_save(slot: CharacterSlot, p: &WorkoutSave) {
+    if let Some(Err(e)) = store().map(|s| s.save_workout_progress(slot, p)) {
+        tracing::warn!("vi_body [workout]: progress not saved: {e}");
+    }
 }
 
 pub fn garment_refit() -> GarmentRefitConfig {
@@ -263,15 +443,104 @@ pub fn render_preset(slot: CharacterSlot) -> Option<BodyPreset> {
         return None;
     }
     let st = STATE.get()?.lock().unwrap_or_else(|e| e.into_inner());
-    render_slot_preset(&st, slot, jason_body_enabled())
+    // Without per-piece fixes: the skin tier and details follow the lead's own body.
+    render_slot_preset_with(&st, slot, jason_body_enabled(), false)
 }
 
 fn render_slot_preset(st: &RuntimeState, slot: CharacterSlot, jason_enabled: bool) -> Option<BodyPreset> {
-    let mut preset = resolve_slot_preset(st, slot)?;
+    render_slot_preset_with(st, slot, jason_enabled, true)
+}
+
+fn render_slot_preset_with(st: &RuntimeState, slot: CharacterSlot, jason_enabled: bool, piece_fixes: bool) -> Option<BodyPreset> {
+    let mut preset = match workout_body(st, slot) {
+        Some(p) => p,
+        None => resolve_slot_preset(st, slot)?,
+    };
     if slot == CharacterSlot::Jason && !jason_enabled {
         preset.clear_body_to_stock();
     }
+    // Per-piece fixes (garment_fixes.json) on the worn clothes, never while this body is being edited.
+    if piece_fixes && !is_being_edited(st, slot) {
+        crate::garment_fixes::limit_body(slot, &mut preset);
+    }
     (!preset.is_vanilla_passthrough()).then_some(preset)
+}
+
+fn is_being_edited(st: &RuntimeState, slot: CharacterSlot) -> bool {
+    st.ingame_draft.as_ref().is_some_and(|(s, _)| *s == slot)
+        || st.live_preview.as_ref().is_some_and(|lp| lp.active && lp.target == slot)
+}
+
+/// A lead's body between the lead's own preset and the workout presets. Only ever a render copy: the editor and every save keep
+/// working on the preset itself, and while a body is being edited it is shown as it is.
+fn workout_body(st: &RuntimeState, slot: CharacterSlot) -> Option<BodyPreset> {
+    let editing = st.ingame_draft.as_ref().is_some_and(|(s, _)| *s == slot)
+        || st.live_preview.as_ref().is_some_and(|lp| lp.active && lp.target == slot);
+    let w = &st.workouts[workout_index(slot)?];
+    if !w.cfg.enabled || editing {
+        return None;
+    }
+    let own = || {
+        merge_slot_preset(st, slot, slot.is_male())
+            .unwrap_or_else(|| BodyPreset::stock("Vanilla Stock", if slot.is_male() { BodyGender::Male } else { BodyGender::Female }))
+    };
+    if let Some(look) = &w.look {
+        let p = st.presets.get(look).filter(|p| p.is_compatible_with(slot))?;
+        let mut body = own();
+        body.blend_body_towards(&[(p, 1.0)]);
+        return Some(body);
+    }
+    let ends = workout_ends(st, slot);
+    if ends.is_empty() {
+        return None;
+    }
+    let blend = |default_breasts: f32| {
+        let shares: Vec<_> = ends
+            .iter()
+            .map(|e| (e.preset, if e.muscular { e.share * (1.0 - default_breasts) } else { e.share }))
+            .collect();
+        let mut body = own();
+        body.blend_body_towards(&shares);
+        body
+    };
+    let mut body = blend(0.0);
+    if !slot.is_male() {
+        // A muscular preset often has smaller breasts: they follow it less far than the rest of the body does.
+        body.take_breasts_from(&blend(w.cfg.default_breasts));
+    }
+    if ends.iter().any(|e| e.muscular) {
+    }
+    Some(body)
+}
+
+struct WorkoutPart<'a> {
+    slug: &'a str,
+    preset: &'a BodyPreset,
+    share: f32,
+    muscular: bool,
+}
+
+/// The workout presets in the mix now.
+fn workout_ends(st: &RuntimeState, slot: CharacterSlot) -> Vec<WorkoutPart<'_>> {
+    let Some(w) = workout_index(slot).map(|i| &st.workouts[i]) else { return Vec::new() };
+    let end = |slug: &str, share: f32, muscular: bool| {
+        st.presets
+            .get_key_value(slug)
+            .filter(|(_, p)| share > 0.0 && p.is_compatible_with(slot))
+            .map(|(slug, preset)| WorkoutPart { slug, preset, share, muscular })
+    };
+    let WorkoutProgress { muscle, fat, .. } = w.progress;
+    // With a preset of its own for "strong and heavy", each of the four presets is a corner of the space between them.
+    let both = end(&w.cfg.muscular_fat_preset, muscle * fat, true);
+    let shared = if both.is_some() { muscle * fat } else { 0.0 };
+    [
+        end(&w.cfg.muscular_preset, muscle - shared, true),
+        end(&w.cfg.fat_preset, fat - shared, false),
+        both,
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn resolve_slot_preset(st: &RuntimeState, slot: CharacterSlot) -> Option<BodyPreset> {
@@ -556,6 +825,23 @@ fn commit_preset(
 
     st.assignments = assignments;
     st.obody_config = config;
+    if let Some(from) = replace.filter(|_| !face) {
+        for (i, lead) in WORKOUT_LEADS.into_iter().enumerate() {
+            let mut cfg = st.workouts[i].cfg.clone();
+            for slug in [&mut cfg.muscular_preset, &mut cfg.fat_preset, &mut cfg.muscular_fat_preset] {
+                if slug == from {
+                    *slug = new.to_owned();
+                }
+            }
+            if cfg != st.workouts[i].cfg {
+                // The preset itself is already renamed or gone, so a failed write only leaves a name that matches nothing.
+                if let Err(e) = st.store.save_workout(lead, &cfg) {
+                    tracing::warn!("vi_body [workout]: settings not saved: {e}");
+                }
+                st.workouts[i].cfg = cfg;
+            }
+        }
+    }
     if let Some(from) = replace {
         if face {
             st.face_presets.remove(from);
@@ -579,6 +865,9 @@ fn commit_preset(
         PresetFile::Body(Some(p)) => { st.presets.insert(new.to_owned(), p.clone()); }
         PresetFile::Face(Some(p)) => { st.face_presets.insert(new.to_owned(), p.clone()); }
         _ => {}
+    }
+    if !face {
+        save_preset_list(st);
     }
     st.last_fingerprint = st.store.fingerprint();
     Ok(())
@@ -1041,12 +1330,12 @@ pub fn update_obody_config(mut f: impl FnMut(&mut ObodyConfig)) {
 }
 
 /// Lists all installed female-compatible CBBE presets `(slug, display_name)` sorted alphabetically.
-pub fn female_preset_list() -> Vec<(String, String)> {
+pub fn preset_list_for_gender(is_male: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(m) = STATE.get() {
         let st = m.lock().unwrap_or_else(|e| e.into_inner());
         for (slug, p) in &st.presets {
-            if p.is_compatible_with_gender(false) {
+            if p.is_compatible_with_gender(is_male) {
                 out.push((slug.clone(), p.name.clone()));
             }
         }
@@ -1292,6 +1581,18 @@ pub fn effective_preset_for_ped(
     }
     let m = STATE.get()?;
     let st = m.lock().unwrap_or_else(|e| e.into_inner());
+    effective_preset_for_ped_in(&st, ped, handle, model_key, is_male, is_player_or_preview, story_slot)
+}
+
+fn effective_preset_for_ped_in(
+    st: &RuntimeState,
+    ped: usize,
+    handle: u32,
+    model_key: u64,
+    is_male: bool,
+    is_player_or_preview: bool,
+    story_slot: Option<CharacterSlot>,
+) -> Option<BodyPreset> {
     let key = (ped, handle);
     // Jason's opt-out takes priority over every body source, including live edits.
     if story_slot == Some(CharacterSlot::Jason) && !jason_body_enabled() {
@@ -1348,7 +1649,9 @@ pub fn effective_preset_for_ped(
 
     // 4. An empty story assignment means Off, even if an old NPC mapping exists.
     if let Some(slot) = story_slot {
-        return merge_slot_preset(&st, slot, is_male).filter(|p| !p.is_vanilla_passthrough());
+        return workout_body(&st, slot)
+            .or_else(|| merge_slot_preset(&st, slot, is_male))
+            .filter(|p| !p.is_vanilla_passthrough());
     }
 
     // 5. Persistent NPC model assignment (`obody.json` -> `npc_model_assignments`).
@@ -1399,6 +1702,7 @@ mod tests {
             ingame_draft: None,
             obody_preview: None,
             npc_overrides: HashMap::new(),
+            workouts: Default::default(),
             last_fingerprint: 0,
         };
         let mut lucia = BodyPreset::stock("Lucia", BodyGender::Female);
@@ -1432,6 +1736,144 @@ mod tests {
         assert_eq!(st.assignments.preset_for(Jason), "jason");
     }
 
+    fn copy_of(st: &RuntimeState) -> RuntimeState {
+        RuntimeState {
+            store: st.store.clone(),
+            presets: st.presets.clone(),
+            face_presets: BTreeMap::new(),
+            assignments: st.assignments.clone(),
+            garment_refit: GarmentRefitConfig::default(),
+            obody_config: ObodyConfig::default(),
+            live_preview: None,
+            ingame_draft: None,
+            obody_preview: None,
+            npc_overrides: HashMap::new(),
+            workouts: st.workouts.clone(),
+            last_fingerprint: 0,
+        }
+    }
+
+    #[test]
+    fn workout_body_is_only_a_render_copy_of_lucias_preset() {
+        use CharacterSlot::{Jason, Lucia, Mandy};
+        let preset = |name: &str, id: &str, v: f32| {
+            let mut p = BodyPreset::stock(name, BodyGender::Female);
+            p.set_morph(id, v);
+            p
+        };
+        let base = preset("Base", "gcweightbelly", -0.4);
+        let mut st = RuntimeState {
+            store: BodyStore::new(PathBuf::new()),
+            presets: BTreeMap::from([
+                ("base".to_owned(), base.clone()),
+                ("strong".to_owned(), preset("Strong", "gcmusclebelly", 0.8)),
+                ("soft".to_owned(), preset("Soft", "gcweightbelly", 1.0)),
+            ]),
+            face_presets: BTreeMap::new(),
+            assignments: CharacterAssignments::default(),
+            garment_refit: GarmentRefitConfig::default(),
+            obody_config: ObodyConfig::default(),
+            live_preview: None,
+            ingame_draft: None,
+            obody_preview: None,
+            npc_overrides: HashMap::new(),
+            workouts: [
+                Workout {
+                    cfg: WorkoutConfig {
+                        muscular_preset: "strong".into(),
+                        fat_preset: "soft".into(),
+                        ..Default::default()
+                    },
+                    progress: WorkoutProgress { muscle: 0.5, ..Default::default() },
+                    look: None,
+                },
+                Workout::default(),
+            ],
+            last_fingerprint: 0,
+        };
+        for slot in [Lucia, Mandy] {
+            st.assignments.set_preset(slot, "base");
+        }
+        assert_eq!(render_slot_preset(&st, Lucia, true), Some(base.clone()), "off by default");
+
+        st.workouts[0].cfg.enabled = true;
+        let shown = render_slot_preset(&st, Lucia, true).unwrap();
+        assert_eq!((shown.get_morph("gcmusclebelly"), shown.get_morph("gcweightbelly")), (0.4, -0.2));
+        assert_eq!(resolve_slot_preset(&st, Lucia), Some(base.clone()), "the editor sees the preset itself");
+        assert_eq!(render_slot_preset(&st, Mandy, true), Some(base.clone()));
+        assert_eq!(render_slot_preset(&st, Jason, true), None);
+
+        st.ingame_draft = Some((Lucia, base.clone()));
+        assert_eq!(render_slot_preset(&st, Lucia, true), Some(base.clone()), "an edited body is shown as it is");
+        st.ingame_draft = None;
+
+        st.assignments.set_preset(Lucia, "");
+        let from_stock = render_slot_preset(&st, Lucia, true).unwrap();
+        assert_eq!(from_stock.get_morph("gcmusclebelly"), 0.4);
+
+        st.assignments.set_preset(Lucia, "base");
+        st.presets.insert("both".into(), preset("Both", "gcmusclebutt", 1.0));
+        let shape = |st: &RuntimeState, muscle: f32, fat: f32| {
+            let mut st = copy_of(st);
+            st.workouts[0].progress = WorkoutProgress { muscle, fat, overweight: 0.0 };
+            let p = render_slot_preset(&st, Lucia, true).unwrap();
+            ["gcweightbelly", "gcmusclebelly", "gcmusclebutt"].map(|id| (p.get_morph(id) * 100.0).round() / 100.0)
+        };
+        let mixed = shape(&st, 1.0, 1.0);
+        assert_eq!(mixed, [0.5, 0.4, 0.0], "without a preset for both, the two are mixed");
+        st.workouts[0].cfg.muscular_fat_preset = "both".into();
+        assert_eq!(shape(&st, 1.0, 1.0), [0.0, 0.0, 1.0]);
+        assert_eq!(shape(&st, 1.0, 0.0), [0.0, 0.8, 0.0]);
+        assert_eq!(shape(&st, 0.0, 1.0), [1.0, 0.0, 0.0]);
+        assert_eq!(shape(&st, 0.0, 0.0), [-0.4, 0.0, 0.0]);
+        assert_eq!(shape(&st, 0.5, 0.5), [0.15, 0.2, 0.25], "a quarter of each");
+        st.workouts[0].cfg.muscular_fat_preset = "gone".into();
+        assert_eq!(shape(&st, 1.0, 1.0), mixed);
+        st.workouts[0].cfg.muscular_fat_preset.clear();
+        st.workouts[0].progress = WorkoutProgress { muscle: 0.5, ..Default::default() };
+
+        st.workouts[0].look = Some(String::new());
+        assert_eq!(render_slot_preset(&st, Lucia, true), Some(base.clone()), "a picked default is shown unmixed");
+        st.workouts[0].look = Some("strong".into());
+        let look = render_slot_preset(&st, Lucia, true).unwrap();
+        assert_eq!((look.get_morph("gcmusclebelly"), look.get_morph("gcweightbelly")), (0.8, 0.0));
+        st.workouts[0].look = None;
+        assert_eq!(render_slot_preset(&st, Lucia, true), Some(shown), "the mix is back");
+        st.assignments.set_preset(Lucia, "");
+
+        let mut own = base.clone();
+        own.set_morph("gcbreasts", 1.0);
+        st.presets.insert("busty".into(), own);
+        st.assignments.set_preset(Lucia, "busty");
+        for (kept, muscle, want) in [(0.25, 1.0, 0.25), (0.0, 1.0, 0.0), (1.0, 1.0, 1.0), (0.25, 0.5, 0.625)] {
+            st.workouts[0].cfg.default_breasts = kept;
+            st.workouts[0].progress = WorkoutProgress { muscle, ..Default::default() };
+            let p = render_slot_preset(&st, Lucia, true).unwrap();
+            assert_eq!((p.get_morph("gcbreasts"), p.get_morph("gcmusclebelly")), (want, 0.8 * muscle));
+        }
+        st.workouts[0].progress = WorkoutProgress { muscle: 0.5, ..Default::default() };
+        st.assignments.set_preset(Lucia, "");
+
+        // Jason has settings, presets and progress of his own.
+        let man = |name: &str, id: &str, v: f32| {
+            let mut p = BodyPreset::stock(name, BodyGender::Male);
+            p.set_morph(id, v);
+            p
+        };
+        st.presets.insert("man".into(), man("Man", "gcweightbelly", 0.4));
+        st.presets.insert("big_man".into(), man("Big Man", "gcmusclebelly", 0.6));
+        st.assignments.set_preset(Jason, "man");
+        st.workouts[1].cfg = WorkoutConfig { muscular_preset: "strong".into(), ..Default::default() };
+        st.workouts[1].progress = WorkoutProgress { muscle: 0.5, ..Default::default() };
+        st.workouts[1].cfg.enabled = true;
+        assert_eq!(render_slot_preset(&st, Jason, true), Some(st.presets["man"].clone()), "never a female preset");
+        st.workouts[1].cfg.muscular_preset = "big_man".into();
+        let p = render_slot_preset(&st, Jason, true).unwrap();
+        assert_eq!((p.gender, p.get_morph("gcmusclebelly"), p.get_morph("gcweightbelly")), (BodyGender::Male, 0.3, 0.2));
+        st.workouts[0].cfg.muscular_preset = "deleted".into();
+        assert_eq!(render_slot_preset(&st, Lucia, true), None, "a missing preset changes nothing");
+    }
+
     #[test]
     fn rename_and_delete_update_the_real_store_and_live_links() {
         // A private directory beside the test executable. Never use a game store.
@@ -1451,6 +1893,13 @@ mod tests {
             last_fingerprint: store.fingerprint(),
             store, live_preview: None, ingame_draft: None, obody_preview: None,
             npc_overrides: HashMap::new(),
+            workouts: [
+                Workout {
+                    cfg: WorkoutConfig { muscular_preset: "old".into(), ..Default::default() },
+                    ..Default::default()
+                },
+                Workout::default(),
+            ],
         };
         let slot = CharacterSlot::Lucia;
         let old = BodyPreset::stock("Old", BodyGender::Female);
@@ -1467,7 +1916,7 @@ mod tests {
             use std::os::windows::fs::OpenOptionsExt;
             // Simulate a file being held open by another editor.
             let held = std::fs::OpenOptions::new().read(true).share_mode(1)
-                .open(root.join("presets/old.json")).unwrap();
+                .open(root.join("presets/female/old.json")).unwrap();
             let result = commit_preset(&mut st, PresetFile::Body(Some(&new)), Some("old"), "new", Some(slot), None);
             drop(held);
             assert!(result.is_err(), "rename must report a blocked delete");
@@ -1480,6 +1929,7 @@ mod tests {
 
         commit_preset(&mut st, PresetFile::Body(Some(&new)), Some("old"), "new", Some(slot), None).unwrap();
         assert_eq!(st.store.load_assignments().preset_for(slot), "new");
+        assert_eq!(st.store.load_workout(slot).muscular_preset, "new");
         assert_eq!(st.store.load_obody_config().preset_for_model(44), Some("new"));
         assert!(st.store.load_all_presets().contains_key("new"));
         assert!(!st.store.load_all_presets().contains_key("old"));
@@ -1487,6 +1937,7 @@ mod tests {
         assert!(st.obody_config.auto_distribute_blacklist.contains(&"new".into()));
         commit_preset(&mut st, PresetFile::Body(None), Some("new"), "", None, None).unwrap();
         assert_eq!(st.store.load_assignments().preset_for(slot), "");
+        assert_eq!(st.store.load_workout(slot).muscular_preset, "");
         assert_eq!(st.store.load_obody_config().preset_for_model(44), None);
         assert!(!st.npc_overrides.contains_key(&(10, 20)));
         assert_eq!(st.npc_overrides[&(30, 40)], NpcOverride::ForceVanilla);
@@ -1530,5 +1981,52 @@ mod tests {
             &["curvy".to_owned(), "athletic".to_owned()],
         );
         assert_eq!(none_left, None);
+    }
+
+    #[test]
+    fn piece_fixes_change_the_shown_body_only_for_the_lead_and_not_while_editing() {
+        use CharacterSlot::{Jason, Lucia, Mandy};
+        let mut st = RuntimeState {
+            store: BodyStore::new(PathBuf::new()),
+            presets: BTreeMap::new(),
+            face_presets: BTreeMap::new(),
+            assignments: CharacterAssignments::default(),
+            garment_refit: GarmentRefitConfig::default(),
+            obody_config: ObodyConfig::default(),
+            live_preview: None,
+            ingame_draft: None,
+            obody_preview: None,
+            npc_overrides: HashMap::new(),
+            workouts: Default::default(),
+            last_fingerprint: 0,
+        };
+        let mut strong = BodyPreset::stock("Strong", BodyGender::Female);
+        strong.uncapped = true;
+        strong.set_morph("gcmuscleupperarm", 1.4);
+        st.presets.insert("strong".into(), strong.clone());
+        for slot in [Lucia, Mandy] {
+            st.assignments.set_preset(slot, "strong");
+        }
+        let fixes = crate::garment_fixes::parse(r#"{"items":{"0x1":{"morph_max":{"gcmuscleupperarm":0.5}}}}"#).unwrap();
+        let worn = fixes.matching(&[(1, 0)]);
+        crate::garment_fixes::test_set_limits(Some((Lucia, worn)));
+
+        let shown = render_slot_preset(&st, Lucia, true).unwrap();
+        assert_eq!(shown.get_morph("gcmuscleupperarm"), 0.5, "sleeve limit on while worn");
+        assert_eq!(st.presets["strong"], strong, "the saved preset is untouched");
+        assert_eq!(render_slot_preset_with(&st, Lucia, true, false).unwrap().get_morph("gcmuscleupperarm"), 1.4,
+            "skin tier and details see the body without fixes");
+        assert_eq!(render_slot_preset(&st, Mandy, true).unwrap().get_morph("gcmuscleupperarm"), 1.4, "other characters untouched");
+        assert_eq!(render_slot_preset(&st, Jason, true), None);
+        // An NPC Lucia (not the player) goes through the assignment, not the render copy.
+        let npc = effective_preset_for_ped_in(&st, 0x10, 1, 0, false, false, Some(Lucia));
+        assert!(npc.is_none_or(|p| p.get_morph("gcmuscleupperarm") == 1.4), "NPCs untouched (none when bodies for NPCs are off)");
+
+        st.ingame_draft = Some((Lucia, strong.clone()));
+        assert_eq!(render_slot_preset(&st, Lucia, true).unwrap().get_morph("gcmuscleupperarm"), 1.4, "no limits while editing");
+        st.ingame_draft = None;
+
+        crate::garment_fixes::test_set_limits(None);
+        assert_eq!(render_slot_preset(&st, Lucia, true), Some(strong), "taken off: the body is back");
     }
 }

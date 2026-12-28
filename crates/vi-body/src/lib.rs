@@ -16,20 +16,31 @@ mod bones;
 mod char_catalog;
 mod char_mix;
 mod detour;
+mod face_bones;
 mod face_lips;
+mod face_mesh;
 mod female_skin_table;
 mod hair_makeup;
+mod jiggle;
 mod mod_settings;
 mod morphs;
 mod obody_naked;
 mod obody_target;
 mod obody_ui;
+mod outfitters;
+mod runner_callback;
 mod rva;
 mod sdk;
 mod state;
+mod underwear;
+mod underwear_keep;
+mod vise_host;
 mod wardrobe_cam;
 mod wardrobe_naked;
 mod wardrobe_studio;
+mod workout;
+mod game_script;
+mod garment_fixes;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -513,6 +524,39 @@ fn log_player_non_body_pieces(stage: &'static str, ped: usize, slot: CharacterSl
     );
 }
 
+/// Answers clip-report.asi: what the player wears and how the body is shown (clip_report_state.json).
+/// Script thread only (worn pieces, shop labels).
+fn answer_clip_report(root: &std::path::Path, nonce: &str) {
+    let player = rva::local_player_ped();
+    let slot = player.and_then(rva::identify_ped);
+    let pieces: Vec<garment_fixes::ReportPiece> = player
+        .map(|pp| {
+            wardrobe_naked::worn_pieces(pp)
+                .into_iter()
+                .filter(|p| p.item != 0)
+                .map(|p| {
+                    let body_slot = wardrobe_naked::is_body_slot(p.slot);
+                    garment_fixes::ReportPiece {
+                        slot: p.slot,
+                        item: p.item,
+                        variant: p.variant,
+                        body_slot,
+                        label: if body_slot { None } else { hair_makeup::lookup_shop_meta_label(p.item) },
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let workout = slot.map(|s| {
+        serde_json::json!({ "settings": state::workout(s), "progress": state::workout_progress(s), "summary": state::workout_summary(s) })
+    });
+    let json = garment_fixes::report_json(nonce, slot, &pieces, &state::garment_refit(), workout);
+    match garment_fixes::write_report(root, &json) {
+        Ok(()) => tracing::info!("vi_body [clip report]: answered {nonce}: {:?}, {} pieces", slot.map(|s| s.display_name()), pieces.len()),
+        Err(e) => tracing::warn!("vi_body [clip report]: could not write {}: {e}", garment_fixes::STATE_FILE),
+    }
+}
+
 static INIT_ONCE: Once = Once::new();
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 static ORIG_SCR_UPDATE_ALL: AtomicUsize = AtomicUsize::new(0);
@@ -580,12 +624,20 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             wardrobe_studio::refresh_all_labels(now);
             obody_ui::on_presets_hot_reloaded();
         }
+        // Per-piece clothing fixes and clip reports (clip-report.asi): files of their own, polled here.
+        let root = state::store_root();
+        garment_fixes::poll_fixes(now, &root);
+        if let Some(nonce) = garment_fixes::new_request(&root) {
+            answer_clip_report(&root, &nonce);
+        }
     }
 
     // 2. Tick native Wardrobe Body Studio Left/Right scrubbing, native OBody NPC picker window,
     // and native accessory-preservation save-load capture.
     wardrobe_studio::tick(now);
     obody_ui::tick(now);
+    workout::tick(now);
+    face_mesh::tick(now, wardrobe_studio::race_menu::is_open());
     accessory_guard::tick(now);
 
     // 2b. Track Safehouse Wardrobe open/close transitions at 60 Hz on the script thread so
@@ -647,6 +699,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         let in_wardrobe = wardrobe_studio::in_wardrobe();
         let on_body_tab = wardrobe_studio::on_body_tab();
         if in_wardrobe {
+            underwear::start_over();
             reset_shower_outfit_guard(false);
             let last_req = obody_naked::last_native_req_apply_ms();
             if last_req != 0 && now.saturating_sub(last_req) >= 100 {
@@ -701,6 +754,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 WARDROBE_EXIT_LOCKED.store(false, Ordering::Release);
                 LAST_WARDROBE_ACTIVE_MS.store(0, Ordering::Release);
                 reset_shower_outfit_guard(true);
+                underwear::start_over();
+                workout::on_player_changed(now);
                 char_mix::on_save_reloaded();
                 if let Some(pslot) = player_slot {
                     log_player_non_body_pieces("ped_reload", cur_player_ptr, pslot);
@@ -743,8 +798,13 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         } else {
             false
         };
-        let mut bone_entries: Vec<(usize, bool, BodyPreset)> = Vec::new();
+        let mut bone_entries: Vec<(usize, bool, BodyPreset, [f32; 6])> = Vec::new();
         let mut face_entries: Vec<(usize, usize, LipSculpt)> = Vec::new();
+        let mut physics_skels: Vec<usize> = Vec::new();
+        if player.is_none() {
+            face_mesh::aim(None);
+        }
+        let mut shaped_faces: Vec<(usize, body_core::face_shape::FaceShape)> = Vec::new();
         let mut live_keys: Vec<(usize, u32)> = Vec::with_capacity(live_peds.len());
         let applied_map = APPLIED_PEDS.get_or_init(|| Mutex::new(HashMap::new()));
 
@@ -779,6 +839,28 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         body_details::refresh_eye_tracked_handlers(&eye_handlers);
         body_details::refresh_hair_tracked_comp_data(&hair_comp_data);
 
+        // Per-piece fixes: what the player and the wardrobe stand-in wear now. Nobody else.
+        {
+            let mut worn_lists: Vec<(usize, CharacterSlot, bool, Vec<(u32, u32)>)> = Vec::new();
+            for row in &live_peds {
+                let is_player = player == Some(row.ped);
+                let is_preview = morphs::is_shop_preview(
+                    shop_menu_active, player_slot, player_model, row.story_slot, row.model_key,
+                );
+                if let (true, Some(slot)) = (is_player || is_preview, row.story_slot) {
+                    let worn = wardrobe_naked::worn_pieces(row.ped).into_iter().map(|p| (p.item, p.variant)).collect();
+                    worn_lists.push((row.ped, slot, is_player, worn));
+                }
+            }
+            let fix_peds: Vec<garment_fixes::FixPed<'_>> = worn_lists
+                .iter()
+                .map(|(ped, slot, is_player, worn)| garment_fixes::FixPed { ped: *ped, slot: *slot, is_player: *is_player, worn })
+                .collect();
+            if garment_fixes::update_worn(&fix_peds) {
+                state::bump_generation();
+            }
+        }
+
         let mut ambient_logged = 0u32;
         for row in &live_peds {
             let key = (row.ped, row.handle);
@@ -788,6 +870,10 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             let is_preview = morphs::is_shop_preview(
                 shop_menu_active, player_slot, player_model, row.story_slot, row.model_key,
             );
+            // Body physics: only the adult woman you play, and her stand-in in the wardrobe.
+            if (is_player || is_preview) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
+                physics_skels.extend(rva::entity_skeleton(row.ped));
+            }
             let desired = state::effective_preset_for_ped(
                 row.ped,
                 row.handle,
@@ -853,13 +939,41 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 },
             );
 
+            // Face shape: the character you play and the stand-in in the wardrobe, never people in the street.
+            if (is_player || is_preview) && row.story_slot.is_some() {
+                let shape = desired.as_ref().map(|p| p.face_shape.clone()).unwrap_or_default();
+                if is_player {
+                    face_mesh::aim(Some((row.ped, &shape)));
+                }
+                shaped_faces.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, shape)));
+            }
+
+            // Extra clothing room from per-piece fixes: only the player and the wardrobe stand-in.
+            let extra = if is_player || is_preview { garment_fixes::push_for_ped(row.ped) } else { [0.0; 6] };
+            if is_player {
+                if let Some(slot) = row.story_slot {
+                    garment_fixes::remember_player(slot, desired.as_ref(), extra);
+                }
+            }
+            if desired.is_none() && extra.iter().any(|v| v.abs() > 1e-6) {
+                // No body preset (the game's own body): the worn pieces still get their room.
+                let stock = BodyPreset::stock(
+                    "Vanilla Stock",
+                    if row.is_male { body_core::BodyGender::Male } else { body_core::BodyGender::Female },
+                );
+                if bones::needs_garment_refit_with(&stock, &refit_cfg, extra) {
+                    if let Some(skel) = rva::entity_skeleton(row.ped) {
+                        bone_entries.push((skel, row.is_male, stock, extra));
+                    }
+                }
+            }
             if let Some(preset) = desired {
-                let need_bones = !preset.bones.is_neutral() || bones::needs_garment_refit(&preset, &refit_cfg);
+                let need_bones = !preset.bones.is_neutral() || bones::needs_garment_refit_with(&preset, &refit_cfg, extra);
                 let need_lips = !preset.lips.is_neutral();
                 if need_bones || need_lips {
                     if let Some(skel) = rva::entity_skeleton(row.ped) {
                         if need_bones {
-                            bone_entries.push((skel, row.is_male, preset.clone()));
+                            bone_entries.push((skel, row.is_male, preset.clone(), extra));
                         }
                         if need_lips {
                             face_entries.push((row.ped, skel, preset.lips));
@@ -995,6 +1109,15 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     && !wardrobe_exiting
                     && allow_bg_persist
                     && accessory_guard::has_pending_post_reload_restore(row.ped, now);
+                let check_underwear = (is_player || in_wardrobe)
+                    && allow_bg_persist
+                    && groom_due
+                    && state::is_enabled()
+                    && !cur_in_clothing_store
+                    && !cur_in_tattoo_parlor
+                    && !cur_in_salon
+                    && !hair_makeup::has_pending_groom_apply(now)
+                    && underwear::active(slot);
                 let (
                     skintone_changed,
                     bodyhair_persist,
@@ -1011,6 +1134,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         || check_post_wardrobe_sync
                         || check_persistent_mods
                         || check_acc_reload_restore
+                        || check_underwear
                     {
                         let cur_worn = wardrobe_naked::worn_pieces(row.ped);
                         // Detect when the game natively strips `player_ped` 100% naked for an in-world
@@ -1022,6 +1146,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             && !wardrobe_exiting
                             && !wardrobe_naked::is_committed_naked()
                             && !cur_worn.is_empty()
+                            && !underwear::bare_by_choice(slot, &cur_worn)
                             && !wardrobe_naked::has_any_garment_piece(&cur_worn);
                         let just_entered_shower = in_shower_now && !next.in_native_shower;
                         let just_exited_shower = !in_shower_now && next.in_native_shower;
@@ -1218,6 +1343,9 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                                         groom_steps.push(s);
                                     }
                                 }
+                            }
+                            if check_underwear {
+                                underwear::extend_steps(slot, row.ped, &cur_worn, is_player, now, &mut groom_steps);
                             }
                             (
                                 st_chg,
@@ -1421,6 +1549,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         && !wardrobe_exiting
                         && !wardrobe_naked::is_committed_naked()
                         && !mix_worn.is_empty()
+                        && !underwear::bare_by_choice(slot, &mix_worn)
                         && !wardrobe_naked::has_any_garment_piece(&mix_worn);
                     if mix_in_shower {
                         if !next.in_native_shower {
@@ -1457,6 +1586,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         }
         state::retain_live_npc_overrides(&live_keys);
         bones::refresh_tracked_skeletons(&bone_entries, &refit_cfg);
+        jiggle::refresh(&physics_skels);
+        face_bones::refresh(&shaped_faces);
         face_lips::refresh_tracked_faces(&face_entries);
     }
 }
@@ -1505,7 +1636,10 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
                 &ORIG_SCR_UPDATE_ALL,
             )
         } {
-            Ok(mode) => tracing::info!("vi_body: scrThread::UpdateAll tick hook placed ({mode})"),
+            Ok(mode) => {
+                tracing::info!("vi_body: scrThread::UpdateAll tick hook placed ({mode})");
+                workout::start(base);
+            }
             Err(e) => tracing::warn!("vi_body: scrThread::UpdateAll hook failed: {e}"),
         }
 

@@ -330,13 +330,13 @@ pub fn find_stared_female_npc(max_dist: f32) -> Option<TargetedPed> {
     None
 }
 
-/// Builds a `TargetedPed` for the local player if the player is currently female (`Lucia` / `Mandy` / `Vicky`).
-pub fn target_local_female_player() -> Option<TargetedPed> {
+/// Builds a `TargetedPed` for the local player: one of the women, or Jason.
+pub fn target_local_player() -> Option<TargetedPed> {
     let ped = rva::local_player_ped()?;
     let gender = rva::ped_gender(ped);
     let story_slot = rva::identify_ped(ped);
-    let is_female = story_slot.map_or(gender.is_female(), |s| !s.is_male());
-    if !is_female {
+    let is_male = story_slot.map_or(!gender.is_female(), |s| s.is_male());
+    if is_male && story_slot.is_none() {
         return None;
     }
     let handle = unsafe { rd::<u32>(ped + rva::ENT_HANDLE_OFF) }.unwrap_or(0);
@@ -346,7 +346,7 @@ pub fn target_local_female_player() -> Option<TargetedPed> {
         ped,
         handle,
         model_key,
-        is_male: false,
+        is_male,
         is_player: true,
         story_slot,
         display_name,

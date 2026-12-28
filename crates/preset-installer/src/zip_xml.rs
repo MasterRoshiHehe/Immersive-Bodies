@@ -4,6 +4,7 @@
 //! and `.json` (VI Body preset files) using standard ZIP central directory parsing + `flate2`
 //! raw deflate (`method 0` Stored and `method 8` Deflate).
 
+pub use body_core::cbbe_import::decode_text_bytes;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -148,26 +149,6 @@ pub fn extract_preset_texts_from_zip_bytes(
     }
 
     Ok((xmls, jsons))
-}
-
-/// Decodes UTF-8 (with optional BOM) or UTF-16LE/BE XML files (common in older Skyrim presets).
-pub fn decode_text_bytes(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
-    }
-    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    String::from_utf8_lossy(slice).into_owned()
 }
 
 #[cfg(test)]

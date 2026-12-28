@@ -11,14 +11,15 @@
 //! - Selecting (`A` / `Enter` / `Click`) a preset or `Vanilla Stock` applies & saves it immediately while
 //!   keeping OBody open (matching Wardrobe Body Studio) so you can try multiple presets or use
 //!   `Save New Preset (Type Name)`.
-//! - Backing out (`B` / `Esc` / `O`) closes the blade cleanly while keeping the selected body.
+//! - The first page leads to the others: the presets, and the workout body with a page for each of its presets.
+//! - Backing out (`B` / `Esc`) goes back a page, and on the first one closes the blade (as `O` does everywhere) cleanly while keeping the selected body.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use body_core::{BodyGender, BodyPreset};
+use body_core::{BodyGender, BodyPreset, CharacterSlot};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -485,12 +486,105 @@ static OWN_ROOT_SP: SyncCell<SharedPtr16> = SyncCell::new(SharedPtr16 { ptr: 0, 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RowKind {
     Header,
+    OpenPage(Page),
+    GoBack,
     SaveAsNewPreset,
     RandomPreset,
     ToggleNaked,
+    /// Keeps the lead's underwear off, so that a skin texture with its own shows.
+    HideUnderwear,
+    BottomLayer,
     SwitchTarget,
+    WorkoutBody,
+    WorkoutBreasts,
+    WorkoutDays,
+    /// No preset: the game's own body, or on a page of a workout preset no change in that direction.
     VanillaStock,
     Preset { slug: String, name: String },
+}
+
+/// The window shows one page at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Main,
+    Presets,
+    Workout,
+    /// The next preset picked goes to this end of the lead's workout body.
+    Pick(WorkoutEnd),
+}
+
+impl Page {
+    const fn parent(self) -> Option<Self> {
+        match self {
+            Self::Main => None,
+            Self::Presets | Self::Workout => Some(Self::Main),
+            Self::Pick(_) => Some(Self::Workout),
+        }
+    }
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Main => "OBODY",
+            Self::Presets => "BODY PRESETS",
+            Self::Workout => "WORKOUT BODY",
+            Self::Pick(WorkoutEnd::Default) => "DEFAULT BODY",
+            Self::Pick(WorkoutEnd::Muscular) => "MUSCULAR BODY",
+            Self::Pick(WorkoutEnd::Fat) => "FAT BODY",
+            Self::Pick(WorkoutEnd::MuscularFat) => "MUSCULAR + FAT BODY",
+        }
+    }
+
+    /// The name in the phone's request.
+    fn from_id(id: &str) -> Self {
+        match id {
+            "presets" => Self::Presets,
+            "workout" => Self::Workout,
+            _ => Self::Main,
+        }
+    }
+}
+
+/// The four presets a lead's body moves between (see `workout`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkoutEnd {
+    Default,
+    Muscular,
+    Fat,
+    MuscularFat,
+}
+
+impl WorkoutEnd {
+    const ALL: [Self; 4] = [Self::Default, Self::Muscular, Self::Fat, Self::MuscularFat];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default Body",
+            Self::Muscular => "Muscular Body",
+            Self::Fat => "Fat Body",
+            Self::MuscularFat => "Muscular + Fat Body",
+        }
+    }
+
+    fn slug(self, lead: CharacterSlot) -> String {
+        match self {
+            Self::Default => state::assigned_slug(lead),
+            Self::Muscular => state::workout(lead).muscular_preset,
+            Self::Fat => state::workout(lead).fat_preset,
+            Self::MuscularFat => state::workout(lead).muscular_fat_preset,
+        }
+    }
+
+    const fn without_preset(self) -> &'static str {
+        match self {
+            Self::Default => "Vanilla Stock",
+            Self::Muscular | Self::Fat => "None",
+            Self::MuscularFat => "Mix of both",
+        }
+    }
+
+    fn preset_name(self, slug: &str) -> String {
+        if slug.is_empty() { self.without_preset().to_owned() } else { preset_display_name_for_slug(slug) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,6 +603,7 @@ struct ObodySession {
     focused_row: usize,
     /// Currently active & saved preset slug on `target` (empty string = Vanilla Stock).
     active_slug: String,
+    page: Page,
     opened_ms: u64,
     ping_pong: bool,
     rng_state: u64,
@@ -1109,43 +1204,160 @@ fn poll_trigger_pressed(now_ms: u64) -> bool {
 // Row Building, Live Preview, Commit & Revert
 // =================================================================================================
 
-fn build_rows_for_session_with_presets(
+/// The lead whose workout body the window sets: the target, or else the player.
+fn workout_lead(target: &TargetedPed, alt: Option<&TargetedPed>) -> Option<CharacterSlot> {
+    std::iter::once(target)
+        .chain(alt)
+        .filter_map(|t| t.story_slot)
+        .find(|slot| state::WORKOUT_LEADS.contains(slot))
+}
+
+fn build_rows(
+    page: Page,
     presets: Vec<(String, String)>,
     has_alt_target: bool,
+    lead: Option<CharacterSlot>,
+    can_strip: bool,
 ) -> Vec<RowKind> {
-    let mut rows = Vec::with_capacity(MAX_OBODY_ROWS);
-    rows.push(RowKind::Header);
-    rows.push(RowKind::SaveAsNewPreset);
-    rows.push(RowKind::RandomPreset);
-    rows.push(RowKind::ToggleNaked);
-    if has_alt_target {
-        rows.push(RowKind::SwitchTarget);
+    let mut rows = vec![RowKind::Header];
+    if page.parent().is_some() {
+        rows.push(RowKind::GoBack);
     }
-    let reserved_overhead = rows.len() + 1; // +1 for trailing `VanillaStock`
-    let max_presets = MAX_OBODY_ROWS.saturating_sub(reserved_overhead);
-    for (slug, name) in presets.into_iter().take(max_presets) {
-        rows.push(RowKind::Preset { slug, name });
+    match page {
+        Page::Main => {
+            rows.push(RowKind::OpenPage(Page::Presets));
+            if lead.is_some() {
+                rows.push(RowKind::OpenPage(Page::Workout));
+            }
+            rows.push(RowKind::SaveAsNewPreset);
+            if can_strip {
+                rows.push(RowKind::ToggleNaked);
+            }
+            if lead.is_some() {
+                rows.push(RowKind::HideUnderwear);
+                rows.push(RowKind::BottomLayer);
+            }
+            if has_alt_target {
+                rows.push(RowKind::SwitchTarget);
+            }
+        }
+        Page::Workout => {
+            rows.push(RowKind::WorkoutBody);
+            rows.extend(WorkoutEnd::ALL.map(|end| RowKind::OpenPage(Page::Pick(end))));
+            if lead == Some(CharacterSlot::Lucia) {
+                rows.push(RowKind::WorkoutBreasts);
+            }
+            rows.push(RowKind::WorkoutDays);
+        }
+        Page::Presets | Page::Pick(_) => {
+            if page == Page::Presets {
+                rows.push(RowKind::RandomPreset);
+            }
+            rows.push(RowKind::VanillaStock);
+            rows.extend(presets.into_iter().map(|(slug, name)| RowKind::Preset { slug, name }));
+        }
     }
-    rows.push(RowKind::VanillaStock);
+    rows.truncate(MAX_OBODY_ROWS);
     rows
 }
 
-fn build_rows_for_session(has_alt_target: bool) -> Vec<RowKind> {
-    build_rows_for_session_with_presets(state::female_preset_list(), has_alt_target)
+fn rebuild_rows(sess: &mut ObodySession) {
+    let lead = workout_lead(&sess.target, sess.alt_target.as_ref());
+    let is_male = match (sess.page, lead) {
+        (Page::Pick(_), Some(lead)) => lead.is_male(),
+        _ => sess.target.is_male,
+    };
+    let presets = state::preset_list_for_gender(is_male);
+    // Taking clothes off only knows the pieces of the women.
+    sess.rows = build_rows(sess.page, presets, sess.alt_target.is_some(), lead, !sess.target.is_male);
 }
 
-fn preset_display_name_for_slug(rows: &[RowKind], slug: &str) -> String {
+/// Shows another page in the open window. The caller resizes the list to the returned number of rows.
+fn show_page(sess: &mut ObodySession, page: Page, now_ms: u64) -> usize {
+    if let Some(lead) = workout_lead(&sess.target, sess.alt_target.as_ref()) {
+        // A picked preset is shown by itself on its own page only.
+        state::set_workout_look(lead, None);
+    }
+    sess.page = page;
+    rebuild_rows(sess);
+    sess.focused_row = 1;
+    // The press that opened this page must not also reach it.
+    PENDING_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    IGNORE_GDL_UNTIL_MS.store(now_ms + 150, Ordering::Release);
+    sync_rows_to_datamodel(sess, true);
+    sess.rows.len()
+}
+
+fn resize_open_list(rows: usize) {
+    let b = base();
+    if b != 0 && unsafe { resize_and_populate_list(b, rows) } {
+        notify_datamodel_property(&[HASH_ROOT_GDL, HASH_DYNAMIC_LIST]);
+    }
+}
+
+/// Gives `slug` (empty: stock, or no change in that direction) to one end of the lead's workout body.
+fn apply_workout_pick(
+    sess: &mut ObodySession,
+    lead: CharacterSlot,
+    end: WorkoutEnd,
+    slug: &str,
+) -> (&'static str, String) {
+    if end == WorkoutEnd::Default && sess.target.story_slot == Some(lead) {
+        return apply_and_save_selection(sess, Some(slug));
+    }
+    let mut cfg = state::workout(lead);
+    match end {
+        WorkoutEnd::Default => state::assign_preset_slug(lead, slug.to_owned()),
+        WorkoutEnd::Muscular => cfg.muscular_preset = slug.to_owned(),
+        WorkoutEnd::Fat => cfg.fat_preset = slug.to_owned(),
+        WorkoutEnd::MuscularFat => cfg.muscular_fat_preset = slug.to_owned(),
+    }
+    if end != WorkoutEnd::Default {
+        state::set_workout(lead, cfg);
+        state::set_workout_look(lead, (!slug.is_empty()).then_some(slug));
+    } else {
+        state::set_workout_look(lead, Some(""));
+    }
+    sync_rows_to_datamodel(sess, true);
+    ("VI Body Saved", format!("{}: {}.{}", end.label(), end.preset_name(slug), mix_note(lead)))
+}
+
+/// A picked preset is shown by itself while its page is open, so say what comes after.
+fn mix_note(lead: CharacterSlot) -> String {
+    let (cfg, p) = (state::workout(lead), state::workout_progress(lead));
+    if !cfg.enabled {
+        return String::new();
+    }
+    format!(" Go back to see the mix (muscle {:.0}%, fat {:.0}%).", p.muscle * 100.0, p.fat * 100.0)
+}
+
+/// How far the workout body is, for a row.
+fn workout_value(lead: CharacterSlot) -> String {
+    let (cfg, p) = (state::workout(lead), state::workout_progress(lead));
+    if !cfg.enabled {
+        "OFF".to_owned()
+    } else {
+        format!("ON, muscle {:.0}% fat {:.0}%", p.muscle * 100.0, p.fat * 100.0)
+    }
+}
+
+/// The days one press chooses next.
+fn next_days(now: f32) -> f32 {
+    const STEPS: [f32; 7] = [3.0, 7.0, 10.0, 14.0, 21.0, 30.0, 60.0];
+    STEPS.into_iter().find(|&d| d > now).unwrap_or(STEPS[0])
+}
+
+/// One press is a tenth more, and none again after all.
+fn next_breast_share(now: f32) -> f32 {
+    let tenths = (now * 10.0 + 0.001).floor() + 1.0;
+    if tenths > 10.0 { 0.0 } else { tenths / 10.0 }
+}
+
+fn preset_display_name_for_slug(slug: &str) -> String {
     if slug.is_empty() {
         return "Vanilla Stock".to_owned();
     }
-    for r in rows {
-        if let RowKind::Preset { slug: s, name } = r {
-            if s == slug {
-                return name.clone();
-            }
-        }
-    }
-    slug.to_owned()
+    state::load_preset_by_slug(slug).map_or_else(|| slug.to_owned(), |p| p.name)
 }
 
 fn snapshot_obody_naming_keys() -> [bool; 64] {
@@ -1226,12 +1438,14 @@ fn sync_rows_to_datamodel(sess: &mut ObodySession, notify_existing: bool) {
     let val_base = if sess.ping_pong { TXT_VAL_B } else { TXT_VAL_A };
 
     let saved_slug = state::saved_slug_for_target(sess.target.story_slot, sess.target.model_key);
-    let cur_name = preset_display_name_for_slug(&sess.rows, &sess.active_slug);
+    let cur_name = preset_display_name_for_slug(&sess.active_slug);
     let naming_ui = if NAMING_ACTIVE.load(Ordering::Acquire) {
         current_obody_naming_display(crate::now_ms())
     } else {
         None
     };
+    let lead = workout_lead(&sess.target, sess.alt_target.as_ref()).unwrap_or(CharacterSlot::Lucia);
+    let picked = if let Page::Pick(end) = sess.page { Some((end, end.slug(lead))) } else { None };
     let n = sess.rows.len().min(MAX_OBODY_ROWS);
 
     for i in 0..n {
@@ -1242,15 +1456,37 @@ fn sync_rows_to_datamodel(sess: &mut ObodySession, notify_existing: bool) {
                 if let Some((_, _, ref hdr_lbl, ref hdr_val)) = naming_ui {
                     (hdr_lbl.clone(), hdr_val.clone(), true, false, true)
                 } else {
-                    (
-                        format!("~y~OBODY  -  {}~s~", sess.target.display_name),
-                        cur_name.clone(),
-                        true,
-                        false,
-                        true,
-                    )
+                    let (who, val) = match &picked {
+                        Some((end, slug)) => (lead.display_name(), end.preset_name(slug)),
+                        None if sess.page == Page::Workout => (lead.display_name(), String::new()),
+                        None => (sess.target.display_name.as_str(), cur_name.clone()),
+                    };
+                    let show = !val.is_empty();
+                    (format!("~y~{}  -  {who}~s~", sess.page.title()), val, true, false, show)
                 }
             }
+            RowKind::OpenPage(page) => {
+                let (lbl, val) = match page {
+                    Page::Presets => ("Body Preset", cur_name.clone()),
+                    Page::Workout => ("Workout Body", workout_value(lead)),
+                    Page::Pick(end) => (end.label(), end.preset_name(&end.slug(lead))),
+                    Page::Main => ("Main Menu", String::new()),
+                };
+                (format!("{lbl}..."), val, true, true, true)
+            }
+            RowKind::HideUnderwear => {
+                let val = if crate::underwear::is_hidden(lead) { "ON" } else { "OFF" };
+                (format!("Hide Underwear ({})", lead.display_name()), val.to_owned(), true, true, true)
+            }
+            RowKind::BottomLayer => {
+                let val = match crate::underwear::layer_len(lead) {
+                    0 => "GAME'S (SELECT: USE WHAT IS WORN NOW)".to_owned(),
+                    1 => "OWN, 1 PIECE".to_owned(),
+                    n => format!("OWN, {n} PIECES"),
+                };
+                (format!("Bottom Layer ({})", lead.display_name()), val, true, true, true)
+            }
+            RowKind::GoBack => ("Back".to_owned(), String::new(), true, true, false),
             RowKind::RandomPreset => (
                 "Random Installed CBBE Preset".to_owned(),
                 "ROLL".to_owned(),
@@ -1288,23 +1524,34 @@ fn sync_rows_to_datamodel(sess: &mut ObodySession, notify_existing: bool) {
                     .unwrap_or("Player");
                 (format!("Switch Target → {alt_nm}"), "SWAP".to_owned(), true, true, true)
             }
+            RowKind::WorkoutBody => ("Body Follows Training".to_owned(), workout_value(lead), true, true, true),
+            RowKind::WorkoutBreasts => {
+                let val = format!("{:.0}%", state::workout(lead).default_breasts * 100.0);
+                ("Keep Default Breasts".to_owned(), val, true, true, true)
+            }
+            RowKind::WorkoutDays => {
+                let cfg = state::workout(lead);
+                let val = if cfg.days > 0.0 { format!("{:.0} game days", cfg.days) } else { format!("{:.0} min", cfg.minutes) };
+                ("Full Change Takes".to_owned(), val, true, true, true)
+            }
             RowKind::VanillaStock => {
-                let tag = if sess.active_slug.is_empty() {
-                    "ACTIVE".to_owned()
-                } else {
-                    "STOCK".to_owned()
+                let (lbl, chosen) = match &picked {
+                    Some((end, slug)) => (end.without_preset(), slug),
+                    None => ("Vanilla Stock (Reset)", &sess.active_slug),
                 };
-                ("Vanilla Stock (Reset)".to_owned(), tag, true, true, true)
+                let tag = if chosen.is_empty() { "ACTIVE" } else { "" };
+                (lbl.to_owned(), tag.to_owned(), true, true, true)
             }
             RowKind::Preset { slug, name } => {
-                let tag = if slug == &sess.active_slug {
-                    "ACTIVE".to_owned()
-                } else if slug == &saved_slug {
-                    "SAVED".to_owned()
+                let chosen = picked.as_ref().map_or(&sess.active_slug, |(_, s)| s);
+                let tag = if slug == chosen {
+                    "ACTIVE"
+                } else if picked.is_none() && slug == &saved_slug {
+                    "SAVED"
                 } else {
-                    "CBBE".to_owned()
+                    ""
                 };
-                (name.clone(), tag, true, true, true)
+                (name.clone(), tag.to_owned(), true, true, true)
             }
         };
 
@@ -1330,7 +1577,8 @@ fn sync_rows_to_datamodel(sess: &mut ObodySession, notify_existing: bool) {
     }
 }
 
-fn open_window_for_target(now_ms: u64) {
+/// `own_body`: starts with the character being played, whoever is in view.
+fn open_window_for_target(now_ms: u64, own_body: bool, page: Page) {
     if !is_gameplay_input_safe() {
         tracing::info!(
             "vi_body [obody]: trigger ignored while another UIApp is active (pause={} map={} phone={} shop={})",
@@ -1349,16 +1597,17 @@ fn open_window_for_target(now_ms: u64) {
 
     let cfg = state::obody_config();
     let stared = obody_target::find_stared_female_npc(cfg.max_target_dist_m);
-    let self_fem = obody_target::target_local_female_player();
+    let me = obody_target::target_local_player();
 
-    let (target, alt_target) = match (stared, self_fem) {
+    let (target, alt_target) = match (stared, me) {
+        (npc, Some(me)) if own_body => (me, npc),
         (Some(npc), alt) => (npc, alt),
         (None, Some(me)) => (me, None),
         (None, None) => {
             unsafe {
                 rva::post_feed_toast(
                     "VI OBody",
-                    "Look directly at a female NPC (or play as Lucia/Mandy/Vicky) and press O.",
+                    "There is nobody here whose body can be changed.",
                     3.0,
                 );
             }
@@ -1379,18 +1628,20 @@ fn open_window_for_target(now_ms: u64) {
         target.is_player,
         target.story_slot,
     );
-    let rows = build_rows_for_session(alt_target.is_some());
+    let page = if page == Page::Workout && workout_lead(&target, alt_target.as_ref()).is_none() { Page::Main } else { page };
     let mut sess = ObodySession {
         target: target.clone(),
         alt_target,
-        rows,
+        rows: Vec::new(),
         focused_row: 1,
         active_slug,
+        page,
         opened_ms: now_ms,
         ping_pong: false,
         rng_state: now_ms ^ (target.handle as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A,
     };
 
+    rebuild_rows(&mut sess);
     sync_rows_to_datamodel(&mut sess, false);
     let row_count = sess.rows.len();
 
@@ -1405,6 +1656,7 @@ fn open_window_for_target(now_ms: u64) {
     IGNORE_GDL_UNTIL_MS.store(0, Ordering::Release);
     clear_obody_naming_state();
     state::clear_obody_preview();
+    clear_workout_looks();
     if let Ok(mut q) = PENDING_EVENTS.lock() {
         q.clear();
     }
@@ -1464,9 +1716,13 @@ fn apply_and_save_selection(sess: &mut ObodySession, slug: Option<&str>) -> (&'s
         tracing::warn!("vi_body [obody]: could not save selection: {e}");
         return ("VI OBody", format!("Could not save preset for {}.", sess.target.display_name));
     }
+    let lead = sess.target.story_slot.filter(|slot| state::WORKOUT_LEADS.contains(slot));
+    if let Some(lead) = lead {
+        state::set_workout_look(lead, Some(""));
+    }
     sess.active_slug = chosen.clone().unwrap_or_default();
     sync_rows_to_datamodel(sess, true);
-    let pname = preset_display_name_for_slug(&sess.rows, &sess.active_slug);
+    let pname = preset_display_name_for_slug(&sess.active_slug);
     tracing::info!(
         "vi_body [obody]: selected & saved {:?} onto {:?} (slot={:?}, model={:#018x})",
         chosen.as_deref().unwrap_or("Vanilla Stock"),
@@ -1476,8 +1732,18 @@ fn apply_and_save_selection(sess: &mut ObodySession, slug: Option<&str>) -> (&'s
     );
     (
         "VI OBody Saved",
-        format!("Saved {pname} for {}.", sess.target.display_name),
+        format!(
+            "Saved {pname} for {}.{}",
+            sess.target.display_name,
+            lead.map(mix_note).unwrap_or_default()
+        ),
     )
+}
+
+fn clear_workout_looks() {
+    for lead in state::WORKOUT_LEADS {
+        state::set_workout_look(lead, None);
+    }
 }
 
 fn close_window(close_native_app: bool) {
@@ -1501,6 +1767,7 @@ fn close_window(close_native_app: bool) {
     clear_obody_naming_state();
     OPEN.store(false, Ordering::Release);
     state::clear_obody_preview();
+    clear_workout_looks();
 
     if let Some(sess) = SESSION.lock().ok().and_then(|mut g| g.take()) {
         tracing::info!(
@@ -1549,8 +1816,15 @@ fn handle_gdl_action(action: GdlAction, now_ms: u64) {
         GdlAction::Back => {
             // `SCRN_Generic_Dynamic_List_Main` `back` hotkey emits `ScriptEventOp("Back")` with
             // no FlowOp, so we cleanly trigger `TRANS_BACK` (`back -> exit`) on the UIApp while
-            // keeping whichever preset the user selected/saved!
-            close_window(true);
+            // keeping whichever preset the user selected/saved. On any other page than the first it leads back.
+            let mut rows = None;
+            if let Some(sess) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                rows = sess.page.parent().map(|parent| show_page(sess, parent, now_ms));
+            }
+            match rows {
+                Some(rows) => resize_open_list(rows),
+                None => close_window(true),
+            }
         }
         GdlAction::FocusRow(idx) => {
             // Hovering/scrolling ONLY tracks the focused row — it NEVER morphs the ped's body!
@@ -1564,9 +1838,11 @@ fn handle_gdl_action(action: GdlAction, now_ms: u64) {
         }
         GdlAction::SelectRow(explicit_idx) => {
             let mut toast: Option<(&'static str, String)> = None;
+            let mut new_rows = None;
 
             if let Ok(mut guard) = SESSION.lock() {
                 if let Some(sess) = guard.as_mut() {
+                    let lead = workout_lead(&sess.target, sess.alt_target.as_ref());
                     let idx = explicit_idx.unwrap_or(sess.focused_row);
                     if idx < sess.rows.len() {
                         sess.focused_row = idx;
@@ -1574,6 +1850,34 @@ fn handle_gdl_action(action: GdlAction, now_ms: u64) {
                     if let Some(row) = sess.rows.get(idx).cloned() {
                         match row {
                             RowKind::Header => {}
+                            RowKind::OpenPage(page) => new_rows = Some(show_page(sess, page, now_ms)),
+                            RowKind::HideUnderwear => {
+                                if let Some(lead) = lead {
+                                    crate::underwear::toggle(lead);
+                                    sync_rows_to_datamodel(sess, true);
+                                }
+                            }
+                            RowKind::BottomLayer => {
+                                let ped = std::iter::once(&sess.target)
+                                    .chain(sess.alt_target.as_ref())
+                                    .find(|t| lead.is_some() && t.story_slot == lead)
+                                    .map(|t| t.ped);
+                                if let (Some(lead), Some(ped)) = (lead, ped) {
+                                    let had = crate::underwear::layer_len(lead);
+                                    let worn = crate::wardrobe_naked::worn_pieces(ped);
+                                    let who = lead.display_name();
+                                    let text = match (had, crate::underwear::toggle_layer(lead, &worn)) {
+                                        (0, 0) => format!("{who} wears no bra, undies or bikini to use."),
+                                        (0, _) => format!("{who} keeps this below every outfit."),
+                                        _ => format!("{who} goes back to the game's own with the next outfit."),
+                                    };
+                                    toast = Some(("Bottom Layer", text));
+                                    sync_rows_to_datamodel(sess, true);
+                                }
+                            }
+                            RowKind::GoBack => {
+                                new_rows = Some(show_page(sess, sess.page.parent().unwrap_or(Page::Main), now_ms));
+                            }
                             RowKind::RandomPreset => {
                                 if let Some(slug) = next_random_preset_slug(sess) {
                                     toast = Some(apply_and_save_selection(sess, Some(&slug)));
@@ -1630,20 +1934,38 @@ fn handle_gdl_action(action: GdlAction, now_ms: u64) {
                                     } else {
                                         HELD_NPC_PED.store(0, Ordering::Release);
                                     }
+                                    new_rows = Some(show_page(sess, Page::Main, now_ms));
+                                }
+                            }
+                            RowKind::WorkoutBody | RowKind::WorkoutBreasts | RowKind::WorkoutDays => {
+                                if let Some(lead) = lead {
+                                    let mut cfg = state::workout(lead);
+                                    match row {
+                                        RowKind::WorkoutBody => cfg.enabled = !cfg.enabled,
+                                        RowKind::WorkoutBreasts => {
+                                            cfg.default_breasts = next_breast_share(cfg.default_breasts);
+                                        }
+                                        _ => cfg.days = next_days(cfg.days),
+                                    }
+                                    state::set_workout(lead, cfg);
                                     sync_rows_to_datamodel(sess, true);
                                 }
                             }
-                            RowKind::VanillaStock => {
-                                toast = Some(apply_and_save_selection(sess, None));
-                            }
-                            RowKind::Preset { slug, .. } => {
-                                toast = Some(apply_and_save_selection(sess, Some(&slug)));
+                            RowKind::VanillaStock | RowKind::Preset { .. } => {
+                                let slug = if let RowKind::Preset { slug, .. } = &row { slug.as_str() } else { "" };
+                                toast = Some(match (sess.page, lead) {
+                                    (Page::Pick(end), Some(lead)) => apply_workout_pick(sess, lead, end, slug),
+                                    _ => apply_and_save_selection(sess, Some(slug)),
+                                });
                             }
                         }
                     }
                 }
             }
 
+            if let Some(rows) = new_rows {
+                resize_open_list(rows);
+            }
             if let Some((title, body)) = toast {
                 unsafe {
                     rva::post_feed_toast(title, &body, 2.5);
@@ -1702,7 +2024,7 @@ fn confirm_save_as_new_preset(typed: &str) {
                         state::set_npc_instance_override(key, Some(new_slug.clone()));
                     }
                     sess.active_slug = new_slug;
-                    sess.rows = build_rows_for_session(sess.alt_target.is_some());
+                    rebuild_rows(sess);
                     sync_rows_to_datamodel(sess, true);
                     new_row_count = Some(sess.rows.len());
                     tracing::info!(
@@ -1727,10 +2049,7 @@ fn confirm_save_as_new_preset(typed: &str) {
     }
 
     if let Some(cnt) = new_row_count {
-        let b = base();
-        if b != 0 && unsafe { resize_and_populate_list(b, cnt) } {
-            notify_datamodel_property(&[HASH_ROOT_GDL, HASH_DYNAMIC_LIST]);
-        }
+        resize_open_list(cnt);
     }
     if let Some((title, body)) = toast_msg {
         unsafe {
@@ -1984,12 +2303,109 @@ pub fn tick(now_ms: u64) {
     }
 
     // 3. Poll customizable keyboard / controller keybind (paused while typing so 'O' doesn't close OBody!).
-    if !NAMING_ACTIVE.load(Ordering::Acquire) && poll_trigger_pressed(now_ms) {
+    if !NAMING_ACTIVE.load(Ordering::Acquire)
+        && !crate::wardrobe_studio::race_menu::is_open()
+        && poll_trigger_pressed(now_ms)
+    {
         if OPEN.load(Ordering::Acquire) {
             close_window(true);
         } else {
-            open_window_for_target(now_ms);
+            open_window_for_target(now_ms, false, Page::Main);
         }
+    }
+    poll_open_request(now_ms);
+}
+
+/// What another program, such as the phone menu, writes to `open_request.json` to open the window. A new `nonce` is a
+/// new request.
+struct OpenRequest {
+    nonce: i64,
+    page: String,
+}
+
+impl OpenRequest {
+    fn parse(text: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        let page = v.get("page").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+        Some(Self { nonce: v.get("nonce")?.as_i64()?, page })
+    }
+}
+
+#[derive(Default)]
+struct OpenRequests {
+    last_poll_ms: u64,
+    /// `None` until the file, or that there is none, was seen: what lies there from before is not a request.
+    last: Option<Option<i64>>,
+    /// The page to open, and until when it is worth trying.
+    waiting: Option<(Page, u64)>,
+    /// Since when nothing covers the game.
+    clear_since: Option<u64>,
+}
+
+impl OpenRequests {
+    const POLL_MS: u64 = 200;
+    const PATIENCE_MS: u64 = 15_000;
+    /// The camera needs a moment to come back from the phone.
+    const CLEAR_MS: u64 = 400;
+
+    fn see(&mut self, file: Option<OpenRequest>, now_ms: u64) {
+        let nonce = file.as_ref().map(|r| r.nonce);
+        let before = self.last.replace(nonce);
+        if let (Some(r), Some(before)) = (file, before) && before != Some(r.nonce) {
+            self.waiting = Some((Page::from_id(&r.page), now_ms + Self::PATIENCE_MS));
+            self.clear_since = None;
+        }
+    }
+
+    /// The page to open now, once the phone has been away for a moment.
+    fn due(&mut self, clear: bool, now_ms: u64) -> Option<Page> {
+        let (page, until) = self.waiting?;
+        if now_ms > until {
+            tracing::info!("vi_body [obody]: a request to open the window ran out, the phone or a menu stayed open");
+            self.waiting = None;
+            return None;
+        }
+        if !clear {
+            self.clear_since = None;
+            return None;
+        }
+        let since = *self.clear_since.get_or_insert(now_ms);
+        if now_ms - since < Self::CLEAR_MS {
+            return None;
+        }
+        self.waiting = None;
+        Some(page)
+    }
+}
+
+fn poll_open_request(now_ms: u64) {
+    static REQUESTS: Mutex<OpenRequests> = Mutex::new(OpenRequests {
+        last_poll_ms: 0,
+        last: None,
+        waiting: None,
+        clear_since: None,
+    });
+    let mut requests = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if now_ms.saturating_sub(requests.last_poll_ms) < OpenRequests::POLL_MS {
+        return;
+    }
+    requests.last_poll_ms = now_ms;
+    let Some(file) = state::body_root().map(|r| r.join("open_request.json")) else { return };
+    match std::fs::read_to_string(&file) {
+        // A file that is only half written counts next time.
+        Ok(text) => {
+            if let Some(r) = OpenRequest::parse(&text) {
+                requests.see(Some(r), now_ms);
+            }
+        }
+        Err(_) => requests.see(None, now_ms),
+    }
+    if requests.waiting.is_some()
+        && let Some(page) = requests.due(is_gameplay_input_safe(), now_ms)
+        && !OPEN.load(Ordering::Acquire)
+    {
+        tracing::info!("vi_body [obody]: opening the window for a request from outside ({page:?})");
+        open_window_for_target(now_ms, true, page);
     }
 }
 
@@ -1998,13 +2414,9 @@ pub fn on_presets_hot_reloaded() {
     if !OPEN.load(Ordering::Acquire) {
         return;
     }
-    let b = base();
-    if b == 0 {
-        return;
-    }
     let new_count = if let Ok(mut guard) = SESSION.lock() {
         if let Some(sess) = guard.as_mut() {
-            sess.rows = build_rows_for_session(sess.alt_target.is_some());
+            rebuild_rows(sess);
             sync_rows_to_datamodel(sess, true);
             Some(sess.rows.len())
         } else {
@@ -2014,9 +2426,7 @@ pub fn on_presets_hot_reloaded() {
         None
     };
     if let Some(cnt) = new_count {
-        if unsafe { resize_and_populate_list(b, cnt) } {
-            notify_datamodel_property(&[HASH_ROOT_GDL, HASH_DYNAMIC_LIST]);
-        }
+        resize_open_list(cnt);
     }
 }
 
@@ -2076,19 +2486,60 @@ mod tests {
     }
 
     #[test]
-    fn obody_rows_place_random_and_save_above_presets() {
-        let presets = vec![
-            ("curvy".to_owned(), "Curvy".to_owned()),
-            ("slim".to_owned(), "Slim".to_owned()),
-        ];
-        let rows = build_rows_for_session_with_presets(presets, true);
-        assert_eq!(rows[0], RowKind::Header);
-        assert_eq!(rows[1], RowKind::SaveAsNewPreset);
-        assert_eq!(rows[2], RowKind::RandomPreset);
-        assert_eq!(rows[3], RowKind::ToggleNaked);
-        assert_eq!(rows[4], RowKind::SwitchTarget);
-        assert!(matches!(rows[5], RowKind::Preset { ref slug, .. } if slug == "curvy"));
-        assert!(matches!(rows[6], RowKind::Preset { ref slug, .. } if slug == "slim"));
-        assert_eq!(rows[7], RowKind::VanillaStock);
+    fn each_page_has_its_own_rows() {
+        use CharacterSlot::{Jason, Lucia};
+        use RowKind::*;
+        let presets: Vec<_> = ["curvy", "slim"].map(|p| (p.to_owned(), p.to_uppercase())).into();
+        let rows = |page, lead| build_rows(page, presets.clone(), true, lead, true);
+        assert_eq!(
+            rows(Page::Main, Some(Lucia)),
+            [Header, OpenPage(Page::Presets), OpenPage(Page::Workout), SaveAsNewPreset, ToggleNaked, HideUnderwear, BottomLayer, SwitchTarget]
+        );
+        assert_eq!(build_rows(Page::Main, presets.clone(), false, None, false), [Header, OpenPage(Page::Presets), SaveAsNewPreset]);
+        let workout = rows(Page::Workout, Some(Lucia));
+        assert_eq!(workout[..3], [Header, GoBack, WorkoutBody]);
+        assert_eq!(workout[3..7], WorkoutEnd::ALL.map(|e| OpenPage(Page::Pick(e))));
+        assert_eq!(workout[7..], [WorkoutBreasts, WorkoutDays]);
+        assert!(!rows(Page::Workout, Some(Jason)).contains(&WorkoutBreasts));
+        let list = rows(Page::Presets, None);
+        assert_eq!(list[..4], [Header, GoBack, RandomPreset, VanillaStock]);
+        assert!(matches!(&list[4], Preset { slug, .. } if slug == "curvy") && list.len() == 6);
+        assert_eq!(rows(Page::Pick(WorkoutEnd::Fat), Some(Lucia)).len(), 5);
+        let many = (0..200).map(|i| (format!("p{i}"), format!("P{i}"))).collect();
+        assert_eq!(build_rows(Page::Presets, many, true, None, true).len(), MAX_OBODY_ROWS);
+
+        for page in [Page::Presets, Page::Workout, Page::Pick(WorkoutEnd::Default)] {
+            assert!(std::iter::successors(Some(page), |p| p.parent()).any(|p| p == Page::Main));
+        }
+        assert_eq!([0.0, 0.25, 0.3, 0.9, 1.0].map(next_breast_share), [0.1, 0.3, 0.4, 1.0, 0.0]);
+        assert_eq!([0.0, 14.0, 15.0, 60.0].map(next_days), [3.0, 21.0, 21.0, 3.0]);
+    }
+
+    #[test]
+    fn a_request_opens_the_window_once_the_phone_is_away() {
+        let ask = |nonce, page: &str| Some(OpenRequest { nonce, page: page.to_owned() });
+        let mut r = OpenRequests::default();
+        r.see(ask(7, ""), 0);
+        r.see(ask(7, ""), 200);
+        assert_eq!(r.due(true, 5_000), None, "left over from before");
+        r.see(ask(8, "workout"), 5_000);
+        assert_eq!(r.due(false, 5_000), None);
+        assert_eq!(r.due(true, 6_000), None);
+        assert_eq!(r.due(false, 6_200), None);
+        assert_eq!(r.due(true, 7_000), None);
+        assert_eq!(r.due(true, 7_400), Some(Page::Workout));
+        r.see(ask(8, "workout"), 7_600);
+        assert_eq!(r.due(true, 9_000), None, "only once");
+        r.see(ask(9, "?"), 10_000);
+        assert_eq!(r.due(false, 25_200), None);
+        assert_eq!(r.due(true, 26_000), None, "too late");
+
+        let mut r = OpenRequests::default();
+        r.see(None, 0);
+        r.see(ask(1, ""), 200);
+        r.due(true, 200);
+        assert_eq!(r.due(true, 700), Some(Page::Main), "the very first request");
+        let parsed = OpenRequest::parse(r#"{"schema_version":1,"nonce":3}"#).unwrap();
+        assert_eq!((parsed.nonce, parsed.page.as_str()), (3, ""));
     }
 }

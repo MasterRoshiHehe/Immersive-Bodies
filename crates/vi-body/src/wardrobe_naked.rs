@@ -137,6 +137,11 @@ pub(crate) fn permits_preview_pins() -> bool {
     })
 }
 
+/// The `Naked` outfit is worn, shown or on its way on or off.
+pub(crate) fn is_naked_shown() -> bool {
+    STATE.try_lock().map_or(true, |st| st.previewing_naked || st.committed_naked || !st.queue.is_empty())
+}
+
 pub(crate) fn is_committed_naked() -> bool {
     STATE
         .try_lock()
@@ -1302,6 +1307,7 @@ pub fn sync_body_details_on_ped(
             steps.push(es);
         }
     }
+    crate::outfitters::keep_hidden_steps(slot, &cur, &mut steps);
 
     if steps.is_empty() {
         return Ok(if missing_hair_def {

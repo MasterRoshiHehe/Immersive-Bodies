@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 mod cbbe_calib_table;
 pub mod cbbe_import;
+pub mod face_shape;
 
 /// Target characters supporting per-character auto-load presets (OBody-style).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2542,6 +2543,9 @@ pub struct BodyPreset {
     /// Native 3D lip geometry sculpting (the Xbox title GPU neural facial deformer).
     #[serde(default)]
     pub lips: LipSculpt,
+    /// Face shape sliders ([`face_shape::FACE_CONTROLS`]): control id to value, only what differs from the start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub face_shape: face_shape::FaceShape,
     /// Optional saved grooming look (`"0x<slot>" -> "0x<item>:0x<variant>"`) captured when saving
     /// a custom preset inside Body Studio.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2572,6 +2576,7 @@ impl BodyPreset {
             bones: BoneSculpt::default(),
             details: BodyDetails::default(),
             lips: LipSculpt::default(),
+            face_shape: BTreeMap::new(),
             grooming: BTreeMap::new(),
         }
     }
@@ -2689,6 +2694,7 @@ impl BodyPreset {
             || !matches!(self.details.body_skin_shade, BodySkinShade::MatchEthnicity)
             || !matches!(self.details.eye_color, EyeColor::Default)
             || !self.lips.is_neutral()
+            || !face_shape::is_neutral(&self.face_shape)
             || !self.grooming.is_empty()
     }
 
@@ -2724,6 +2730,59 @@ impl BodyPreset {
         self.details.full_body_hair_removed = src.details.full_body_hair_removed;
     }
 
+    /// Moves the body shape from this preset towards others, each with its share (`0.0..=1.0`). Shares that add up to
+    /// more than one are scaled down, so the result never leaves the space between the presets. Skin details (hair,
+    /// marks, tan lines) and the face stay this preset's. The skin normals cannot be blended: the largest share wins.
+    pub fn blend_body_towards(&mut self, ends: &[(&BodyPreset, f32)]) {
+        let total: f32 = ends.iter().map(|&(_, w)| w).sum();
+        if total <= 0.0 {
+            return;
+        }
+        let scale = total.max(1.0).recip();
+        let own = 1.0 - (total * scale).min(1.0);
+        let start = self.clone();
+        let parts: Vec<(&BodyPreset, f32)> =
+            std::iter::once((&start, own)).chain(ends.iter().map(|&(p, w)| (p, w * scale))).collect();
+        let mix = |get: &dyn Fn(&BodyPreset) -> f32| parts.iter().map(|&(p, w)| get(p) * w).sum::<f32>();
+        // The mix is uncapped as soon as one part is, so each part brings the value it shows by itself.
+        let shown = |p: &BodyPreset, id: &str| {
+            let v = p.get_morph(id);
+            match find_morph_channel(id) {
+                Some(ch) if p.uncapped => v.clamp(ch.ext_min, ch.ext_max),
+                Some(ch) => v.clamp(ch.std_min, ch.std_max),
+                None => v,
+            }
+        };
+
+        let ids: std::collections::BTreeSet<&String> = parts.iter().flat_map(|(p, _)| p.morphs.keys()).collect();
+        self.morphs.clear();
+        for id in ids {
+            self.set_morph(id, mix(&|p| shown(p, id)));
+        }
+        let b = &mut self.bones;
+        b.breast_bone_scale = mix(&|p| p.bones.breast_bone_scale);
+        b.butt_bone_scale = mix(&|p| p.bones.butt_bone_scale);
+        b.waist_bone_scale = mix(&|p| p.bones.waist_bone_scale);
+        b.thigh_bone_scale = mix(&|p| p.bones.thigh_bone_scale);
+        b.calf_bone_scale = mix(&|p| p.bones.calf_bone_scale);
+        self.normal_strength = mix(&|p| p.normal_strength);
+        self.uncapped = parts.iter().any(|(p, w)| *w > 0.0 && p.uncapped);
+        if let Some((main, _)) = parts.iter().copied().reduce(|a, b| if b.1 > a.1 { b } else { a }) {
+            self.normal_tier = main.normal_tier;
+            self.custom_skin_normal = main.custom_skin_normal.clone();
+        }
+    }
+
+    /// Takes over the shape of the breasts only, without the chest muscle below them.
+    pub fn take_breasts_from(&mut self, src: &BodyPreset) {
+        for id in
+            ["gcbreasts", "gcplasticbreasts", "gcbreastheight", "gcbreastspacing", "gcchestheight", "gcweightchest"]
+        {
+            self.set_morph(id, src.get_morph(id));
+        }
+        self.bones.breast_bone_scale = src.bones.breast_bone_scale;
+    }
+
     /// Resets ONLY body fields to neutral Vanilla Stock while preserving all face settings
     /// (facepaint, eyebrow color, 3D lip sculpt, and grooming).
     pub fn clear_body_to_stock(&mut self) {
@@ -2743,6 +2802,7 @@ impl BodyPreset {
         self.details.body_skin_shade = face.body_skin_shade;
         self.details.eye_color = face.eye_color;
         self.lips = face.lips;
+        self.face_shape = face.face_shape.clone();
         self.grooming = face.grooming.clone();
     }
 
@@ -2757,6 +2817,7 @@ impl BodyPreset {
         self.details.body_skin_shade = BodySkinShade::MatchEthnicity;
         self.details.eye_color = EyeColor::Default;
         self.lips = LipSculpt::default();
+        self.face_shape.clear();
         self.grooming.clear();
     }
 
@@ -2765,6 +2826,7 @@ impl BodyPreset {
         self.morphs.is_empty()
             && self.bones.is_neutral()
             && self.lips.is_neutral()
+            && face_shape::is_neutral(&self.face_shape)
             && self.details.is_default()
             && self.grooming.is_empty()
             && matches!(self.normal_tier, NormalTier::Auto)
@@ -2844,6 +2906,9 @@ pub struct FacePreset {
     pub eye_color: EyeColor,
     /// Native 3D lip geometry sculpting.
     pub lips: LipSculpt,
+    /// Face shape sliders ([`face_shape::FACE_CONTROLS`]): control id to value, only what differs from the start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub face_shape: face_shape::FaceShape,
     /// Saved head/face grooming pieces (`"0x<slot>" -> "0x<item>:0x<variant>"`): hair, hair color,
     /// facial hair, skin tone, makeup layers, brows, lashes, nails, earrings, face/ear piercings,
     /// grills, and head tattoos.
@@ -2883,6 +2948,7 @@ impl FacePreset {
             body_skin_shade: BodySkinShade::MatchEthnicity,
             eye_color: EyeColor::Default,
             lips: LipSculpt::default(),
+            face_shape: BTreeMap::new(),
             grooming: BTreeMap::new(),
             char_face_key: None,
             char_hair_key: None,
@@ -2917,6 +2983,7 @@ impl FacePreset {
             body_skin_shade: draft.details.body_skin_shade,
             eye_color: draft.details.eye_color,
             lips: draft.lips,
+            face_shape: draft.face_shape.clone(),
             grooming,
             char_face_key: None,
             char_hair_key: None,
@@ -2931,6 +2998,7 @@ impl FacePreset {
             && matches!(self.body_skin_shade, BodySkinShade::MatchEthnicity)
             && matches!(self.eye_color, EyeColor::Default)
             && self.lips.is_neutral()
+            && face_shape::is_neutral(&self.face_shape)
             && self.grooming.is_empty()
             && self.char_face_key.is_none()
             && self.char_hair_key.is_none()
@@ -3794,6 +3862,210 @@ impl Default for GarmentRefitConfig {
     }
 }
 
+/// Body physics of the played female story character (`mods/body_studio/physics.json`).
+/// Kept outside the presets so it stays the same whichever body preset is worn.
+/// Names, ranges and the spring behind them come from Modmee Character Editor (`jiggle.inc`, GPL-3.0).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BodyPhysicsConfig {
+    pub schema_version: u32,
+    /// Share of the spring's swing that is shown (`0.0..=2.0`, `0.0` = the game's own motion).
+    pub breast: f32,
+    pub butt: f32,
+    /// `0.0` = firm and quick, `1.0` = soft and slow.
+    pub softness: f32,
+    /// `0.0` = stops at once, `1.0` = keeps swinging.
+    pub settling: f32,
+    /// Raises or lowers the butt, in millimetres (`-25.0..=25.0`).
+    pub butt_height_mm: f32,
+}
+
+impl Default for BodyPhysicsConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            breast: 1.0,
+            butt: 1.0,
+            softness: 0.5,
+            settling: 0.5,
+            butt_height_mm: 0.0,
+        }
+    }
+}
+
+impl BodyPhysicsConfig {
+    /// A hand-edited file must never push a bone away: everything goes back into its range.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let fix = |v: f32, lo: f32, hi: f32, def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        Self {
+            schema_version: d.schema_version,
+            breast: fix(self.breast, 0.0, 2.0, d.breast),
+            butt: fix(self.butt, 0.0, 2.0, d.butt),
+            softness: fix(self.softness, 0.0, 1.0, d.softness),
+            settling: fix(self.settling, 0.0, 1.0, d.settling),
+            butt_height_mm: fix(self.butt_height_mm, -25.0, 25.0, d.butt_height_mm),
+        }
+    }
+}
+
+/// A lead's body following the game's own strength and weight (`mods/body_studio/workout.json` for Lucia,
+/// `workout_jason.json` for Jason).
+/// The assigned body preset is the default body; the two presets here are the ends it moves towards.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkoutConfig {
+    pub schema_version: u32,
+    pub enabled: bool,
+    /// Preset slugs. Empty: the body does not change in that direction.
+    pub muscular_preset: String,
+    pub fat_preset: String,
+    /// The body at full muscle and full fat. Empty: a mix of the two above.
+    pub muscular_fat_preset: String,
+    /// How much of the default preset's breasts stays at full muscle, `0.0..=1.0`.
+    pub default_breasts: f32,
+    /// In-game days for a full change to the muscular preset, with sleep every night. 0: use `minutes`.
+    pub days: f32,
+    /// Minutes of play for a full change, only used when `days` is 0.
+    pub minutes: f32,
+}
+
+impl Default for WorkoutConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            enabled: false,
+            muscular_preset: String::new(),
+            fat_preset: String::new(),
+            muscular_fat_preset: String::new(),
+            default_breasts: 0.25,
+            days: 14.0,
+            minutes: 30.0,
+        }
+    }
+}
+
+impl WorkoutConfig {
+    pub const MINUTES: (f32, f32) = (1.0, 240.0);
+    pub const MOST_DAYS: f32 = 60.0;
+
+    pub fn sanitized(mut self) -> Self {
+        let d = Self::default();
+        self.schema_version = d.schema_version;
+        self.default_breasts =
+            if self.default_breasts.is_finite() { self.default_breasts.clamp(0.0, 1.0) } else { d.default_breasts };
+        self.days = if self.days.is_finite() { self.days.clamp(0.0, Self::MOST_DAYS) } else { d.days };
+        self.minutes = if self.minutes.is_finite() {
+            self.minutes.clamp(Self::MINUTES.0, Self::MINUTES.1)
+        } else {
+            d.minutes
+        };
+        self
+    }
+}
+
+/// One line of `preset_list.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PresetListEntry {
+    pub slug: String,
+    pub name: String,
+}
+
+/// How far the body has moved from the default preset, `0.0..=1.0` each (`workout_progress.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkoutProgress {
+    pub muscle: f32,
+    pub fat: f32,
+    /// How far the weight went past the game's heaviest: 0 is its level 4, 1 is level 10.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub overweight: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Which lead goes without underwear (`mods/body_studio/underwear.json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnderwearConfig {
+    pub lucia: HiddenUnderwear,
+    pub jason: HiddenUnderwear,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HiddenUnderwear {
+    pub hidden: bool,
+    /// What was taken off last, to put back when it is no longer hidden.
+    pub removed: Vec<UnderwearPiece>,
+    /// What the game put on by itself since it was switched on.
+    pub forced: Vec<u32>,
+    /// Underwear the player picked in the wardrobe or a shop since then. It stays on.
+    pub picked: Vec<u32>,
+    /// The player's own bottom layer, worn wherever the game would put its underwear or nothing.
+    pub layer: Vec<UnderwearPiece>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderwearPiece {
+    pub item: u32,
+    pub variant: u32,
+    pub slot: u32,
+}
+
+impl UnderwearConfig {
+    pub fn of(&self, slot: CharacterSlot) -> Option<&HiddenUnderwear> {
+        match slot {
+            CharacterSlot::Lucia => Some(&self.lucia),
+            CharacterSlot::Jason => Some(&self.jason),
+            _ => None,
+        }
+    }
+
+    pub fn of_mut(&mut self, slot: CharacterSlot) -> Option<&mut HiddenUnderwear> {
+        match slot {
+            CharacterSlot::Lucia => Some(&mut self.lucia),
+            CharacterSlot::Jason => Some(&mut self.jason),
+            _ => None,
+        }
+    }
+}
+
+/// `workout_progress.json`: the body and what it needs to keep growing with the game's clock.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkoutSave {
+    #[serde(flatten)]
+    pub now: WorkoutProgress,
+    /// The game's clock when `now` was right, in seconds since 1970. 0: not known yet.
+    pub clock: i64,
+    /// Days awake whose growth waits for the next sleep.
+    pub banked_days: f32,
+    /// The body at earlier times of the game's clock, oldest first, for when an older save is loaded.
+    pub history: Vec<(i64, WorkoutProgress)>,
+}
+
+impl WorkoutSave {
+    pub fn sanitized(mut self) -> Self {
+        self.now = self.now.sanitized();
+        self.clock = self.clock.max(0);
+        self.banked_days = if self.banked_days.is_finite() { self.banked_days.clamp(0.0, 2.0) } else { 0.0 };
+        for (_, p) in &mut self.history {
+            *p = p.sanitized();
+        }
+        self
+    }
+}
+
+impl WorkoutProgress {
+    pub fn sanitized(self) -> Self {
+        let fix = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        Self { muscle: fix(self.muscle), fat: fix(self.fat), overweight: fix(self.overweight) }
+    }
+}
+
 /// OBody real-time NPC body-switcher & optional world auto-distribution configuration
 /// (`mods/body_studio/obody.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3920,6 +4192,126 @@ impl BodyStore {
         write_json_atomic(&self.obody_config_path(), cfg)
     }
 
+    pub fn physics_path(&self) -> PathBuf {
+        self.root.join("physics.json")
+    }
+
+    pub fn load_physics(&self) -> BodyPhysicsConfig {
+        fs::read_to_string(self.physics_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<BodyPhysicsConfig>(&s).ok())
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    pub fn save_physics(&self, cfg: &BodyPhysicsConfig) -> Result<(), String> {
+        fs::create_dir_all(&self.root).map_err(|e| format!("mkdir: {e}"))?;
+        write_json_atomic(&self.physics_path(), cfg)
+    }
+
+    /// Reads a settings file that another program may be writing: `None` while it does not parse.
+    fn read_whole<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Option<T> {
+        match fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str(&s).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(T::default()),
+            Err(_) => None,
+        }
+    }
+
+    pub fn reload_assignments(&self) -> Option<CharacterAssignments> {
+        Self::read_whole(&self.assignments_path())
+    }
+
+    pub fn reload_physics(&self) -> Option<BodyPhysicsConfig> {
+        Self::read_whole::<BodyPhysicsConfig>(&self.physics_path()).map(BodyPhysicsConfig::sanitized)
+    }
+
+    pub fn reload_workout(&self, slot: CharacterSlot) -> Option<WorkoutConfig> {
+        Self::read_whole::<WorkoutConfig>(&self.workout_path(slot)).map(WorkoutConfig::sanitized)
+    }
+
+    /// Creates the settings files that are missing, so the phone's settings app has something to open.
+    pub fn write_missing_settings(&self) -> Result<(), String> {
+        if !self.physics_path().exists() {
+            self.save_physics(&BodyPhysicsConfig::default())?;
+        }
+        if !self.underwear_path().exists() {
+            self.save_underwear(&UnderwearConfig::default())?;
+        }
+        for slot in [CharacterSlot::Lucia, CharacterSlot::Jason] {
+            if !self.workout_path(slot).exists() {
+                self.save_workout(slot, &WorkoutConfig::default())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The presets a lead can wear, for programs that can read a file but not list a folder.
+    pub fn preset_list_path(&self, slot: CharacterSlot) -> PathBuf {
+        self.root.join(if slot.is_male() { "preset_list_jason.json" } else { "preset_list.json" })
+    }
+
+    /// Written only when it changed.
+    pub fn save_preset_list(&self, slot: CharacterSlot, presets: &BTreeMap<String, BodyPreset>) -> Result<(), String> {
+        let list: Vec<PresetListEntry> = presets
+            .iter()
+            .filter(|(_, p)| p.is_compatible_with(slot))
+            .map(|(slug, p)| PresetListEntry { slug: slug.clone(), name: p.name.clone() })
+            .collect();
+        if Self::read_whole::<Vec<PresetListEntry>>(&self.preset_list_path(slot)).is_some_and(|old| old == list && !list.is_empty()) {
+            return Ok(());
+        }
+        write_json_atomic(&self.preset_list_path(slot), &list)
+    }
+
+    pub fn underwear_path(&self) -> PathBuf {
+        self.root.join("underwear.json")
+    }
+
+    /// `None` while the file is missing, or another program is still writing it.
+    pub fn load_underwear(&self) -> Option<UnderwearConfig> {
+        Self::read_whole(&self.underwear_path())
+    }
+
+    pub fn save_underwear(&self, cfg: &UnderwearConfig) -> Result<(), String> {
+        write_json_atomic(&self.underwear_path(), cfg)
+    }
+
+    pub fn workout_path(&self, slot: CharacterSlot) -> PathBuf {
+        self.root.join(if slot.is_male() { "workout_jason.json" } else { "workout.json" })
+    }
+
+    pub fn load_workout(&self, slot: CharacterSlot) -> WorkoutConfig {
+        fs::read_to_string(self.workout_path(slot))
+            .ok()
+            .and_then(|s| serde_json::from_str::<WorkoutConfig>(&s).ok())
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    pub fn save_workout(&self, slot: CharacterSlot, cfg: &WorkoutConfig) -> Result<(), String> {
+        fs::create_dir_all(&self.root).map_err(|e| format!("mkdir: {e}"))?;
+        write_json_atomic(&self.workout_path(slot), cfg)
+    }
+
+    /// Written while playing, so it is left out of [`Self::fingerprint`].
+    pub fn workout_progress_path(&self, slot: CharacterSlot) -> PathBuf {
+        self.root.join(if slot.is_male() { "workout_progress_jason.json" } else { "workout_progress.json" })
+    }
+
+    pub fn load_workout_progress(&self, slot: CharacterSlot) -> WorkoutSave {
+        fs::read_to_string(self.workout_progress_path(slot))
+            .ok()
+            .and_then(|s| serde_json::from_str::<WorkoutSave>(&s).ok())
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    pub fn save_workout_progress(&self, slot: CharacterSlot, p: &WorkoutSave) -> Result<(), String> {
+        fs::create_dir_all(&self.root).map_err(|e| format!("mkdir: {e}"))?;
+        write_json_atomic(&self.workout_progress_path(slot), p)
+    }
+
     pub fn load_garment_refit(&self) -> GarmentRefitConfig {
         fs::read_to_string(self.garment_refit_path())
             .ok()
@@ -3987,55 +4379,212 @@ impl BodyStore {
         Ok(())
     }
 
-    pub fn list_preset_slugs(&self) -> Vec<String> {
-        let Ok(rd) = fs::read_dir(self.presets_dir()) else {
-            return Vec::new();
-        };
-        let mut slugs: Vec<String> = rd
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
-                    p.file_stem().map(|s| s.to_string_lossy().into_owned())
-                } else {
-                    None
+    /// The files of the presets folder and its subfolders with one of these extensions: each folder before its
+    /// subfolders, sorted by name.
+    fn preset_files(&self, extensions: &[&str]) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut folders = std::collections::VecDeque::from([(self.presets_dir(), 0)]);
+        while let Some((folder, depth)) = folders.pop_front() {
+            let Ok(rd) = fs::read_dir(&folder) else { continue };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                let Ok(kind) = e.file_type() else { continue };
+                let path = e.path();
+                if kind.is_dir() && depth < 3 {
+                    folders.push_back((path, depth + 1));
+                } else if kind.is_file()
+                    && path.extension().is_some_and(|x| extensions.iter().any(|w| x.eq_ignore_ascii_case(w)))
+                {
+                    files.push(path);
                 }
-            })
-            .collect();
-        slugs.sort();
-        slugs
+            }
+        }
+        files
+    }
+
+    /// Every preset with its file. Of two files with the same name, the one nearest the presets folder counts.
+    fn preset_index(&self) -> BTreeMap<String, PathBuf> {
+        let mut index = BTreeMap::new();
+        for path in self.preset_files(&["json"]) {
+            if let Some(slug) = path.file_stem() {
+                index.entry(slug.to_string_lossy().into_owned()).or_insert(path);
+            }
+        }
+        index
+    }
+
+    /// The subfolder a preset is saved in.
+    fn gender_folder(gender: BodyGender) -> &'static str {
+        match gender {
+            BodyGender::Male => "male",
+            _ => "female",
+        }
+    }
+
+    /// Moves presets that lie directly in the presets folder into `female` or `male`. Files in any subfolder stay
+    /// where they are, and nothing is ever overwritten. Returns how many files were moved.
+    pub fn sort_presets(&self) -> usize {
+        let root = self.presets_dir();
+        let mut moved = 0;
+        for path in self.preset_files(&["json", "xml"]) {
+            if path.parent() != Some(root.as_path()) {
+                continue;
+            }
+            let (Ok(bytes), Some(name)) = (fs::read(&path), path.file_name()) else { continue };
+            let text = cbbe_import::decode_text_bytes(&bytes);
+            let gender = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
+                serde_json::from_str::<BodyPreset>(&text).ok().map(|p| {
+                    if p.is_compatible_with_gender(true) && !p.is_compatible_with_gender(false) {
+                        BodyGender::Male
+                    } else {
+                        BodyGender::Female
+                    }
+                })
+            } else {
+                // A file that is still being copied has no end yet.
+                text.contains("</SliderPresets>")
+                    .then(|| cbbe_import::import_xml_str(&text, cbbe_import::WeightTarget::Big100).ok())
+                    .flatten()
+                    .and_then(|list| list.first().map(|i| i.preset.gender))
+            };
+            let Some(gender) = gender else { continue };
+            let folder = root.join(Self::gender_folder(gender));
+            let target = folder.join(name);
+            if fs::create_dir_all(&folder).is_ok() && !target.exists() && fs::rename(&path, &target).is_ok() {
+                moved += 1;
+            }
+        }
+        moved
+    }
+
+    pub fn list_preset_slugs(&self) -> Vec<String> {
+        self.preset_index().into_keys().collect()
     }
 
     pub fn load_all_presets(&self) -> BTreeMap<String, BodyPreset> {
         let mut map = BTreeMap::new();
-        for slug in self.list_preset_slugs() {
-            if let Ok(p) = self.load_preset(&slug) {
+        for (slug, path) in self.preset_index() {
+            if let Ok(p) = Self::read_preset(&path) {
                 map.insert(slug, p);
             }
         }
         map
     }
 
-    pub fn preset_path(&self, slug: &str) -> PathBuf {
-        self.presets_dir().join(format!("{}.json", slugify(slug)))
+    /// The file of an existing preset, in whichever subfolder it is.
+    pub fn preset_path(&self, slug: &str) -> Option<PathBuf> {
+        let mut index = self.preset_index();
+        index.remove(slug).or_else(|| index.remove(&slugify(slug)))
     }
 
-    pub fn load_preset(&self, slug: &str) -> Result<BodyPreset, String> {
-        let path = self.preset_path(slug);
-        let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    fn read_preset(path: &Path) -> Result<BodyPreset, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
     }
 
+    /// Which BodySlide files in the presets folder were already converted.
+    pub fn imported_xml_path(&self) -> PathBuf {
+        self.root.join("imported_xml.json")
+    }
+
+    /// Converts BodySlide `.xml` files dropped into the presets folder into presets, each file once,
+    /// so a converted preset can be edited or deleted. Existing presets are never overwritten.
+    /// Returns the names of the added presets and the files that could not be used.
+    pub fn import_dropped_xml(&self) -> (Vec<String>, Vec<String>) {
+        let (mut added, mut errors) = (Vec::new(), Vec::new());
+        let files = self.preset_files(&["xml"]);
+        if files.is_empty() {
+            return (added, errors);
+        }
+        let Some(mut done) = Self::read_whole::<BTreeMap<String, u64>>(&self.imported_xml_path()) else {
+            errors.push("imported_xml.json can't be read".into());
+            return (added, errors);
+        };
+        let before = done.clone();
+        for path in files {
+            let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    errors.push(format!("{file}: {e}"));
+                    continue;
+                }
+            };
+            let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            if done.get(&file) == Some(&hash) {
+                continue;
+            }
+            let text = cbbe_import::decode_text_bytes(&bytes);
+            // Still being copied, or not a BodySlide file.
+            if !text.contains("</SliderPresets>") {
+                errors.push(format!("{file}: not a complete BodySlide preset file"));
+                continue;
+            }
+            let list = match cbbe_import::import_xml_str(&text, cbbe_import::WeightTarget::Big100) {
+                Ok(l) => l,
+                Err(e) => {
+                    errors.push(format!("{file}: {e}"));
+                    continue;
+                }
+            };
+            let mut saved = true;
+            for item in list {
+                match self.add_preset(&item.slug, item.preset) {
+                    Ok(Some(name)) => added.push(name),
+                    Ok(None) => {}
+                    Err(e) => {
+                        errors.push(format!("{file}: {e}"));
+                        saved = false;
+                    }
+                }
+            }
+            if saved {
+                done.insert(file, hash);
+            }
+        }
+        if done != before {
+            if let Err(e) = write_json_atomic(&self.imported_xml_path(), &done) {
+                errors.push(e);
+            }
+        }
+        (added, errors)
+    }
+
+    /// Saves a preset under a free name. `None` if the same preset is already there.
+    fn add_preset(&self, slug: &str, mut preset: BodyPreset) -> Result<Option<String>, String> {
+        let name = preset.name.clone();
+        let mut free = slugify(slug);
+        let mut n = 1u32;
+        while self.preset_path(&free).is_some() {
+            if self.load_preset(&free).is_ok_and(|p| p == preset) {
+                return Ok(None);
+            }
+            n += 1;
+            free = format!("{}_{n}", slugify(slug));
+            preset.name = format!("{name} ({n})");
+        }
+        self.save_preset(&free, &preset)?;
+        Ok(Some(preset.name))
+    }
+
+    pub fn load_preset(&self, slug: &str) -> Result<BodyPreset, String> {
+        Self::read_preset(&self.preset_path(slug).ok_or_else(|| format!("no preset {slug:?}"))?)
+    }
+
     pub fn save_preset(&self, slug: &str, preset: &BodyPreset) -> Result<PathBuf, String> {
-        fs::create_dir_all(self.presets_dir()).map_err(|e| format!("mkdir: {e}"))?;
-        let path = self.preset_path(slug);
+        let path = self.preset_path(slug).unwrap_or_else(|| {
+            self.presets_dir().join(Self::gender_folder(preset.gender)).join(format!("{}.json", slugify(slug)))
+        });
+        fs::create_dir_all(path.parent().unwrap_or(&self.root)).map_err(|e| format!("mkdir: {e}"))?;
         write_json_atomic(&path, preset)?;
         Ok(path)
     }
 
     pub fn delete_preset(&self, slug: &str) -> Result<(), String> {
-        let path = self.preset_path(slug);
-        if path.is_file() {
+        if let Some(path) = self.preset_path(slug) {
             fs::remove_file(&path).map_err(|e| format!("delete {}: {e}", path.display()))?;
         }
         Ok(())
@@ -4118,6 +4667,7 @@ impl BodyStore {
         };
         let mut hash_file = |p: &Path| {
             if let Ok(m) = fs::metadata(p) {
+                p.as_os_str().as_encoded_bytes().iter().for_each(|b| mix(u64::from(*b)));
                 mix(m.len());
                 if let Ok(t) = m.modified() {
                     if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
@@ -4131,14 +4681,12 @@ impl BodyStore {
         hash_file(&self.live_preview_path());
         hash_file(&self.garment_refit_path());
         hash_file(&self.obody_config_path());
-        if let Ok(rd) = fs::read_dir(self.presets_dir()) {
-            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
-                    hash_file(&p);
-                }
-            }
+        hash_file(&self.physics_path());
+        hash_file(&self.underwear_path());
+        hash_file(&self.workout_path(CharacterSlot::Lucia));
+        hash_file(&self.workout_path(CharacterSlot::Jason));
+        for p in self.preset_files(&["json", "xml"]) {
+            hash_file(&p);
         }
         if let Ok(rd) = fs::read_dir(self.face_presets_dir()) {
             let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
@@ -4199,6 +4747,203 @@ pub fn find_morph_channel(id: &str) -> Option<&'static NativeMorphChannel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_physics_settings_survive_a_restart_and_bad_files() {
+        let root = std::env::temp_dir().join(format!("vi-physics-{}", std::process::id()));
+        let store = BodyStore::new(root.clone());
+        assert_eq!(store.load_physics(), BodyPhysicsConfig::default());
+        let before = store.fingerprint();
+        let cfg = BodyPhysicsConfig { breast: 1.4, softness: 0.2, ..Default::default() };
+        store.save_physics(&cfg).unwrap();
+        assert_eq!(store.load_physics(), cfg);
+        assert_ne!(store.fingerprint(), before);
+        fs::write(store.physics_path(), r#"{"breast": 90, "butt_height_mm": -400}"#).unwrap();
+        let odd = store.load_physics();
+        assert_eq!((odd.breast, odd.butt_height_mm, odd.butt), (2.0, -25.0, 1.0));
+        fs::write(store.physics_path(), "not json").unwrap();
+        assert_eq!(store.load_physics(), BodyPhysicsConfig::default());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn workout_settings_and_progress_survive_a_restart_and_bad_files() {
+        let root = std::env::temp_dir().join(format!("vi-workout-{}", std::process::id()));
+        let store = BodyStore::new(root.clone());
+        assert_eq!(store.load_workout(CharacterSlot::Lucia), WorkoutConfig::default());
+        assert!(!store.load_workout(CharacterSlot::Lucia).enabled);
+        let before = store.fingerprint();
+        let cfg = WorkoutConfig { enabled: true, fat_preset: "soft".into(), default_breasts: 0.5, minutes: 12.0, ..Default::default() };
+        store.save_workout(CharacterSlot::Lucia, &cfg).unwrap();
+        assert_eq!(store.load_workout(CharacterSlot::Lucia), cfg);
+        let after = store.fingerprint();
+        assert_ne!(after, before);
+        let p = WorkoutSave {
+            now: WorkoutProgress { muscle: 0.4, fat: 0.1, overweight: 0.0 },
+            clock: 1_700_000_000,
+            banked_days: 0.5,
+            history: vec![(1_699_000_000, WorkoutProgress { muscle: 0.2, ..Default::default() })],
+        };
+        store.save_workout_progress(CharacterSlot::Lucia, &p).unwrap();
+        assert_eq!(store.load_workout_progress(CharacterSlot::Lucia), p);
+        assert_eq!(store.fingerprint(), after, "progress must not reload the presets");
+        fs::write(store.workout_path(CharacterSlot::Lucia), r#"{"minutes": -5}"#).unwrap();
+        assert_eq!(store.load_workout(CharacterSlot::Lucia).minutes, 1.0);
+        fs::write(store.workout_progress_path(CharacterSlot::Lucia), r#"{"muscle": 9, "fat": -2}"#).unwrap();
+        let old = store.load_workout_progress(CharacterSlot::Lucia);
+        assert_eq!((old.now, old.clock), (WorkoutProgress { muscle: 1.0, ..Default::default() }, 0), "a file of an older build");
+        assert_eq!(store.load_workout_progress(CharacterSlot::Jason), WorkoutSave::default());
+        fs::write(store.workout_progress_path(CharacterSlot::Lucia), "not json").unwrap();
+        assert_eq!(store.load_workout_progress(CharacterSlot::Lucia), WorkoutSave::default());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn another_program_can_read_and_change_the_settings() {
+        let root = std::env::temp_dir().join(format!("vi-phone-{}", std::process::id()));
+        let store = BodyStore::new(root.clone());
+        store.write_missing_settings().unwrap();
+        assert!(store.physics_path().exists() && store.workout_path(CharacterSlot::Lucia).exists());
+        let cfg = WorkoutConfig { enabled: true, ..Default::default() };
+        store.save_workout(CharacterSlot::Lucia, &cfg).unwrap();
+        store.write_missing_settings().unwrap();
+        assert_eq!(store.reload_workout(CharacterSlot::Lucia), Some(cfg), "existing settings are kept");
+        for path in [store.workout_path(CharacterSlot::Lucia), store.physics_path(), store.assignments_path()] {
+            fs::write(path, r#"{"enabled": tr"#).unwrap();
+        }
+        assert_eq!((store.reload_workout(CharacterSlot::Lucia), store.reload_physics()), (None, None));
+        assert_eq!(store.reload_assignments(), None);
+        fs::remove_file(store.workout_path(CharacterSlot::Lucia)).unwrap();
+        assert_eq!(store.reload_workout(CharacterSlot::Lucia), Some(WorkoutConfig::default()));
+
+        let presets = BTreeMap::from([
+            ("a".to_owned(), BodyPreset::stock("Name A", BodyGender::Female)),
+            ("b".to_owned(), BodyPreset::stock("Jason B", BodyGender::Male)),
+        ]);
+        store.save_preset_list(CharacterSlot::Lucia, &presets).unwrap();
+        let text = fs::read_to_string(store.preset_list_path(CharacterSlot::Lucia)).unwrap();
+        let list: Vec<PresetListEntry> = serde_json::from_str(&text).unwrap();
+        assert_eq!(list, [PresetListEntry { slug: "a".into(), name: "Name A".into() }]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dropped_bodyslide_files_become_presets_once() {
+        let root = std::env::temp_dir().join(format!("vi_body_xml_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = BodyStore::new(root.clone());
+        fs::create_dir_all(store.presets_dir()).unwrap();
+        let xml = |v: u32| {
+            format!(
+                "\u{feff}<SliderPresets><Preset name=\"Drop Test\" set=\"CBBE Female\"><SetSlider name=\"Waist\" size=\"big\" value=\"{v}\"/></Preset></SliderPresets>"
+            )
+        };
+        let file = store.presets_dir().join("some file.XML");
+        let before = store.fingerprint();
+        fs::write(&file, &xml(50)[..60]).unwrap();
+        assert_ne!(store.fingerprint(), before, "a dropped file is noticed");
+        let (added, errors) = store.import_dropped_xml();
+        assert_eq!((added.len(), errors.len()), (0, 1), "a half copied file waits");
+
+        fs::write(&file, xml(50)).unwrap();
+        assert_eq!(store.import_dropped_xml(), (vec!["Drop Test".to_owned()], vec![]));
+        let p = store.load_preset("drop_test").unwrap();
+        assert_eq!(p.gender, BodyGender::Female, "female is not male");
+        assert!(!p.morphs.is_empty());
+        assert_eq!(store.import_dropped_xml(), (vec![], vec![]));
+
+        store.delete_preset("drop_test").unwrap();
+        assert_eq!(store.import_dropped_xml(), (vec![], vec![]), "a deleted preset stays deleted");
+
+        store.save_preset("drop_test", &p).unwrap();
+        fs::write(&file, xml(90)).unwrap();
+        assert_eq!(store.import_dropped_xml().0, ["Drop Test (2)"]);
+        assert_eq!(store.load_preset("drop_test").unwrap(), p, "never overwritten");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn presets_live_in_a_folder_for_each_gender() {
+        let root = std::env::temp_dir().join(format!("vi-folders-{}", std::process::id()));
+        let store = BodyStore::new(root.clone());
+        let dir = store.presets_dir();
+        fs::create_dir_all(dir.join("mine")).unwrap();
+        let text = |name: &str, g: BodyGender| serde_json::to_string(&BodyPreset::stock(name, g)).unwrap();
+        fs::write(dir.join("ann.json"), text("Ann", BodyGender::Female)).unwrap();
+        fs::write(dir.join("bob.json"), text("Bob", BodyGender::Male)).unwrap();
+        fs::write(dir.join("mine/cat.json"), text("Cat", BodyGender::Female)).unwrap();
+        fs::write(dir.join("broken.json"), "{").unwrap();
+        fs::write(dir.join("dan.xml"), "<SliderPresets><Preset name=\"Dan\" set=\"HIMBO\"><SetSlider name=\"Arms\" size=\"big\" value=\"50\"/></Preset></SliderPresets>").unwrap();
+        let flat = store.load_all_presets();
+        let before = store.fingerprint();
+        assert_eq!(store.sort_presets(), 3);
+        assert_ne!(store.fingerprint(), before);
+        assert_eq!(store.load_all_presets(), flat, "the same presets under the same names");
+        for f in ["female/ann.json", "male/bob.json", "male/dan.xml", "mine/cat.json", "broken.json"] {
+            assert!(dir.join(f).is_file(), "{f}");
+        }
+        assert_eq!(store.sort_presets(), 0);
+
+        fs::write(dir.join("ann.json"), text("Other Ann", BodyGender::Female)).unwrap();
+        assert_eq!(store.sort_presets(), 0, "never overwrites");
+        assert_eq!(store.load_preset("ann").unwrap().name, "Other Ann");
+        fs::remove_file(dir.join("ann.json")).unwrap();
+        assert_eq!(store.load_preset("ann").unwrap().name, "Ann");
+
+        store.save_preset("cat", &BodyPreset::stock("New Cat", BodyGender::Female)).unwrap();
+        assert!(fs::read_to_string(dir.join("mine/cat.json")).unwrap().contains("New Cat"), "saved where it was");
+        store.save_preset("eve", &BodyPreset::stock("Eve", BodyGender::Female)).unwrap();
+        assert!(dir.join("female/eve.json").is_file());
+        store.delete_preset("bob").unwrap();
+        assert!(!dir.join("male/bob.json").exists());
+        assert!(store.import_dropped_xml().0.contains(&"Dan".to_owned()), "files in subfolders are converted too");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn body_blend_reaches_each_preset_and_stays_between_them() {
+        let mut base = BodyPreset::stock("Base", BodyGender::Female);
+        base.set_morph("gcweightbelly", -0.2);
+        base.details.cellulite = 0.3;
+        base.lips.fullness = 0.4;
+        let mut strong = BodyPreset::stock("Strong", BodyGender::Female);
+        strong.set_morph("gcmusclebelly", 0.8);
+        strong.normal_tier = NormalTier::Athletic;
+        strong.bones.thigh_bone_scale = 1.2;
+        let mut soft = BodyPreset::stock("Soft", BodyGender::Female);
+        soft.set_morph("gcweightbelly", 1.0);
+
+        let blend = |m: f32, f: f32| {
+            let mut b = base.clone();
+            b.blend_body_towards(&[(&strong, m), (&soft, f)]);
+            b
+        };
+        assert_eq!(blend(0.0, 0.0), base);
+        let full = blend(1.0, 0.0);
+        assert_eq!((&full.morphs, full.bones, full.normal_tier), (&strong.morphs, strong.bones, strong.normal_tier));
+        assert_eq!((full.details, full.lips, full.name), (base.details, base.lips, base.name.clone()));
+        assert_eq!(blend(0.0, 1.0).morphs, soft.morphs);
+
+        let part = blend(0.25, 0.0);
+        assert_eq!(part.get_morph("gcmusclebelly"), 0.2);
+        assert_eq!(part.get_morph("gcweightbelly"), -0.15);
+        assert!((part.bones.thigh_bone_scale - 1.05).abs() < 1e-5);
+        assert_eq!(part.normal_tier, NormalTier::Auto);
+        assert_eq!(blend(0.6, 0.0).normal_tier, NormalTier::Athletic);
+
+        // A capped preset shows at most the normal limit by itself, so it must not bring more into an uncapped mix.
+        let mut over = base.clone();
+        over.set_morph("gcweightbelly", 9.0);
+        let mut wide = strong.clone();
+        wide.uncapped = true;
+        over.blend_body_towards(&[(&wide, 0.5)]);
+        let limit = find_morph_channel("gcweightbelly").unwrap().std_max;
+        assert!((over.get_morph("gcweightbelly") - limit * 0.5).abs() < 2e-3);
+
+        let both = blend(1.0, 1.0);
+        assert_eq!(both.get_morph("gcmusclebelly"), 0.4);
+        assert_eq!(both.get_morph("gcweightbelly"), 0.5);
+    }
 
     #[test]
     fn unique_channel_ids_and_hashes() {
@@ -4752,5 +5497,47 @@ mod tests {
         for st in TanlinesStyle::ALL {
             assert!(!st.label_for_gender(true).to_ascii_lowercase().contains("bikini"));
         }
+    }
+
+    #[test]
+    fn a_preset_that_only_shapes_the_face_is_not_stock() {
+        let mut p = BodyPreset::stock("Face Only", BodyGender::Female);
+        assert!(p.is_vanilla_passthrough() && !p.has_any_face_data());
+        face_shape::set_value(&mut p.face_shape, face_shape::control("jaw_wm").unwrap(), 0.004);
+        assert!(!p.is_vanilla_passthrough() && p.has_any_face_data());
+        assert!(p.is_body_vanilla_passthrough());
+
+        let face = FacePreset::from_draft("Face", CharacterSlot::Lucia, &p, BTreeMap::new());
+        assert!(!face.is_neutral());
+        let mut other = BodyPreset::stock("Other", BodyGender::Female);
+        other.set_morph("gcbutt", 0.5);
+        other.apply_face_from(&face);
+        assert_eq!(other.face_shape, p.face_shape);
+
+        // A body preset, or the workout blend, never touches the face.
+        other.apply_body_only_from(&BodyPreset::stock("Stock", BodyGender::Female));
+        assert_eq!(other.face_shape, p.face_shape);
+        let mut end = BodyPreset::stock("End", BodyGender::Female);
+        face_shape::set_value(&mut end.face_shape, face_shape::control("jaw_wm").unwrap(), -0.004);
+        other.blend_body_towards(&[(&end, 1.0)]);
+        assert_eq!(other.face_shape, p.face_shape);
+        other.clear_face_to_stock();
+        assert!(other.is_vanilla_passthrough());
+    }
+
+    #[test]
+    fn presets_from_before_the_face_shape_still_load() {
+        let mut old = BodyPreset::stock("Old", BodyGender::Female);
+        old.set_morph("gcbutt", 0.5);
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("face_shape"));
+        assert_eq!(serde_json::from_str::<BodyPreset>(&text).unwrap(), old);
+        let face = serde_json::to_string(&FacePreset::stock("Old Face", BodyGender::Female)).unwrap();
+        assert!(!face.contains("face_shape"));
+        assert!(serde_json::from_str::<FacePreset>(&face).unwrap().face_shape.is_empty());
+
+        face_shape::set_value(&mut old.face_shape, face_shape::control("eye_s").unwrap(), 0.05);
+        let text = serde_json::to_string(&old).unwrap();
+        assert_eq!(serde_json::from_str::<BodyPreset>(&text).unwrap(), old);
     }
 }

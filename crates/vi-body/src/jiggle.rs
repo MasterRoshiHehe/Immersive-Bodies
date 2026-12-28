@@ -1,0 +1,757 @@
+//! Body physics: Lucia's breast and butt bones follow her body on damped springs, and clothes follow the swing.
+//!
+//! Ported from **Modmee Character Editor** (github.com/Modmee/modmee-character-editor, `source/src/jiggle.inc` and
+//! `fit.inc`, GPL-3.0). The spring, its constants, the 5 cm limit, the bones and the garment weights are Modmee's.
+//! What differs here: it runs behind VICBBE's own pose hook, on the finished object transforms, so the game's
+//! `crSkeleton::Update` is not called again; slots are looked up on every pose instead of being remembered; and a
+//! garment bone that hangs from a moving bone only gets the part of the swing it does not inherit.
+//!
+//! Each time the game poses the skeleton, the place the animation gives a bone is the spring's target. The bone lags
+//! behind it and swings back. The offset goes on top of the game's own value (and of the bone sliders), so animation,
+//! presets and the skate mod's pose keep working. Only the character you play, an adult, is ever bound.
+
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use body_core::BodyPhysicsConfig;
+
+use crate::bones::{Quat, compose_slot, get_bone_parent, joaat32};
+use crate::rva::{Vec3, bone_index_from_tag, is_valid_ptr, rd};
+
+/// Metres a bone may leave its place.
+const MAX_OFF: f32 = 0.05;
+/// Further than this from its target and the spring starts from rest (teleport, cut).
+const RESET_DIST: f32 = 0.3;
+/// A pause or a loading screen: start from rest.
+const STALE_S: f64 = 0.25;
+/// A second pass inside one frame: the same offset goes on again, no time passes.
+const SAME_FRAME_S: f64 = 0.002;
+const MAX_STEP_S: f64 = 1.0 / 30.0;
+const STEPS_PER_S: f64 = 240.0;
+const MAX_BONES: i32 = 4096;
+/// The played character and her stand-in in the wardrobe.
+const MAX_SETS: usize = 2;
+const PROOF_AFTER_S: f64 = 10.0;
+
+/// Left breast, right breast, left butt, right butt.
+const SPRING_TAGS: [u32; 4] = [
+    joaat32("SEC_L_Full_Breast"),
+    joaat32("SEC_R_Full_Breast"),
+    joaat32("BM_L_Butt"),
+    joaat32("BM_R_Butt"),
+];
+
+/// Garment bones, the spring they lie over and their share of its swing (Modmee's `cf_follow`).
+const FOLLOWERS: [(u32, usize, f32); 36] = [
+    (joaat32("GM_BRA_L_Strap01_C"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast01_C"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast02_C"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast02_I"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast02_O"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast03_C"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast03_I"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast03_O"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast04_C"), 0, 1.0),
+    (joaat32("GM_BRA_L_Breast04_I"), 0, 1.0),
+    (joaat32("GM_BRA_R_Strap01_C"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast01_C"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast02_C"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast02_I"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast02_O"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast03_C"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast03_I"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast03_O"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast04_C"), 1, 1.0),
+    (joaat32("GM_BRA_R_Breast04_I"), 1, 1.0),
+    (joaat32("GM_U01_C_Spine4_LF"), 0, 0.6),
+    (joaat32("GM_U01_C_Spine5_LF"), 0, 0.6),
+    (joaat32("GM_U01_C_Spine4_RF"), 1, 0.6),
+    (joaat32("GM_U01_C_Spine5_RF"), 1, 0.6),
+    (joaat32("GM_L01_L_ThighButt_CB"), 2, 1.0),
+    (joaat32("GM_U01_L_ThighButt_CB"), 2, 1.0),
+    (joaat32("GM_L01_C_Pelvis_LB"), 2, 0.6),
+    (joaat32("GM_U01_C_Pelvis_LB"), 2, 0.6),
+    (joaat32("GM_L01_L_Thigh01_CB"), 2, 0.6),
+    (joaat32("GM_U01_L_Thigh01_CB"), 2, 0.6),
+    (joaat32("GM_L01_R_ThighButt_CB"), 3, 1.0),
+    (joaat32("GM_U01_R_ThighButt_CB"), 3, 1.0),
+    (joaat32("GM_L01_C_Pelvis_RB"), 3, 0.6),
+    (joaat32("GM_U01_C_Pelvis_RB"), 3, 0.6),
+    (joaat32("GM_L01_R_Thigh01_CB"), 3, 0.6),
+    (joaat32("GM_U01_R_Thigh01_CB"), 3, 0.6),
+];
+
+/// Breast, butt, softness, settling, butt height in mm (`f32` bits). Read on the posing thread without a lock.
+static CONFIG: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+/// Fast way out for the thousands of other skeletons posed each second.
+static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
+static SETS: [Mutex<Option<Set>>; MAX_SETS] = [const { Mutex::new(None) }; MAX_SETS];
+/// Pose passes and largest swing written (1/100 mm) since the last bind, for one line of proof in the log.
+static HITS: AtomicU32 = AtomicU32::new(0);
+static PEAK: AtomicU32 = AtomicU32::new(0);
+
+pub fn config() -> BodyPhysicsConfig {
+    let v = |i: usize| f32::from_bits(CONFIG[i].load(Ordering::Relaxed));
+    BodyPhysicsConfig {
+        breast: v(0),
+        butt: v(1),
+        softness: v(2),
+        settling: v(3),
+        butt_height_mm: v(4),
+        ..BodyPhysicsConfig::default()
+    }
+}
+
+pub fn set_config(cfg: BodyPhysicsConfig) {
+    let c = cfg.sanitized();
+    for (cell, v) in CONFIG.iter().zip([c.breast, c.butt, c.softness, c.settling, c.butt_height_mm]) {
+        cell.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// What a set was resolved against. The wardrobe can rebuild a skeleton in place; then nothing here fits any more.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Layout {
+    pub(crate) total: i32,
+    part0_count: i32,
+    part0_parents: usize,
+    extra_parents: usize,
+}
+
+impl Layout {
+    pub(crate) unsafe fn read(skel: usize) -> Option<Self> {
+        let sd0 = unsafe { rd::<usize>(skel + 0x18) }?;
+        let layout = Self {
+            total: unsafe { rd::<i32>(skel + 0x1D4) }?,
+            part0_count: unsafe { rd::<i32>(skel + 0x1D0) }?,
+            part0_parents: unsafe { rd::<usize>(sd0 + 0x40) }?,
+            extra_parents: unsafe { rd::<usize>(skel + 0x198) }?,
+        };
+        (layout.total > 0 && layout.total <= MAX_BONES).then_some(layout)
+    }
+
+    pub(crate) unsafe fn parent(&self, bone: i32) -> i32 {
+        let p = unsafe { get_bone_parent(bone, self.part0_count, self.part0_parents, self.extra_parents) };
+        // Parents come before their children. Anything else is not a skeleton we understand.
+        if p >= 0 && p < bone { p } else { -1 }
+    }
+}
+
+/// The translation of one bone: what the game last wrote, and what we last put on top of it.
+/// If the game did not write an axis since, that axis still holds our value and its base stays (no drift).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Base {
+    seen: bool,
+    pub(crate) base: [f32; 3],
+    last: [f32; 3],
+}
+
+impl Base {
+    pub(crate) fn take(&mut self, now: [f32; 3]) -> bool {
+        if !now.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        for i in 0..3 {
+            if !self.seen || now[i] != self.last[i] {
+                self.base[i] = now[i];
+            }
+        }
+        true
+    }
+
+    pub(crate) fn put(&mut self, add: Vec3) -> [f32; 3] {
+        self.last = [self.base[0] + add.x, self.base[1] + add.y, self.base[2] + add.z];
+        self.seen = true;
+        self.last
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Spring {
+    bone: i32,
+    parent: i32,
+    local: Base,
+    x: Vec3,
+    v: Vec3,
+    moving: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Follower {
+    bone: i32,
+    parent: i32,
+    spring: usize,
+    weight: f32,
+    local: Base,
+}
+
+struct Set {
+    layout: Layout,
+    springs: [Option<Spring>; 4],
+    followers: Vec<Follower>,
+    /// Every bone we move and everything that hangs from one, parents first: `(bone, parent)`.
+    chain: Vec<(i32, i32)>,
+    last_s: f64,
+    bound_s: f64,
+    proven: bool,
+}
+
+/// Damped spring towards `target` for `dt` seconds (semi-implicit Euler, 240 steps a second).
+fn swing(s: &mut Spring, target: Vec3, k: f32, c: f32, dt: f64) {
+    if dt <= 0.0 {
+        return;
+    }
+    let steps = (dt * STEPS_PER_S).ceil().max(1.0);
+    let h = (dt / steps) as f32;
+    for _ in 0..steps as u32 {
+        let a = s.x.sub(target).scale(-k).sub(s.v.scale(c));
+        s.v = s.v.add(a.scale(h));
+        s.x = s.x.add(s.v.scale(h));
+    }
+}
+
+fn finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// An offset in the skeleton's own space, in the space of a bone whose parent has this object transform.
+pub(crate) fn into_parent(off: Vec3, q: Quat, scale: [f32; 3]) -> Vec3 {
+    let r = q.conj().rotate_vec(off);
+    let div = |v: f32, s: f32| if s.abs() > 1e-3 { v / s } else { 0.0 };
+    Vec3::new(div(r.x, scale[0]), div(r.y, scale[1]), div(r.z, scale[2]))
+}
+
+/// The buffers of one skeleton as they are during this pose.
+pub(crate) struct Pose {
+    pub(crate) buf: usize,
+    pub(crate) obj: usize,
+    remap: usize,
+    slots: i32,
+}
+
+impl Pose {
+    pub(crate) unsafe fn read(skel: usize) -> Option<Self> {
+        let buf = unsafe { rd::<usize>(skel) }.filter(|&p| is_valid_ptr(p))?;
+        let slots = unsafe { rd::<i32>(skel + 0x1D8) }.filter(|&n| n > 0 && n <= MAX_BONES)?;
+        let n = slots as usize;
+        Some(Self { buf, obj: buf + (n + 1) * 0x30, remap: buf + n * 0x60 + 0x30, slots })
+    }
+
+    pub(crate) unsafe fn slot(&self, bone: i32) -> Option<usize> {
+        if bone < 0 {
+            return None;
+        }
+        let s = unsafe { rd::<i16>(self.remap + bone as usize * 2) }?;
+        (s >= 0 && i32::from(s) < self.slots).then_some(s as usize)
+    }
+
+    /// Rotation, place and scale of a slot in the skeleton's own space.
+    pub(crate) unsafe fn object(&self, slot: usize) -> Option<(Quat, Vec3, [f32; 3])> {
+        let p = self.obj + slot * 0x30;
+        let q = Quat::from_arr(unsafe { rd::<[f32; 4]>(p) }?);
+        let t = unsafe { rd::<[f32; 3]>(p + 0x10) }?;
+        let s = unsafe { rd::<[f32; 3]>(p + 0x20) }?;
+        Some((q, Vec3::new(t[0], t[1], t[2]), s))
+    }
+
+    pub(crate) unsafe fn local_t(&self, slot: usize) -> Option<[f32; 3]> {
+        unsafe { rd::<[f32; 3]>(self.buf + slot * 0x30 + 0x10) }
+    }
+
+    pub(crate) unsafe fn set_local_t(&self, slot: usize, t: [f32; 3]) {
+        unsafe { ((self.buf + slot * 0x30 + 0x10) as *mut [f32; 3]).write_unaligned(t) };
+    }
+}
+
+impl Set {
+    /// Looks the bones up. `None` while the body has no springs to offer (still streaming in, or another body).
+    unsafe fn resolve(skel: usize, index_of: impl Fn(u32) -> Option<i32>) -> Option<Self> {
+        let layout = unsafe { Layout::read(skel) }?;
+        let known = |tag: u32| {
+            let bone = index_of(tag).filter(|&b| b >= 0 && b < layout.total)?;
+            let parent = unsafe { layout.parent(bone) };
+            (parent >= 0).then_some((bone, parent))
+        };
+        let springs = SPRING_TAGS.map(|tag| {
+            known(tag).map(|(bone, parent)| Spring {
+                bone,
+                parent,
+                local: Base::default(),
+                x: Vec3::ZERO,
+                v: Vec3::ZERO,
+                moving: false,
+            })
+        });
+        if springs.iter().all(Option::is_none) {
+            return None;
+        }
+
+        let mut followers: Vec<Follower> = FOLLOWERS
+            .iter()
+            .filter(|&&(_, spring, _)| springs[spring].is_some())
+            .filter_map(|&(tag, spring, weight)| {
+                let (bone, parent) = known(tag)?;
+                Some(Follower { bone, parent, spring, weight, local: Base::default() })
+            })
+            .collect();
+        followers.sort_by_key(|f| f.bone);
+        // A garment bone below a moving bone already swings with it: only the rest of its share is added.
+        let mut share: Vec<(i32, usize, f32)> =
+            springs.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (s.bone, i, 1.0))).collect();
+        followers.retain_mut(|f| {
+            let mut up = f.parent;
+            let mut inherited = 0.0;
+            while up >= 0 {
+                if let Some(&(_, _, w)) = share.iter().find(|&&(b, s, _)| b == up && s == f.spring) {
+                    inherited = w;
+                    break;
+                }
+                up = unsafe { layout.parent(up) };
+            }
+            let total = f.weight.max(inherited);
+            share.push((f.bone, f.spring, total));
+            f.weight = total - inherited;
+            f.weight > 0.0
+        });
+
+        let mut moved = vec![false; layout.total as usize];
+        for b in springs.iter().flatten().map(|s| s.bone).chain(followers.iter().map(|f| f.bone)) {
+            moved[b as usize] = true;
+        }
+        let mut chain = Vec::new();
+        for bone in 0..layout.total {
+            let parent = unsafe { layout.parent(bone) };
+            if parent >= 0 && (moved[bone as usize] || moved[parent as usize]) {
+                moved[bone as usize] = true;
+                chain.push((bone, parent));
+            }
+        }
+        Some(Self { layout, springs, followers, chain, last_s: f64::NEG_INFINITY, bound_s: 0.0, proven: false })
+    }
+
+    fn found(&self) -> (usize, usize) {
+        (self.springs.iter().flatten().count(), self.followers.len())
+    }
+
+    /// One pose of this skeleton, after the game (and the bone sliders) finished it. Returns the largest swing.
+    unsafe fn pose(&mut self, skel: usize, now_s: f64, cfg: &BodyPhysicsConfig) -> Option<f32> {
+        if unsafe { Layout::read(skel) } != Some(self.layout) {
+            return None;
+        }
+        let pose = unsafe { Pose::read(skel) }?;
+
+        let since = now_s - self.last_s;
+        let fresh = since <= 0.0 || since > STALE_S;
+        let again = !fresh && since < SAME_FRAME_S;
+        if !again {
+            self.last_s = now_s;
+        }
+        let dt = if again { 0.0 } else { since.clamp(0.0, MAX_STEP_S) };
+
+        // Soft: slower swing. Settling 0 stops at once, 1 swings on.
+        let hz = 6.0 - 3.5 * cfg.softness;
+        let zeta = 0.45 - 0.37 * cfg.settling;
+        let w = std::f32::consts::TAU * hz;
+        let (k, c) = (w * w, 2.0 * zeta * w);
+        // Never raise just one side.
+        let both_butt = self.springs[2].is_some() && self.springs[3].is_some();
+        let rear = if both_butt { cfg.butt_height_mm * 0.001 } else { 0.0 };
+
+        let mut out = [Vec3::ZERO; 4];
+        let mut largest = 0.0f32;
+        for (i, spring) in self.springs.iter_mut().enumerate() {
+            let Some(s) = spring else { continue };
+            let (Some(slot), Some(pslot)) = (unsafe { pose.slot(s.bone) }, unsafe { pose.slot(s.parent) }) else {
+                continue;
+            };
+            let (Some((pq, pt, ps)), Some(now)) = (unsafe { pose.object(pslot) }, unsafe { pose.local_t(slot) }) else {
+                continue;
+            };
+            if !s.local.take(now) {
+                continue;
+            }
+            let b = s.local.base;
+            let target = pt.add(pq.rotate_vec(Vec3::new(b[0] * ps[0], b[1] * ps[1], b[2] * ps[2])));
+            if !finite(target) {
+                continue;
+            }
+            if fresh || !s.moving || s.x.sub(target).len() > RESET_DIST {
+                s.x = target;
+                s.v = Vec3::ZERO;
+                s.moving = true;
+            }
+            swing(s, target, k, c, dt);
+            let amount = if i < 2 { cfg.breast } else { cfg.butt };
+            let mut off = s.x.sub(target).scale(amount);
+            // After the spring: a resting offset never adds momentum.
+            if i >= 2 {
+                off.z += rear;
+            }
+            if !finite(off) {
+                s.moving = false;
+                off = Vec3::ZERO;
+            }
+            let len = off.len();
+            if len > MAX_OFF {
+                off = off.scale(MAX_OFF / len);
+            }
+            out[i] = off;
+            largest = largest.max(len.min(MAX_OFF));
+            unsafe { pose.set_local_t(slot, s.local.put(into_parent(off, pq, ps))) };
+        }
+        for f in &mut self.followers {
+            let (Some(slot), Some(pslot)) = (unsafe { pose.slot(f.bone) }, unsafe { pose.slot(f.parent) }) else {
+                continue;
+            };
+            let (Some((pq, _, ps)), Some(now)) = (unsafe { pose.object(pslot) }, unsafe { pose.local_t(slot) }) else {
+                continue;
+            };
+            if f.local.take(now) {
+                let add = into_parent(out[f.spring].scale(f.weight), pq, ps);
+                unsafe { pose.set_local_t(slot, f.local.put(add)) };
+            }
+        }
+        for &(bone, parent) in &self.chain {
+            if let (Some(slot), Some(pslot)) = (unsafe { pose.slot(bone) }, unsafe { pose.slot(parent) }) {
+                unsafe { compose_slot(pose.buf, pose.obj, slot, pslot) };
+            }
+        }
+        Some(largest)
+    }
+}
+
+fn now_s() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// Called by the pose hook on whatever thread posed this skeleton.
+pub fn on_pose(skel: usize) {
+    if skel == 0 {
+        return;
+    }
+    let Some(i) = SKELS.iter().position(|s| s.load(Ordering::Acquire) == skel) else { return };
+    let mut guard = SETS[i].lock().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = guard.as_mut() else { return };
+    if let Some(largest) = unsafe { set.pose(skel, now_s(), &config()) } {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        PEAK.fetch_max((largest * 100_000.0) as u32, Ordering::Relaxed);
+    }
+}
+
+/// Script thread, every scan: the skeletons to put on springs (the played character and her wardrobe stand-in).
+pub fn refresh(skels: &[usize]) {
+    refresh_with(skels, bone_index_from_tag);
+}
+
+fn refresh_with(skels: &[usize], index_of: impl Fn(usize, u32) -> Option<i32>) {
+    for cell in &SKELS {
+        let cur = cell.load(Ordering::Acquire);
+        if cur != 0 && !skels.contains(&cur) {
+            cell.store(0, Ordering::Release);
+        }
+    }
+    for &skel in skels {
+        if !is_valid_ptr(skel) {
+            continue;
+        }
+        let mine = SKELS.iter().position(|c| c.load(Ordering::Acquire) == skel);
+        let Some(i) = mine.or_else(|| SKELS.iter().position(|c| c.load(Ordering::Acquire) == 0)) else { return };
+        // Looked up outside the lock: the posing thread never waits for it. Bones of clothes can arrive late, so
+        // the look-up is repeated and a fuller result replaces the old one.
+        let Some(mut next) = (unsafe { Set::resolve(skel, |tag| index_of(skel, tag)) }) else { continue };
+        let now = now_s();
+        let mut guard = SETS[i].lock().unwrap_or_else(|e| e.into_inner());
+        if mine.is_some() {
+            if let Some(old) = guard.as_mut() {
+                if old.layout == next.layout && old.found() == next.found() {
+                    if !old.proven && now - old.bound_s > PROOF_AFTER_S {
+                        old.proven = true;
+                        drop(guard);
+                        tracing::info!(
+                            "vi_body [physics]: {} poses since the bones were found, largest swing {:.1} mm",
+                            HITS.load(Ordering::Relaxed),
+                            PEAK.load(Ordering::Relaxed) as f32 / 100.0
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+        let (springs, followers) = next.found();
+        next.bound_s = now;
+        *guard = Some(next);
+        drop(guard);
+        SKELS[i].store(skel, Ordering::Release);
+        HITS.store(0, Ordering::Relaxed);
+        PEAK.store(0, Ordering::Relaxed);
+        tracing::info!("vi_body [physics]: skel={skel:#x} {springs}/4 body bones on springs, {followers} clothing bones follow, {:?}", config());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DT: f64 = 1.0 / 60.0;
+    const ID: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    // root 0, chest 1, breasts 2 3, their child 4, butt 5 6, bra under the breast 7, shirt on the chest 8, arm 9
+    const PARENTS: [i16; 10] = [-1, 0, 1, 1, 2, 0, 0, 2, 1, 1];
+    const LOCAL: [[f32; 3]; 10] = [
+        [0.0, 0.0, 1.0], [0.0, 0.0, 0.4], [-0.1, 0.1, 0.0], [0.1, 0.1, 0.0], [0.0, 0.05, 0.0],
+        [-0.1, -0.1, -0.1], [0.1, -0.1, -0.1], [0.0, 0.06, 0.0], [-0.1, 0.15, 0.0], [0.3, 0.0, 0.1],
+    ];
+
+    fn index_of(tag: u32) -> Option<i32> {
+        let shirt = joaat32("GM_U01_C_Spine4_LF");
+        let bra = joaat32("GM_BRA_L_Breast01_C");
+        match tag {
+            t if t == SPRING_TAGS[0] => Some(2),
+            t if t == SPRING_TAGS[1] => Some(3),
+            t if t == SPRING_TAGS[2] => Some(5),
+            t if t == SPRING_TAGS[3] => Some(6),
+            t if t == bra => Some(7),
+            t if t == shirt => Some(8),
+            _ => None,
+        }
+    }
+
+    /// The memory of one skeleton, laid out like the game's.
+    struct Fake {
+        skel: Vec<usize>,
+        buf: Vec<f32>,
+        _parents: Vec<i16>,
+        _sd0: Vec<usize>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            let n = PARENTS.len();
+            let parents = PARENTS.to_vec();
+            let sd0 = vec![0, 0, 0, 0, 0, 0, 0, 0, parents.as_ptr() as usize];
+            let mut buf = vec![0f32; n * 24 + 12 + n];
+            // One slot in between stays free, so that bone and slot numbers differ.
+            let remap = unsafe { (buf.as_mut_ptr() as *mut u8).add(n * 0x60 + 0x30) as *mut i16 };
+            for i in 0..n {
+                unsafe { remap.add(i).write((n - 1 - i) as i16) };
+            }
+            let mut skel = vec![0usize; 0x200 / 8];
+            skel[0] = buf.as_ptr() as usize;
+            skel[0x18 / 8] = sd0.as_ptr() as usize;
+            skel[0x198 / 8] = parents.as_ptr() as usize;
+            let mut f = Self { skel, buf, _parents: parents, _sd0: sd0 };
+            unsafe {
+                let p = f.at();
+                ((p + 0x1D0) as *mut i32).write(n as i32);
+                ((p + 0x1D4) as *mut i32).write(n as i32);
+                ((p + 0x1D8) as *mut i32).write(n as i32);
+            }
+            f.game_pose(0.0, true);
+            f
+        }
+
+        fn at(&self) -> usize {
+            self.skel.as_ptr() as usize
+        }
+
+        fn slot(bone: usize) -> usize {
+            PARENTS.len() - 1 - bone
+        }
+
+        fn local(&self, bone: usize) -> [f32; 3] {
+            let o = Self::slot(bone) * 12 + 4;
+            [self.buf[o], self.buf[o + 1], self.buf[o + 2]]
+        }
+
+        fn object(&self, bone: usize) -> [f32; 3] {
+            let o = (PARENTS.len() + 1 + Self::slot(bone)) * 12 + 4;
+            [self.buf[o], self.buf[o + 1], self.buf[o + 2]]
+        }
+
+        /// What the game does: writes the local transforms (or not) and builds the object ones from them.
+        /// The chest is turned a quarter about X, so parent space and object space differ.
+        fn game_pose(&mut self, up: f32, write_locals: bool) {
+            let n = PARENTS.len();
+            for b in 0..n {
+                let s = Self::slot(b) * 12;
+                if write_locals {
+                    let mut t = LOCAL[b];
+                    if b == 0 {
+                        t[2] += up;
+                    }
+                    let h = std::f32::consts::FRAC_1_SQRT_2;
+                    let q = if b == 1 { [h, 0.0, 0.0, h] } else { ID };
+                    self.buf[s..s + 4].copy_from_slice(&q);
+                    self.buf[s + 4..s + 7].copy_from_slice(&t);
+                    self.buf[s + 8..s + 11].copy_from_slice(&[1.0; 3]);
+                }
+            }
+            let buf = self.buf.as_mut_ptr() as usize;
+            let obj = buf + (n + 1) * 0x30;
+            for b in 0..n {
+                if PARENTS[b] < 0 {
+                    let s = Self::slot(b) * 12;
+                    let d = (n + 1 + Self::slot(b)) * 12;
+                    self.buf.copy_within(s..s + 12, d);
+                } else {
+                    unsafe { compose_slot(buf, obj, Self::slot(b), Self::slot(PARENTS[b] as usize)) };
+                }
+            }
+        }
+
+        fn set(&self) -> Set {
+            unsafe { Set::resolve(self.at(), index_of) }.expect("springs")
+        }
+    }
+
+    fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+    }
+
+    fn bob(t: f64) -> f32 {
+        0.03 * (t * 12.0).sin() as f32
+    }
+
+    #[test]
+    fn tags_are_the_ones_the_bone_sliders_already_use() {
+        assert_eq!(SPRING_TAGS, [0xB9F6_05FE, 0x9588_B38E, 0xB2A7_CDA2, 0x3BCC_5A51]);
+        assert!(FOLLOWERS.iter().any(|f| f.0 == 0x7833_BBB2 && f.1 == 0));
+        assert!(FOLLOWERS.iter().any(|f| f.0 == 0xDA7B_373C && f.1 == 3));
+        let mut tags: Vec<u32> = FOLLOWERS.iter().map(|f| f.0).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(tags.len(), FOLLOWERS.len());
+    }
+
+    #[test]
+    fn body_lags_swings_and_comes_to_rest_exactly_where_the_game_put_it() {
+        let mut f = Fake::new();
+        let mut set = f.set();
+        assert_eq!(set.found(), (4, 1), "the bra hangs from the breast and must not get the swing twice");
+        let cfg = BodyPhysicsConfig::default();
+        let (mut t, mut peak) = (0.0, 0.0f32);
+        for _ in 0..240 {
+            t += DT;
+            f.game_pose(bob(t), true);
+            let rest = f.object(2);
+            let shirt = f.object(8);
+            let arm = f.object(9);
+            let got = unsafe { set.pose(f.at(), t, &cfg) }.unwrap();
+            peak = peak.max(got);
+            assert!(got <= MAX_OFF);
+            let off = dist(f.object(2), rest);
+            assert!((dist(f.object(8), shirt) - off * 0.6).abs() < 1e-5, "the shirt takes its share");
+            assert!((dist(f.object(4), f.object(2)) - 0.05).abs() < 1e-5, "children move along");
+            assert_eq!(f.object(9), arm, "nothing else moves");
+        }
+        assert!(peak > 0.005, "largest swing {peak} m");
+        for _ in 0..600 {
+            t += DT;
+            f.game_pose(0.0, true);
+            unsafe { set.pose(f.at(), t, &cfg) };
+        }
+        assert!(dist(f.local(2), LOCAL[2]) < 1e-5);
+    }
+
+    #[test]
+    fn swing_is_along_the_movement_whatever_way_the_parent_is_turned() {
+        let mut f = Fake::new();
+        let mut set = f.set();
+        let cfg = BodyPhysicsConfig::default();
+        unsafe { set.pose(f.at(), 1.0, &cfg) };
+        f.game_pose(0.02, true);
+        let rest = f.object(2);
+        unsafe { set.pose(f.at(), 1.0 + DT, &cfg) };
+        let now = f.object(2);
+        assert!(now[2] < rest[2] - 0.005, "lags below: {rest:?} {now:?}");
+        assert!((now[0] - rest[0]).abs() < 1e-5 && (now[1] - rest[1]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_pose_the_game_does_not_rewrite_never_drifts() {
+        let mut f = Fake::new();
+        let mut set = f.set();
+        let cfg = BodyPhysicsConfig { butt_height_mm: 10.0, ..Default::default() };
+        let mut t = 0.0;
+        for i in 0..2000 {
+            t += DT;
+            f.game_pose(0.0, i == 0);
+            unsafe { set.pose(f.at(), t, &cfg) };
+        }
+        assert!(dist(f.local(2), LOCAL[2]) < 1e-5);
+        assert!((f.local(5)[2] - (LOCAL[5][2] + 0.010)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn second_pass_in_a_frame_puts_the_same_swing_back() {
+        let mut f = Fake::new();
+        let mut set = f.set();
+        let cfg = BodyPhysicsConfig::default();
+        let mut t = 0.0;
+        for _ in 0..30 {
+            t += DT;
+            f.game_pose(bob(t), true);
+            unsafe { set.pose(f.at(), t, &cfg) };
+            let first = f.object(2);
+            for write in [true, false] {
+                f.game_pose(bob(t), write);
+                unsafe { set.pose(f.at(), t + 0.0005, &cfg) };
+                assert!(dist(f.object(2), first) < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_is_the_games_own_motion_and_jumps_do_not_fling() {
+        let mut f = Fake::new();
+        let mut set = f.set();
+        let off = BodyPhysicsConfig { breast: 0.0, butt: 0.0, ..Default::default() };
+        let wild = BodyPhysicsConfig { breast: 2.0, butt: 2.0, softness: 1.0, settling: 1.0, ..Default::default() };
+        let mut t = 0.0;
+        for i in 0..200 {
+            t += DT;
+            f.game_pose(bob(t), true);
+            let rest = f.object(2);
+            unsafe { set.pose(f.at(), t, &off) };
+            assert!(dist(f.object(2), rest) < 1e-6);
+            // Teleports, hitches, and movement far past what a body does.
+            t += if i % 9 == 0 { 0.4 } else { DT };
+            f.game_pose(if i % 5 == 0 { 7.0 } else { 0.25 * (i % 2) as f32 }, true);
+            let rest = f.object(2);
+            let got = unsafe { set.pose(f.at(), t, &wild) }.unwrap();
+            assert!(got.is_finite() && dist(f.object(2), rest) <= MAX_OFF + 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_skeleton_is_left_alone_until_it_is_looked_up_again() {
+        let mut f = Fake::new();
+        let mut set = f.set();
+        let cfg = BodyPhysicsConfig { butt_height_mm: 20.0, ..Default::default() };
+        unsafe { ((f.at() + 0x1D4) as *mut i32).write(9) };
+        assert!(unsafe { set.pose(f.at(), 1.0, &cfg) }.is_none());
+        assert_eq!(f.local(5), LOCAL[5]);
+        f.game_pose(0.0, true);
+    }
+
+    #[test]
+    fn only_bound_skeletons_move_and_unbound_ones_stop() {
+        let mut f = Fake::new();
+        let mut other = Fake::new();
+        set_config(BodyPhysicsConfig { butt_height_mm: 20.0, ..Default::default() });
+        refresh_with(&[f.at()], |_, tag| index_of(tag));
+        refresh_with(&[f.at()], |_, tag| index_of(tag));
+        on_pose(f.at());
+        on_pose(other.at());
+        assert!((f.local(5)[2] - LOCAL[5][2] - 0.020).abs() < 1e-5);
+        assert_eq!(other.local(5), LOCAL[5]);
+        refresh_with(&[], |_, _| None);
+        f.game_pose(0.0, true);
+        other.game_pose(0.0, true);
+        on_pose(f.at());
+        assert_eq!(f.local(5), LOCAL[5]);
+        // A body that is still streaming in has no springs yet.
+        assert!(unsafe { Set::resolve(other.at(), |_| None) }.is_none());
+    }
+}

@@ -632,7 +632,9 @@ impl NakedNpcEntry {
                 crate::char_mix::queue_own_wardrobe(self.ped, now_ms);
                 wait_for_stream(now_ms, &mut self.retries_left, &mut self.next_retry_ms);
             }
-            Err(_) => {}
+            Err(code) => {
+                tracing::warn!("vi_body [obody]: strip refused on ped={:#x} (code {code}), trying again", self.ped);
+            }
         }
     }
 

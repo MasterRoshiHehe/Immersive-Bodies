@@ -48,7 +48,7 @@ fn menu_origin(kind: Builder, module: u32, ip: u32) -> Option<Origin> {
 }
 
 fn script_site() -> Option<(u32, u32)> {
-    let idx = rva::TLS_INDEX.load(Ordering::Acquire);
+    let idx = wardrobe_studio::title_tls_index();
     if idx == u32::MAX {
         return None;
     }

@@ -395,6 +395,9 @@ fn merge(
         steps.extend(sdk::preview_pins(&current));
     }
     let pins = steps.len() - mix - groom;
+    if !loading && !restoring {
+        steps.extend(crate::underwear::preview_steps(slot, &current, origin == Origin::Shop, handoff));
+    }
     let seq = REPORTS.fetch_add(1, Ordering::Relaxed);
     if handoff || seq < 12 || (seq < 180 && (!steps.is_empty() || destination.is_some())) {
         tracing::info!(

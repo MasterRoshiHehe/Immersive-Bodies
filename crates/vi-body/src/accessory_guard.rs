@@ -426,7 +426,7 @@ fn guard_direct_takeoff(ped: usize) -> bool {
 extern "win64" fn hook_remove_item_ped_inv(ped: usize, item_hash: u32, extra: usize) {
     if guard_direct_takeoff(ped) {
         if let Some(slot) = resolve_item_slot(item_hash, ped) {
-            if is_protected_accessory_slot(slot) {
+            if is_protected_accessory_slot(slot) && !crate::outfitters::is_calling() {
                 tracing::info!(
                     "vi_body [acc_guard]: blocked auto-remove RemoveItemPedInv ped={ped:#x} item={item_hash:#010x} slot={slot:#010x}"
                 );
@@ -442,7 +442,10 @@ extern "win64" fn hook_remove_item_ped_inv(ped: usize, item_hash: u32, extra: us
 }
 
 extern "win64" fn hook_take_off_slot_safe(ped: usize, slot_hash: u32) {
-    if is_protected_accessory_slot(slot_hash) && guard_direct_takeoff(ped) {
+    if is_protected_accessory_slot(slot_hash)
+        && guard_direct_takeoff(ped)
+        && !crate::outfitters::is_calling()
+    {
         tracing::info!(
             "vi_body [acc_guard]: blocked auto-remove TakeOffSlotSafe ped={ped:#x} slot={slot_hash:#010x}"
         );

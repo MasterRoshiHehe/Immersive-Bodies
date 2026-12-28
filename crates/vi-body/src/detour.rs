@@ -12,12 +12,21 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_CONTROL_AMD64, FlushInstructionCache, GetThreadContext,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
     VirtualAlloc, VirtualProtect,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+};
 
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
 const JUMP_LEN: usize = JUMP.len() + 8;
@@ -69,11 +78,100 @@ fn alloc_slot(target: usize) -> Result<(usize, usize), String> {
     Ok((page, page + used))
 }
 
+/// The other threads of the process, stopped. They go on when this is dropped.
+struct Stopped {
+    threads: Vec<HANDLE>,
+    /// How many of them, from the start, are stopped.
+    count: usize,
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        for &t in self.threads.iter().take(self.count) {
+            unsafe { ResumeThread(t) };
+        }
+        for &t in &self.threads {
+            unsafe { CloseHandle(t) };
+        }
+    }
+}
+
+#[repr(C, align(16))]
+struct Registers(CONTEXT);
+
+/// Stops the other threads while none of them is inside `target + 1 .. target + len`.
+/// `None` when one of them stayed there. Nothing may allocate or log while the result lives:
+/// a stopped thread may hold the lock for it.
+fn stop_others(target: usize, len: usize) -> Option<Stopped> {
+    const TRIES: u32 = 50;
+    let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    for _ in 0..TRIES {
+        let mut threads: Vec<HANDLE> = Vec::with_capacity(256);
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut e: THREADENTRY32 = std::mem::zeroed();
+            e.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snap, &mut e) != 0;
+            while more {
+                if e.th32OwnerProcessID == pid && e.th32ThreadID != me {
+                    let rights = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+                    let t = OpenThread(rights, 0, e.th32ThreadID);
+                    if !t.is_null() {
+                        threads.push(t);
+                    }
+                }
+                more = Thread32Next(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
+        }
+        let mut stopped = Stopped { threads, count: 0 };
+        let mut clear = true;
+        for i in 0..stopped.threads.len() {
+            let t = stopped.threads[i];
+            stopped.count = i + 1;
+            unsafe {
+                if SuspendThread(t) == u32::MAX {
+                    // It ended meanwhile. Resuming it does nothing.
+                    continue;
+                }
+                let mut regs: Registers = std::mem::zeroed();
+                regs.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+                // Also makes sure that the thread has really stopped.
+                if GetThreadContext(t, &mut regs.0) != 0 {
+                    clear &= !(target + 1..target + len).contains(&(regs.0.Rip as usize));
+                }
+            }
+        }
+        if clear {
+            return Some(stopped);
+        }
+        drop(stopped);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    None
+}
+
+/// Runs `write`, which changes code at `target .. target + len`. When VISE started the mod the game may be running
+/// that code, so its threads are stopped first. BBC Mods starts it before the game's first instruction.
+fn patch_code<R>(target: usize, len: usize, write: impl FnOnce() -> R) -> Result<R, String> {
+    if !crate::vise_host::is_active() {
+        return Ok(write());
+    }
+    let stopped = stop_others(target, len).ok_or_else(|| format!("{target:#x} is in use by another thread"))?;
+    let done = write();
+    drop(stopped);
+    Ok(done)
+}
+
 /// Places a 5-byte `jmp rel32` detour at `target`, OR safely chains onto an existing `E9 rel32`
 /// or `FF 25 00 00 00 00 abs64` detour already installed by `bbc_mods.dll` / VISF.
 ///
 /// # Safety
-/// Must be called on the main thread during `bbc_mod_init` before the Xbox title executes its entry point.
+/// Must be called on the main thread during `bbc_mod_init` before the Xbox title executes its entry point,
+/// or with `vise_host` active, which stops the game's threads for each write.
 pub unsafe fn detour_or_chain(
     target: usize,
     displaced: &[u8],
@@ -115,9 +213,12 @@ pub unsafe fn detour_or_chain(
             if VirtualProtect(target as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
                 return Err(format!("VirtualProtect(chain E9 {target:#x}) failed"));
             }
-            std::ptr::copy_nonoverlapping(new_rel.to_le_bytes().as_ptr(), (target + 1) as *mut u8, 4);
+            let written = patch_code(target, 5, || {
+                std::ptr::copy_nonoverlapping(new_rel.to_le_bytes().as_ptr(), (target + 1) as *mut u8, 4);
+            });
             VirtualProtect(target as *const _, 5, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), target as *const _, 5);
+            written?;
         }
         return Ok("chained-e9");
     }
@@ -131,9 +232,12 @@ pub unsafe fn detour_or_chain(
             if VirtualProtect((target + 6) as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
                 return Err(format!("VirtualProtect(chain FF25 {target:#x}) failed"));
             }
-            std::ptr::copy_nonoverlapping((hook as u64).to_le_bytes().as_ptr(), (target + 6) as *mut u8, 8);
+            let written = patch_code(target, 14, || {
+                std::ptr::copy_nonoverlapping((hook as u64).to_le_bytes().as_ptr(), (target + 6) as *mut u8, 8);
+            });
             VirtualProtect((target + 6) as *const _, 8, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), target as *const _, 14);
+            written?;
         }
         return Ok("chained-ff25");
     }
@@ -179,12 +283,50 @@ pub unsafe fn detour_or_chain(
         if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return Err(format!("VirtualProtect(target {target:#x}) failed"));
         }
-        let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
-        entry[0] = 0xE9;
-        entry[1..5].copy_from_slice(&jump.to_le_bytes());
-        entry[5..].fill(0xCC);
+        let written = patch_code(target, len, || {
+            let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
+            entry[0] = 0xE9;
+            entry[1..5].copy_from_slice(&jump.to_le_bytes());
+            entry[5..].fill(0xCC);
+        });
         VirtualProtect(target as *const _, len, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+        written?;
     }
     Ok("fresh")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn other_threads_stand_still_and_go_on() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let busy = std::thread::spawn(|| {
+            while !STOP.load(Ordering::Relaxed) {
+                COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        while COUNT.load(Ordering::Relaxed) == 0 {
+            std::hint::spin_loop();
+        }
+        let stopped = stop_others(0x1000, 5);
+        let ok = stopped.is_some();
+        let a = COUNT.load(Ordering::Relaxed);
+        for _ in 0..2_000_000 {
+            std::hint::spin_loop();
+        }
+        let b = COUNT.load(Ordering::Relaxed);
+        drop(stopped);
+        while ok && COUNT.load(Ordering::Relaxed) == b {
+            std::hint::spin_loop();
+        }
+        STOP.store(true, Ordering::Relaxed);
+        busy.join().unwrap();
+        assert!(ok);
+        assert_eq!(a, b);
+    }
 }
