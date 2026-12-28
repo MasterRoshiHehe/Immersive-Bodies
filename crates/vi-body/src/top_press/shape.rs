@@ -89,6 +89,12 @@ const UNDER: f32 = 0.022;
 /// drawn from the side they run round as hers do.
 const DEEP: f32 = 0.080;
 const FACING: f32 = 0.6;
+/// Below a big breast a loose top lies in deep creases that face less than that. A gap in the cloth all around which there is
+/// cloth, and most of which has cloth that faces this much the same way, is such a crease and no hole.
+const CREASED: f32 = 0.1;
+const CREASES: f32 = 0.8;
+/// Cloth is looked for this far around a place that a line finds none over, the nearest first.
+const PINS: [f32; 3] = [0.0015, 0.003, 0.005];
 /// What covers her as she stands now faces at least this much the same way.
 const COVERS: f32 = 0.35;
 /// A cup is a thick shell, and its rim turns in towards her. That wall is not cloth over the skin: from this deep on cloth
@@ -125,6 +131,8 @@ pub struct Cell {
     pub rim: f32,
     /// From here to that edge. Nothing where there is none.
     pub to: V,
+    /// How high up on her that edge is.
+    pub ends: f32,
     /// How high the cloth was made over the skin, here or at that edge: whether it is a tight piece or hangs loose.
     pub hang: f32,
     /// 0 for a string, 1 where the cloth at that edge is wide enough to hold a breast.
@@ -137,7 +145,7 @@ pub struct Cell {
     pub grows: f32,
 }
 
-const FREE: Cell = Cell { height: None, edge: f32::MAX, rim: 0.0, to: [0.0; 3], hang: 0.0, wide: 1.0, line: 0.0, cover: f32::MAX, grows: 1.0 };
+const FREE: Cell = Cell { height: None, edge: f32::MAX, rim: 0.0, to: [0.0; 3], ends: 0.0, hang: 0.0, wide: 1.0, line: 0.0, cover: f32::MAX, grows: 1.0 };
 pub type Cells = [[Cell; N]; 2];
 
 /// What a mesh is to the breasts.
@@ -236,6 +244,8 @@ struct Grid {
     cells: Vec<Vec<u32>>,
     faces: Vec<[V; 3]>,
     hang: Vec<[f32; 3]>,
+    /// Places in creases of the cloth, see [`CREASED`].
+    creases: Near,
 }
 
 /// Cloth over a place: how high it is there now, and how high it was made.
@@ -250,7 +260,7 @@ const CELL: f32 = 0.02;
 impl Grid {
     fn new(faces: Vec<[V; 3]>, hang: Vec<[f32; 3]>, lo: V, hi: V) -> Grid {
         let n: [usize; 3] = std::array::from_fn(|k| ((hi[k] - lo[k]) / CELL) as usize + 1);
-        let mut g = Grid { lo, n, cells: vec![Vec::new(); n[0] * n[1] * n[2]], faces: Vec::new(), hang };
+        let mut g = Grid { lo, n, cells: vec![Vec::new(); n[0] * n[1] * n[2]], faces: Vec::new(), hang, creases: Near::default() };
         for (i, f) in faces.iter().enumerate() {
             let at = |k: usize, v: f32| (((v - lo[k]) / CELL).max(0.0) as usize).min(n[k] - 1);
             let range = |k: usize| at(k, f[0][k].min(f[1][k]).min(f[2][k]))..=at(k, f[0][k].max(f[1][k]).max(f[2][k]));
@@ -268,9 +278,55 @@ impl Grid {
     }
 
     fn lowest_face(&self, o: V, n: V) -> Option<(Hit, u32)> {
+        // Around a crease too: beside it the line meets cloth further off, and there would be a step.
+        let creased = !self.creases.0.is_empty() && self.creases.around(o).next().is_some();
+        self.lowest_facing(o, n, if creased { CREASED } else { FACING })
+    }
+
+    /// A line can slip through a fold of the cloth. Away from every edge it is over this place when it is around it.
+    fn around_pin(&self, o: V, n: V, edge: f32) -> Option<Hit> {
+        let aside = cross(n, if n[2].abs() < 0.8 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] });
+        let aside = mul(aside, 1.0 / len(aside).max(1e-6));
+        let up = cross(n, aside);
+        PINS.iter().filter(|&&far| edge > far * 2.0).find_map(|&far| {
+            let around = [aside, mul(aside, -1.0), up, mul(up, -1.0)].map(|by| self.lowest(add(o, mul(by, far)), n));
+            let mut hits: Vec<Hit> = around.into_iter().flatten().collect();
+            hits.sort_unstable_by(|a, b| a.height.total_cmp(&b.height));
+            (hits.len() > 2).then(|| hits[1])
+        })
+    }
+
+    /// Finds the creases of the cloth.
+    fn find_creases(&mut self) {
+        let bare: Vec<(V, V)> = samples().into_iter().filter(|(p, n)| self.lowest(*p, *n).is_none()).collect();
+        let mut near = Near::default();
+        bare.iter().enumerate().for_each(|(i, q)| near.put(q.0, i as f32));
+        let mut seen = vec![false; bare.len()];
+        for from in 0..bare.len() {
+            if std::mem::replace(&mut seen[from], true) {
+                continue;
+            }
+            // All bare skin that hangs together with this.
+            let (mut gap, mut next) = (vec![from], 0);
+            while next < gap.len() {
+                for (_, i) in near.around(bare[gap[next]].0).filter(|(way, _)| *way < STEP * 1.3) {
+                    if !std::mem::replace(&mut seen[i as usize], true) {
+                        gap.push(i as usize);
+                    }
+                }
+                next += 1;
+            }
+            let creased = gap.iter().filter(|&&i| self.lowest_facing(bare[i].0, bare[i].1, CREASED).is_some()).count();
+            if creased as f32 >= gap.len() as f32 * CREASES {
+                gap.iter().for_each(|&i| self.creases.put(bare[i].0, 0.0));
+            }
+        }
+    }
+
+    fn lowest_facing(&self, o: V, n: V, facing: f32) -> Option<(Hit, u32)> {
         let mut best: Option<(Hit, u32)> = None;
         self.along(o, n, |f, &[a, b, c]| {
-            let along = || { let face = cross(sub(b, a), sub(c, a)); dot(face, n) > FACING * len(face) };
+            let along = || { let face = cross(sub(b, a), sub(c, a)); dot(face, n) > facing * len(face) };
             let hit = meets(o, n, [a, b, c]).filter(|h| (-SHALLOW..=OVER).contains(&h.0) || (-DEEP..-SHALLOW).contains(&h.0) && along()).map(|(height, u, v)| {
                 let hang = self.hang.get(f as usize).map_or(height, |h| h[0] * (1.0 - u - v) + h[1] * u + h[2] * v);
                 (Hit { height, hang }, f)
@@ -371,9 +427,10 @@ struct Rim {
 impl Cloth {
     /// The garment over a place on the skin that faces `n`.
     fn cell(&self, p: V, n: V) -> Cell {
-        let made = self.grid.lowest(p, n);
-        let there = self.lifted.as_ref().map_or(made, |g| g.lowest(p, n));
         let near = self.nearest(p, |_| 0.0);
+        let over = |g: &Grid| g.lowest(p, n).or_else(|| g.around_pin(p, n, near.map_or(f32::MAX, |e| e.0)));
+        let made = over(&self.grid);
+        let there = self.lifted.as_ref().map_or(made, over);
         // Where only lifted cloth lies it is as high as at the edge.
         let here = there.and(made.or(near.map(|n| n.1.hit)).or(there));
         let (mut height, hang) = (here.map(|h| h.height), here.map_or(0.0, |h| h.hang));
@@ -387,7 +444,7 @@ impl Cloth {
             height = None;
             (edge, rim) = self.nearest(p, |r| (1.0 - r.wide) * PAST_STRAPS).unwrap_or((way, rim));
         }
-        Cell { height, edge, rim: rim.hit.height, to: sub(rim.at, p), hang: if height.is_some() { hang } else { rim.hit.hang }, wide: rim.wide, line, cover: f32::MAX, grows: 1.0 }
+        Cell { height, edge, rim: rim.hit.height, to: sub(rim.at, p), ends: rim.at[2], hang: if height.is_some() { hang } else { rim.hit.hang }, wide: rim.wide, line, cover: f32::MAX, grows: 1.0 }
     }
 
     /// The nearest place where the cloth ends, and the way to it. `more`: such a place counts as this much further off.
@@ -519,6 +576,10 @@ pub fn look(mesh: &Mesh) -> (Over, Option<Cloth>) {
     if heights.iter().filter(|h| h.abs() < 0.0002).count() * 2 > heights.len() {
         return (Over::Skin, None);
     }
+    cloth.grid.find_creases();
+    if let Some(lifted) = &mut cloth.lifted {
+        lifted.find_creases();
+    }
     cloth.find_rims();
     for (side, i, p) in skin() {
         cloth.cells[side][i] = cloth.cell(p.0, p.1);
@@ -569,7 +630,7 @@ pub fn is_lifted(worn: &[Cloth]) -> bool {
 
 /// How deep a tight top presses at the game's own size, and how much more for each time that size on top (metres shown).
 const PRESS: f32 = 0.002;
-const PRESS_BIG: f32 = 0.013;
+const PRESS_BIG: f32 = 0.009;
 /// The line an edge makes: how deep, and how far inside the edge it fades out.
 const CREASE: f32 = 0.003;
 const CREASE_WIDE: f32 = 0.014;
@@ -616,8 +677,8 @@ const ROLL_NONE: f32 = 0.8;
 /// The skin comes out right at the edge, steep there and ever flatter to the top, like the side of something round: up
 /// after this share of its height, but no closer and no further than this. Slow at first it is a flat strip along the edge
 /// with a ridge behind it, and too steep a fold.
-const ROLL_ROUND: f32 = 1.0;
-const ROLL_RISE: [f32; 2] = [0.012, 0.044];
+const ROLL_ROUND: f32 = 0.5;
+const ROLL_RISE: [f32; 2] = [0.006, 0.030];
 const ROLL_STEEP: f32 = 0.7;
 /// From there it goes down to the chest over this way.
 const ROLL_GONE: f32 = 0.090;
@@ -635,8 +696,12 @@ const EDGE_WIDE: f32 = 0.014;
 /// edge it begins softly.
 const ROLL: f32 = 0.040;
 const ROLL_FROM: f32 = 0.010;
-/// A top in the smallest size pulls its edge in by this much, as shown.
+/// A top in the smallest size pulls its edge in by this much, as shown, and by no less than this share of how deep it presses
+/// further in: a cup that only presses in its middle takes the round shape away, and the breast is a plate.
 const DIGS: f32 = 0.006;
+const DIGS_SHARE: f32 = 0.5;
+/// An edge that lies in her skin is lifted out of it by ogc-cloth: no more of that counts, in the mesh as made.
+const RIM_IN: f32 = 0.002;
 /// No point goes further than this in, and out (as shown).
 const MOST_IN: f32 = 0.045;
 const MOST_OUT: f32 = 0.014;
@@ -660,16 +725,23 @@ fn lip(edge: f32, high: f32) -> f32 {
 
 /// Below a band the roll is over after this way: there the ribs begin sooner.
 const LOWER_GONE: f32 = 0.055;
+/// What is pressed away goes up where it can. Below a cup the skin then goes in with it and comes back over this way, and only
+/// this share of the roll is left there: a lip makes a square corner of the round underside. Where there is no room above, it
+/// goes down.
+const LOWER_GOES: f32 = 0.050;
+const LOWER_ROLL: f32 = 0.4;
+/// That is for an edge down here. One as high as the second leaves enough of the breast bare below to come out there too.
+const LOW_EDGE: [f32; 2] = [0.240, 0.270];
 
 /// How high her nipples are in the mesh as made.
-const APEX: f32 = 0.249;
+const APEX: f32 = 0.2635;
 /// She stands upright, and the breast weighs: at the bottom it comes out by this share more than at the height of the
 /// nipple, at the top by as much less. That far off is the bottom.
 const WEIGHT: f32 = 0.15;
 const WEIGHT_WAY: f32 = 0.08;
 /// So much less comes out at the side of a breast, and where it faces down and lies on the ribs.
 const AT_THE_SIDE: f32 = 0.35;
-const UNDERNEATH: f32 = 0.35;
+const UNDERNEATH: f32 = 0.8;
 /// How far what comes out sinks: where the skin faces down, and at the side.
 const SINKS: f32 = 0.30;
 const SINKS_ASIDE: f32 = 0.12;
@@ -713,12 +785,14 @@ pub fn flow(at: V, out: V, faces: V) -> V {
 
 /// How far bare skin goes at this way from the edge of the cloth: at the edge as far as the edge, from there up to a roll
 /// that is `high`, which stays full and round and ends at the chest. `lower`: 1 below a band.
-pub fn bare(way: f32, edge: f32, high: f32, lower: f32) -> f32 {
+/// `round`: 1 where the skin goes in with the edge ([`LOWER_GOES`]).
+pub fn bare(way: f32, edge: f32, high: f32, lower: f32, round: f32) -> f32 {
     let (low, over) = (edge.min(0.0), edge.max(0.0));
     let on = (way / (ROLL_GONE + (LOWER_GONE - ROLL_GONE) * lower)).min(1.0);
     let lip = lip(way, high - low);
     let out = high * lip * (1.0 - ease(on.powf(ROLL_FULL)));
-    low * (1.0 - lip) + over * (-way / SPILL.max(over * 2.0)).exp() + out
+    let goes = (1.0 - lip) * (1.0 - round) + (1.0 - ease(way / LOWER_GOES)) * round;
+    low * goes + over * (-way / SPILL.max(over * 2.0)).exp() + out
 }
 
 /// How deep a top presses away from its edges, and how much deeper at `edge` from one. Metres in the mesh as made.
@@ -791,6 +865,8 @@ pub struct Field {
     /// up beside the cloth ([`Field::keep`]).
     between: [f32; 2],
     settles: [f32; 2],
+    /// How much of what is pressed away finds room above the cloth, 0..1: that much the underside keeps its shape.
+    rises: [f32; 2],
     tight: f32,
     size: f32,
     /// Nothing lifts the cloth onto her: the skin has to stay under it wherever it lies.
@@ -802,7 +878,7 @@ impl Field {
     pub fn solve(cells: &Cells, tight: f32, size: f32) -> Field {
         let size = size.clamp(0.5, 4.0);
         let tight = tight.clamp(0.0, MOST_TIGHT);
-        let mut out = Field { way: [[0.0; N]; 2], high: [(OVER_EDGE * tight).min(ROLL_MOST); 2], goes_in: [1.0; 2], closed: [0.0; 2], less: [0.0; 2], spread: [0.0; 2], meets: [0.0; 2], between: [0.0; 2], settles: [0.0; 2], tight, size, alone: false };
+        let mut out = Field { way: [[0.0; N]; 2], high: [(OVER_EDGE * tight).min(ROLL_MOST); 2], goes_in: [1.0; 2], closed: [0.0; 2], less: [0.0; 2], spread: [0.0; 2], meets: [0.0; 2], between: [0.0; 2], settles: [0.0; 2], rises: [1.0; 2], tight, size, alone: false };
         for (side, points) in [&LEFT, &RIGHT].into_iter().enumerate() {
             let cells = &cells[side];
             let deep = deep(tight, size);
@@ -905,12 +981,16 @@ impl Field {
             let share = if middle[side] > 1e-9 { (gone[side] * MEETS_TAKES / middle[side]).min(1.0) } else { 1.0 };
             self.meets[side] = (self.tight / MEETS_TIGHT).min(1.0) * share;
             gone[side] = (gone[side] - middle[side].max(0.0) * self.meets[side]).max(0.0);
-            let out = |high: f32| -> f32 {
+            let rolls = |f: &Field, high: f32, above: bool| -> f32 {
                 open[side].iter().map(|(s, room)| {
-                    let high = (high * room).min(ROLL_MOST) / self.size.max(1.0);
-                    bare(s.cell.edge, 0.0, high, lower(s.cell) * s.cell.wide) * s.held.swells * s.area * dot(s.out, flow(s.at, s.out, s.faces))
+                    let share = if above { 1.0 - lower(s.cell) } else { f.rolls(s.held, s.cell) };
+                    let high = (high * room * share).min(ROLL_MOST) / self.size.max(1.0);
+                    bare(s.cell.edge, 0.0, high, lower(s.cell) * s.cell.wide, f.round(s.held, s.cell)) * s.held.swells * s.area * dot(s.out, flow(s.at, s.out, s.faces))
                 }).sum()
             };
+            self.rises[side] = if gone[side] > 0.0 { (rolls(self, most, true) / gone[side]).min(1.0) } else { 1.0 };
+            let of = *self;
+            let out = |high: f32| rolls(&of, high, false);
             let (mut low, mut high) = (0.0, most);
             let full = out(most);
             if full > gone[side] {
@@ -944,12 +1024,12 @@ impl Field {
 
     /// How far the skin goes at the edge of the cloth to touch it. Into her only for a top that presses.
     pub fn edge(&self, cell: Cell) -> f32 {
-        snug(cell.hang) * (cell.rim - BELOW - self.digs()).clamp(-self.deepest(), GAP) * cell.wide
+        snug(cell.hang) * ((cell.rim - BELOW).max(-RIM_IN) - self.digs()).clamp(-self.deepest(), GAP) * cell.wide
     }
 
     /// How much further the edge goes in than the cloth lies as made: ogc-cloth keeps the cloth on her skin.
     fn digs(&self) -> f32 {
-        if self.alone { 0.0 } else { DIGS * self.tight / MOST_TIGHT / self.size.max(1.0) }
+        if self.alone { 0.0 } else { (DIGS * self.tight / MOST_TIGHT / self.size.max(1.0)).max(DIGS_SHARE * deep(self.tight, self.size)) }
     }
 
     /// Breasts far bigger than the game's stick out of the cloth by centimetres, and ogc-cloth lifts the cloth onto them. So
@@ -972,7 +1052,7 @@ impl Field {
                 let deep = (-deep.min(MOST_IN / self.size)).max(least);
                 below * (1.0 - inside) + deep * inside
             }
-            None => bare(cell.edge, edge, high, lower * cell.wide) - cell.line * CREASE * STRAP * self.tight / self.size,
+            None => bare(cell.edge, edge, high, lower * cell.wide, self.round(held, cell)) - cell.line * CREASE * STRAP * self.tight / self.size,
         };
         way * if way > 0.0 { held.swells } else { held.gives }
     }
@@ -1045,7 +1125,15 @@ impl Field {
 
     /// How high the roll stands beside the cloth here.
     pub fn roll(&self, (at, out): (V, V), held: Held, cell: Cell) -> f32 {
-        (self.high[held.side] * self.lets_out(cell) * room(at, out)).min(ROLL_MOST) / self.size.max(1.0)
+        (self.high[held.side] * self.lets_out(cell) * room(at, out) * self.rolls(held, cell)).min(ROLL_MOST) / self.size.max(1.0)
+    }
+
+    /// How much the underside keeps its shape here, and which share of the roll there is.
+    fn round(&self, held: Held, cell: Cell) -> f32 {
+        lower(cell) * self.rises[held.side] * (1.0 - ease((cell.ends - LOW_EDGE[0]) / (LOW_EDGE[1] - LOW_EDGE[0])))
+    }
+    fn rolls(&self, held: Held, cell: Cell) -> f32 {
+        1.0 - (1.0 - LOWER_ROLL) * self.round(held, cell)
     }
 
     /// 1 beside cloth that holds a breast, 0 beside a string or cloth that hangs loose.

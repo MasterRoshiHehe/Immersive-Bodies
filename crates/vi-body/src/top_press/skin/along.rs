@@ -171,6 +171,16 @@ impl Along {
     }
 }
 
+/// Is a mesh of this piece one of those looked after?
+pub fn goes_along(piece: &Piece, known: &[Arc<Along>]) -> bool {
+    let mut is = false;
+    each_geometry(std::slice::from_ref(piece), |_, _, _, geometry| {
+        let points = pointer(geometry + 8).and_then(|b| pointer(b + 0x18)).unwrap_or(0);
+        is |= known.iter().any(|a| a.points == points && a.geometry == geometry);
+    });
+    is
+}
+
 /// The meshes of a piece that lie on her skin, each on the body mesh that is shown with it. `known`: those looked after.
 pub fn find(piece: &Piece, own: &[Arc<Level>], known: &[Arc<Along>]) -> Vec<Arc<Along>> {
     let Some(middle) = own.iter().find(|l| l.middle) else { return Vec::new() };
@@ -276,6 +286,17 @@ pub(in super::super) mod tests {
             assert!(rim(&now) < 1.5 && most(&now) < 6.0, "{} points: {:.1} mm off her skin, its rim {:.1}", r.mesh.count, most(&now), rim(&now));
             format!(" | {}: made {:.1}, left {:.2} rim {:.2}, follows {:.2} rim {:.2}", r.mesh.count, made.iter().copied().fold(0.0, f32::max), most(&left), rim(&left), most(&now), rim(&now))
         }).collect()
+    }
+
+    /// The first mesh of this piece, as one that is looked after.
+    pub fn looked_after(piece: &Piece) -> Arc<Along> {
+        let mut at = None;
+        each_geometry(std::slice::from_ref(piece), |word, _, _, geometry| at = at.or(Some((word, geometry))));
+        let (word, geometry) = at.unwrap();
+        let points = pointer(pointer(geometry + 8).unwrap() + 0x18).unwrap();
+        let own = read_words(points + BOX_AT, BOX).unwrap();
+        let normals = Run { at: 0, own: Vec::new() };
+        Arc::new(Along { word, geometry, points, count: 0, len: 0, roomy: own.clone(), packing: Packing::of(&own).unwrap(), own, normals, tangents: None, slopes: None, under: 0, on: Vec::new() })
     }
 
     pub fn as_made(r: &Rider) -> bool {

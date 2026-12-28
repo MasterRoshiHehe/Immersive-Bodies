@@ -44,14 +44,20 @@ fn around(p: V, n: V) -> [V; 5] {
     [p, by(side, MARGIN), by(side, -MARGIN), by(up, MARGIN), by(up, -MARGIN)]
 }
 
-/// How a person is put together: her parts, each with the number of the list of regions left out of it, and these lists.
+/// How a person is put together: her parts, each with the numbers of its two lists of regions left out, and these lists.
 const PARTS: usize = 0x0C;
 const PART_LISTS: usize = 0x10;
 const PART_LIST_SIZE: usize = 0x10;
+const PART_NEAR: usize = 0x04;
 const PART_COUNT: usize = 0x1C;
 const PART_INFO: usize = 0x20;
 const PART_INFO_SIZE: usize = 0x110;
 const PART_SLOT: usize = 0x1C;
+/// The regions left out from anywhere: a number and the regions.
+const NEAR: usize = 0x60;
+const NEAR_COUNT: usize = 0x68;
+const NEAR_SIZE: usize = 36;
+/// More of them by level of detail.
 const LISTS: usize = 0x78;
 const LIST_COUNT: usize = 0x80;
 const LIST_SIZE: usize = 0xA8;
@@ -62,17 +68,27 @@ const LEVEL_SIZE: usize = 36;
 const NO_LIST: u32 = u32::MAX;
 const MOST: u32 = 64;
 
-/// Where the regions are that are left out of her upper body, one for each level of detail.
+/// Where the regions are that are left out of her upper body: those left out from anywhere, and those of each level of
+/// detail. The game draws a region only if none of them names it.
 fn left_out(ped: usize) -> Option<Vec<usize>> {
     let look = pointer(pointer(ped + rva::ENT_DRAW_HANDLER_OFF)? + rva::DRAW_HANDLER_VAR_COMP_OFF)?;
     let count = |at: usize| read_safe::<u32>(look + at).filter(|n| (1..=MOST).contains(n));
     let (parts, info) = (count(PARTS)?.min(count(PART_COUNT)?) as usize, pointer(look + PART_INFO)?);
     let part = (0..parts).find(|i| read_safe::<u32>(info + i * PART_INFO_SIZE + PART_SLOT) == Some(SLOT_BODYUPPERS))?;
-    let number = read_safe::<u32>(pointer(look + PART_LISTS)? + part * PART_LIST_SIZE).filter(|&n| n != NO_LIST)?;
-    let (lists, n) = (pointer(look + LISTS)?, read_safe::<u16>(look + LIST_COUNT).filter(|&n| u32::from(n) <= MOST)?);
-    let list = (0..usize::from(n)).map(|i| lists + i * LIST_SIZE).find(|&l| read_safe::<u32>(l) == Some(number))?;
-    let (levels, n) = (pointer(list + LEVELS)?, read_safe::<u8>(list + LEVEL_COUNT).filter(|&n| n <= 8)?);
-    Some((0..usize::from(n)).map(|i| levels + i * LEVEL_SIZE + 4).collect())
+    let part = pointer(look + PART_LISTS)? + part * PART_LIST_SIZE;
+    // The list with the number that is kept at `number` for this part.
+    let list = |number: usize, lists: usize, count: usize, size: usize| {
+        let number = read_safe::<u32>(part + number).filter(|&n| n != NO_LIST)?;
+        let (lists, n) = (pointer(look + lists)?, read_safe::<u16>(look + count).filter(|&n| u32::from(n) <= MOST)?);
+        (0..usize::from(n)).map(|i| lists + i * size).find(|&l| read_safe::<u32>(l) == Some(number))
+    };
+    let near = list(PART_NEAR, NEAR, NEAR_COUNT, NEAR_SIZE).map(|l| l + 4);
+    let levels = || {
+        let list = list(0, LISTS, LIST_COUNT, LIST_SIZE)?;
+        let (levels, n) = (pointer(list + LEVELS)?, read_safe::<u8>(list + LEVEL_COUNT).filter(|&n| n <= 8)?);
+        Some((0..usize::from(n)).map(move |i| levels + i * LEVEL_SIZE + 4))
+    };
+    Some(near.into_iter().chain(levels().into_iter().flatten()).collect())
 }
 
 /// A list that holds something of ours: where, what the game had there, and what we left.
@@ -173,6 +189,7 @@ mod tests {
     struct Person {
         blocks: Vec<Vec<u64>>,
         lists: [usize; 2],
+        near: usize,
     }
 
     fn put<T: Copy>(b: &mut [u64], at: usize, v: T) {
@@ -182,7 +199,7 @@ mod tests {
 
     fn person(hides: [Regions; 2], list_of_body: u32) -> Person {
         let block = |n: usize| vec![0u64; n / 8 + 1];
-        let mut b = [block(rva::ENT_DRAW_HANDLER_OFF + 8), block(rva::DRAW_HANDLER_VAR_COMP_OFF + 8), block(0x90), block(2 * PART_LIST_SIZE), block(2 * PART_INFO_SIZE), block(2 * LIST_SIZE), block(2 * LEVEL_SIZE)];
+        let mut b = [block(rva::ENT_DRAW_HANDLER_OFF + 8), block(rva::DRAW_HANDLER_VAR_COMP_OFF + 8), block(0x90), block(2 * PART_LIST_SIZE), block(2 * PART_INFO_SIZE), block(2 * LIST_SIZE), block(2 * LEVEL_SIZE), block(2 * NEAR_SIZE)];
         let at: Vec<usize> = b.iter().map(|b| b.as_ptr() as usize).collect();
         put(&mut b[0], rva::ENT_DRAW_HANDLER_OFF, at[1]);
         put(&mut b[1], rva::DRAW_HANDLER_VAR_COMP_OFF, at[2]);
@@ -192,8 +209,16 @@ mod tests {
         put(&mut b[2], PART_INFO, at[4]);
         put(&mut b[2], LISTS, at[5]);
         put(&mut b[2], LIST_COUNT, 2u16);
+        put(&mut b[2], NEAR, at[7]);
+        put(&mut b[2], NEAR_COUNT, 2u16);
         put(&mut b[3], 0, NO_LIST);
+        put(&mut b[3], PART_NEAR, 7u32);
         put(&mut b[3], PART_LIST_SIZE, list_of_body);
+        // The two kinds have numbers of their own.
+        put(&mut b[3], PART_LIST_SIZE + PART_NEAR, if list_of_body == 7 { 2u32 } else { list_of_body });
+        put(&mut b[7], 0, 7u32);
+        put(&mut b[7], NEAR_SIZE, 2u32);
+        put(&mut b[7], NEAR_SIZE + 4, hides[0]);
         put(&mut b[4], PART_INFO_SIZE + PART_SLOT, SLOT_BODYUPPERS);
         put(&mut b[5], 0, 3u32);
         put(&mut b[5], LIST_SIZE, 7u32);
@@ -202,12 +227,15 @@ mod tests {
         put(&mut b[6], 4, hides[0]);
         put(&mut b[6], LEVEL_SIZE, 2u8);
         put(&mut b[6], LEVEL_SIZE + 4, hides[1]);
-        Person { lists: [at[6] + 4, at[6] + LEVEL_SIZE + 4], blocks: b.into() }
+        Person { lists: [at[6] + 4, at[6] + LEVEL_SIZE + 4], near: at[7] + NEAR_SIZE + 4, blocks: b.into() }
     }
 
     impl Person {
         fn ped(&self) -> usize {
             self.blocks[0].as_ptr() as usize
+        }
+        fn near(&self) -> Regions {
+            read_safe(self.near).unwrap()
         }
         fn hides(&self) -> [Regions; 2] {
             self.lists.map(|at| read_safe(at).unwrap())
@@ -222,6 +250,7 @@ mod tests {
         assert_eq!(p.hides(), [near, far]);
         assert_eq!(show(p.ped(), &[0xF0, 0, 1, 0]), Some(5));
         assert_eq!(p.hides(), [[0x0F, 0, 4, 0], [0xF0F, 0, 4, 1]]);
+        assert_eq!(p.near(), [0x0F, 0, 4, 0], "the one for everywhere too, or they stay holes");
         assert_eq!(show(p.ped(), &[0xF0, 0, 1, 0]), None, "once is enough");
         // Less of it, from the game's own and not from ours.
         assert!(show(p.ped(), &[0x10, 0, 0, 0]).is_some());
@@ -233,6 +262,7 @@ mod tests {
         assert_eq!(p.hides()[0], [0x2F, 0, 0, 0]);
         assert!(show(p.ped(), &[0; 4]).is_some());
         assert_eq!(p.hides(), [new, far], "all of the game's own is back");
+        assert_eq!(p.near(), near);
         assert!(OURS.lock().unwrap().iter().all(|o| o.0 != p.ped()));
     }
 

@@ -217,10 +217,14 @@ struct Found {
 
 /// `body`: her bones now and as made. `before`: what was found the last time. `hers`: she and her stand-in.
 fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, hers: &[usize], people: &[usize]) -> Found {
+    find_with(pieces, body, before, (hers, people), (skin::known(), skin::known_along()))
+}
+
+/// `own`, `along`: the skin of hers that is looked after, and what lies on it.
+fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, (hers, people): (&[usize], &[usize]), (mut own, along): (Vec<Arc<skin::Level>>, Vec<Arc<skin::Along>>)) -> Found {
     let start = std::time::Instant::now();
     let (mut out, mut tops, mut lies) = (Found { times: 1, ..Found::default() }, Vec::new(), Vec::new());
     let (mut as_made, mut in_size) = (Vec::new(), Vec::new());
-    let (mut own, along) = (skin::known(), skin::known_along());
     let points: Vec<usize> = own.iter().map(|l| l.points).collect();
     own.extend(skin::levels(pieces, &points));
     let ways = body.as_ref().map(|(now, rest)| Ways::new(now, rest, &[]));
@@ -228,6 +232,11 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
     for piece in pieces {
         if is_own_skin(piece) {
             out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0));
+            continue;
+        }
+        // Skin that lies on hers goes along with it. Once it has, it no longer lies on it as made, and would be a top.
+        if skin::goes_along(piece, &along) {
+            out.along.extend(skin::along(piece, &own, &along));
             continue;
         }
         let Some((made, at)) = mesh_of(piece) else {
@@ -724,8 +733,12 @@ mod tests {
         assert!(gone > 0.0 && up > down * 5.0, "up over a low top: {gone} {up} {down}");
         let (_, [up, _, down], _) = moves(&part(0.24, 1.0), 2.5);
         assert!(down > up * 2.0, "down under a high one: {up} {down}");
-        let (_, [up, _, down], _) = moves(&part(0.225, 0.275), 2.5);
+        let (_, [up, beside, down], _) = moves(&part(0.255, 0.285), 2.5);
+        let down = beside + down;
         assert!(up > 0.0 && down > 0.0 && up < down * 4.0 && down < up * 4.0, "both ways: {up} {down}");
+        // Down to the fold there is only the round underside left, which stays as it is.
+        let (_, [up, _, down], _) = moves(&part(0.225, 0.275), 2.5);
+        assert!(up > 0.0 && down.abs() < up * 0.2, "round below: {up} {down}");
         // The less room, the higher; and the more is pressed away.
         let sum = |m: &Mesh, tight: f32| { let (_, out, _) = moves(m, tight); out.iter().sum::<f32>() };
         assert!(sum(&part(0.0, 0.26), 2.5) > sum(&part(0.0, 0.26), 1.0));
@@ -824,6 +837,19 @@ mod tests {
         m.wear(her, &[skin]);
         run(&mut w, 20_000, 1_500);
         assert_eq!((w.press(Some(1.0), 1.8), w.found.as_ref().unwrap().tops), (Press::default(), 0), "taken off");
+    }
+
+    #[test]
+    fn skin_that_went_along_with_hers_is_no_top() {
+        let mut m = Memory::default();
+        // As it is in memory once it was pressed: off the skin it lay on.
+        let (skin, piece) = (m.drawable(&shell(0.0, f32::MAX)), m.drawable(&shell(0.003, middle())));
+        let her = m.person();
+        m.wear(her, &[skin, piece]);
+        let worn = pieces(her);
+        let tops = |along| find_with(&worn, None, None, (&[her], &[her]), (Vec::new(), along)).tops;
+        assert_eq!(tops(Vec::new()), 1, "what is not known reads as cloth");
+        assert_eq!(tops(vec![skin::along_test(&worn[1])]), 0);
     }
 
     #[test]

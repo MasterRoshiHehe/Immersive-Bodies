@@ -22,7 +22,9 @@ use crate::cloth_marks::pointer;
 use crate::face_mesh::{self, QUIET_MS, Renderer, plain, read_words, switch_busy, write_words};
 use crate::rva;
 use crate::wardrobe_studio::read_safe;
-pub use along::{Along, find as along};
+pub use along::{Along, find as along, goes_along};
+#[cfg(test)]
+pub use along::tests::looked_after as along_test;
 
 /// `hand_fr1_000_nude_cull`, the trunk, arms and hands of most women, and `hand_fr1_000_full`, a mesh of the game that
 /// no clothes entry names.
@@ -454,6 +456,8 @@ pub struct Level {
     /// How far it is from each place to the nearest of those.
     stays: Vec<f32>,
     neighbours: Vec<Vec<u32>>,
+    /// Where the mesh is fine, places further around each: evened out by its neighbours alone it would hardly change there.
+    further: Vec<(f32, Vec<u32>)>,
     /// Rounds of evening out that reach [`EVEN`] in this mesh, and the way out of each place, evened out alike: a bulge
     /// of some centimetres would make a wrinkle of every bump of the skin.
     pub rounds: usize,
@@ -537,6 +541,7 @@ impl Level {
         let lines = || neighbours.iter().enumerate().flat_map(|(i, n)| n.iter().map(move |&k| (i, k as usize)));
         let long: f32 = lines().map(|(i, k)| { let l = sub(places[i].0, places[k].0); dot(l, l).sqrt() }).sum::<f32>() / lines().count().max(1) as f32;
         let rounds = ((EVEN / long.max(1e-3)).powi(2) as usize).clamp(2, 60);
+        let further = further(&places, &neighbours);
         let mut out: Vec<V> = places.iter().map(|p| p.1).collect();
         for _ in 0..rounds {
             let old = out.clone();
@@ -589,6 +594,7 @@ impl Level {
             stays,
             fixed,
             neighbours,
+            further,
             rounds,
             out,
             areas: Vec::new(),
@@ -634,6 +640,17 @@ impl Level {
         }
     }
 
+    /// The same over a wider way where the mesh is fine, as far as `share` says.
+    fn even_further(&self, of: &mut [f32], share: impl Fn(usize) -> f32) {
+        for _ in 0..FURTHER_ROUNDS {
+            let old = of.to_vec();
+            for (i, (fine, far)) in self.further.iter().enumerate().filter(|(_, f)| !f.1.is_empty()) {
+                let sum: f32 = far.iter().map(|&k| old[k as usize]).sum();
+                of[i] += (sum / far.len() as f32 - old[i]) * share(i) * fine;
+            }
+        }
+    }
+
     /// Which way each place goes for this field.
     fn ways(&self, field: &Field, cells: &[Cell], bends: &Bends) -> Vec<V> {
         self.ways_even(field, cells, bends, SMOOTH)
@@ -664,6 +681,7 @@ impl Level {
             let inside = if cells[i].height.is_some() { ease((cells[i].edge - 0.006) / 0.012) } else { 0.0 };
             raw[i] + (v - raw[i]) * inside
         });
+        self.even_further(&mut way, |i| if cells[i].height.is_some() { ease((cells[i].edge - 0.006) / 0.012) } else { 0.0 });
         // The skin beside a strap or an edge goes in with it, or they would lie in a slit.
         let back: Vec<f32> = (0..bends.outs.len()).map(|i| field.back(cells[i], way[i])).collect();
         let mut wide = back.clone();
@@ -857,6 +875,31 @@ impl Words {
             to[at.clone()].copy_from_slice(&pack_slopes(&run.own[at], own, word, ways)[..*n]);
         }
     }
+}
+
+/// See [`Level::further`]: a mesh is fine where neighbours are closer than the first, less and less up to twice that, and it looks as far as the second.
+const FINE: f32 = 0.003;
+const FURTHER: f32 = 0.008;
+const FURTHER_MOST: usize = 16;
+const FURTHER_ROUNDS: usize = 4;
+
+fn further(places: &[(V, V)], neighbours: &[Vec<u32>]) -> Vec<(f32, Vec<u32>)> {
+    let far = |a: usize, b: usize| { let l = sub(places[a].0, places[b].0); dot(l, l).sqrt() };
+    let key = |p: V| p.map(|v| (v / FURTHER).floor() as i32);
+    let mut at: std::collections::HashMap<[i32; 3], Vec<u32>> = std::collections::HashMap::new();
+    places.iter().enumerate().for_each(|(i, p)| at.entry(key(p.0)).or_default().push(i as u32));
+    neighbours.iter().enumerate().map(|(i, near)| {
+        let long = near.iter().map(|&k| far(i, k as usize)).sum::<f32>() / near.len().max(1) as f32;
+        let fine = 1.0 - ease((long - FINE) / FINE);
+        if near.is_empty() || fine <= 0.0 {
+            return (0.0, Vec::new());
+        }
+        let [x, y, z] = key(places[i].0);
+        let around = (-1..=1).flat_map(|a| (-1..=1).flat_map(move |b| (-1..=1).map(move |c| [x + a, y + b, z + c])));
+        let all: Vec<u32> = around.filter_map(|k| at.get(&k)).flatten().copied().filter(|&k| far(i, k as usize) < FURTHER).collect();
+        let step = all.len().div_ceil(FURTHER_MOST).max(1);
+        (fine, all.into_iter().step_by(step).collect())
+    }).collect()
 }
 
 fn face_normal([a, b, c]: [V; 3]) -> V {
