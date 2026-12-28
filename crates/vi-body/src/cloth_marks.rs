@@ -5,7 +5,8 @@
 //! `chest_fit` and `skin_room` only place bones, so they cannot keep a top behind cloth that is not on the bones. Points
 //! without these marks, such as the sleeves of the same jacket, follow their bones. So while a jacket is worn over a top
 //! the marks are taken out of the mesh in the game's memory, and they are put back when it is not. That goes for the
-//! played person only: while the wardrobe shows a stand-in, the game's own words stay in.
+//! played person only: while the wardrobe shows a stand-in, the game's own words stay in, unless ogc-cloth is there to
+//! keep her cleared front off the top.
 //!
 //! How the game lays out a drawable is from vicerpf's docs/FORMAT.md (MIT) and JUNKYARD's part.py (GPL-3), how a person
 //! leads to the pieces from Modmee (GPL-3). `face_mesh` has the rules for writing to a mesh; they are the same here.
@@ -251,6 +252,8 @@ struct State {
     left: HashMap<usize, (Mesh, Vec<u64>)>,
     renderer: Option<Renderer>,
     no_renderer: bool,
+    /// ogc-cloth is loaded: it moves the points of a cleared front, on the stand-in too.
+    cloth_mod: bool,
     status: Status,
 }
 
@@ -283,6 +286,7 @@ pub fn tick(now: u64) {
         return;
     }
     let s = guard.get_or_insert_default();
+    s.cloth_mod = crate::game_script::is_loaded(b"ogc-cloth.asi\0");
     s.step(now, base, &target, face_mesh::switch_busy(base));
 }
 
@@ -296,8 +300,8 @@ impl State {
         // Whoever is gone is left at once, whoever only took something off a little later.
         self.wanted.retain(|w| people.iter().any(|p| p.0 == w.0) && now - w.1 < KEEP_MS);
         // The stand-in of the wardrobe or a shop: without its marks a front hangs flat on her, seen in the game with every
-        // bone in place. Why is not known. She can wear the same mesh as the player, who is out of sight meanwhile.
-        let stand_in = people.iter().any(|p| Some(p.0) != player);
+        // bone in place, before ogc-cloth looked after her. She can wear the same mesh as the player, who is out of sight meanwhile.
+        let stand_in = !self.cloth_mod && people.iter().any(|p| Some(p.0) != player);
         if stand_in {
             self.wanted.clear();
         }
@@ -664,6 +668,20 @@ mod tests {
         assert_eq!(s.status, Status::Cleared);
         run(&mut s, base, &[(ped, false)], 24_000, 29_000);
         assert_eq!(read_words(jb, 200).unwrap(), own);
+    }
+
+    #[test]
+    fn with_the_cloth_mod_a_stand_in_is_cleared_too() {
+        let jacket = garment(100, 60).0;
+        let ((player, _), (stand_in, _)) = (person(&[garment(100, 0).0]), person(&[jacket]));
+        let (mut s, base) = (state(), game());
+        s.cloth_mod = true;
+        run(&mut s, base, &[(player, false), (stand_in, true)], 100, 5_000);
+        assert!(s.ready.contains(&stand_in) && s.fronts.iter().all(|f| f.cleared) && !s.fronts.is_empty());
+        // Without the mod she gets the game's own cloth back.
+        s.cloth_mod = false;
+        run(&mut s, base, &[(player, false), (stand_in, true)], 5_000, 7_000);
+        assert!(s.ready.is_empty() && s.fronts.is_empty());
     }
 
     #[test]
