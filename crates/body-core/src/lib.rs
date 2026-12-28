@@ -4863,7 +4863,7 @@ impl BodyStore {
     }
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let json = serde_json::to_string_pretty(value).map_err(|e| format!("serialize: {e}"))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write tmp: {e}"))?;

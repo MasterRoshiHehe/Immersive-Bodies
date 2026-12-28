@@ -1115,6 +1115,25 @@ pub(crate) fn active_shop_catalog() -> u32 {
 }
 
 static LAST_CATALOG: AtomicU32 = AtomicU32::new(0);
+/// When the page last had the wardrobe's own tabs, 0 for never. Reading the wardrobe's list is no sign of an open
+/// wardrobe: a clothing shop does that too after each purchase, with its own page up.
+static WARDROBE_TABS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The page that is up belongs to a shop: the shop's list was read while it was up.
+static SHOP_PAGE: AtomicBool = AtomicBool::new(false);
+
+/// The tab bar in what the script gives the page, if it has our tab, which only the wardrobe gets.
+fn has_wardrobe_tabs(r8: usize) -> bool {
+    let is_ptr = |p: &usize| (0x1_0000_0000..0x7FFF_FFFF_FFFF).contains(p);
+    read_safe::<[u32; 4]>(r8).is_some_and(|w| {
+        let list = (w[2] as usize) | ((w[3] as usize) << 32);
+        w[0] < 32 && w[1] & 0xFF <= 1 && (w[1] >> 8) & 0xFF <= 1 && is_ptr(&list) && cat_list_contains_hash(list, TXT_TAB_BODY)
+    })
+}
+
+/// Whether a shop only looks into the wardrobe's list, so that its page stays a shop's.
+const fn is_shops_look(page_live: bool, shop_page: bool, last_catalog: u32) -> bool {
+    page_live && shop_page && is_non_wardrobe_catalog_active(last_catalog)
+}
 static SHOP_CTX: AtomicUsize = AtomicUsize::new(0);
 static RESCAN_AFTER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_RESCAN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2396,6 +2415,12 @@ extern "C" fn on_ui_event_cb(rdx: usize, r8: usize) {
         crate::accessory_guard::note_weapon_wheel_ui();
     } else if root_hash == SHOP_ROOT {
         crate::accessory_guard::note_shop_ui();
+        if has_wardrobe_tabs(r8) {
+            WARDROBE_TABS_MS.store(crate::now_ms(), Ordering::Release);
+            if SHOP_PAGE.swap(false, Ordering::AcqRel) {
+                LAST_CATALOG.store(0, Ordering::Release);
+            }
+        }
     }
     let mut in_w = IN_WARDROBE.load(Ordering::Relaxed);
     if in_w && scan_and_capture(false, root_hash, r8, true, 0, u32::MAX) {
@@ -7461,10 +7486,27 @@ fn read_path(path_arr: usize) -> (u32, [u32; 3]) {
 
 unsafe extern "win64" fn hook_cat_subcats(catalog: u32, path_arr: usize, flags: u32) -> usize {
     let mut resync_tabs = false;
+    let mut shop_looks = false;
     if catalog != 0 {
-        LAST_CATALOG.store(catalog, Ordering::Release);
+        let page_live = resolve_live_shop_root(0).is_some_and(|(_, r, _)| is_valid_ptr(r));
+        if is_wardrobe_catalog(catalog) {
+            shop_looks = is_shops_look(page_live, SHOP_PAGE.load(Ordering::Acquire), LAST_CATALOG.load(Ordering::Acquire));
+            if !page_live {
+                SHOP_PAGE.store(false, Ordering::Release);
+            }
+        } else {
+            SHOP_PAGE.store(page_live, Ordering::Release);
+        }
+        if !shop_looks {
+            LAST_CATALOG.store(catalog, Ordering::Release);
+        }
     }
-    if is_wardrobe_catalog(catalog) && state::is_enabled() {
+    if shop_looks {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::AcqRel) {
+            tracing::info!("vi_body [shop]: the shop looks into the wardrobe's list; its page stays the shop's");
+        }
+    } else if is_wardrobe_catalog(catalog) && state::is_enabled() {
         ensure_wardrobe_tab_injected();
         let (count, elems) = read_path(path_arr);
         let now = crate::now_ms();

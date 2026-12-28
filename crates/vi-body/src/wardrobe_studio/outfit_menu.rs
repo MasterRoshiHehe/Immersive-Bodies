@@ -41,6 +41,8 @@ const MOST_FOUND: usize = 80;
 const NAMES_AHEAD: usize = 100;
 const BARE_TRIES: u8 = 3;
 const GONE_MS: u64 = 1_000;
+/// The wardrobe's tabs come up just before or after the wardrobe counts as open.
+const TABS_MS: u64 = 2_000;
 
 /// The hood that Spider-Gwen's suit brings itself.
 const OWN_HOOD: u32 = 0x65A5_57A0;
@@ -336,6 +338,8 @@ pub(super) struct Menu {
     seen: Vec<Piece>,
     /// Breast sliders of the tops when they were first shown.
     shapes: RefCell<HashMap<(u32, usize), f32>>,
+    /// The open list of breast presets: the top, what it had before, and the names.
+    presets: Option<(u32, breast_support::Entry, Vec<String>)>,
     /// Hide Underwear.
     hidden: bool,
     /// Underwear in the look that the game put there. It is no part of an outfit, and goes when underwear is hidden.
@@ -390,6 +394,11 @@ fn visit(slot: &mut Option<Visit>, now: u64, in_wardrobe: bool) -> Option<u64> {
     None
 }
 
+/// Whether the wardrobe that has been open for `ms` showed its tabs. A shop that reads the wardrobe's list has none.
+fn has_tabs(now: u64, ms: u64, tabs_at: u64) -> bool {
+    tabs_at != 0 && tabs_at + TABS_MS >= now.saturating_sub(ms)
+}
+
 /// The wardrobe's page has been up for a moment and shows clothes, so the menu can go over it.
 pub(super) fn can_open(now: u64, in_wardrobe: bool) -> bool {
     let open_for = {
@@ -409,11 +418,12 @@ pub(super) fn can_open(now: u64, in_wardrobe: bool) -> bool {
     let list = LAST_CATALOG.load(Ordering::Acquire);
     let sends = trunk::can_send();
     let page = resolve_live_shop_root(0).is_some_and(|(_, r, _)| is_valid_ptr(r));
-    let can = off_our_tab && !stays && is_wardrobe_catalog(list) && sends && page;
+    let tabs = has_tabs(now, ms, WARDROBE_TABS_MS.load(Ordering::Acquire));
+    let can = off_our_tab && !stays && is_wardrobe_catalog(list) && sends && page && tabs;
     // Once per game, to see from a log what kept the menu away.
     static TOLD: AtomicBool = AtomicBool::new(false);
     if !can && !stays && off_our_tab && ms > 3_000 && !TOLD.swap(true, Ordering::AcqRel) {
-        tracing::warn!("vi_body [outfits]: the wardrobe is open but the menu cannot go over it: list {list:08x}, sends {sends}, page {page}");
+        tracing::warn!("vi_body [outfits]: the wardrobe is open but the menu cannot go over it: list {list:08x}, sends {sends}, page {page}, tabs {tabs}");
     }
     can
 }
@@ -514,6 +524,7 @@ impl Menu {
             start: look.clone(),
             seen: look.0.clone(),
             shapes: RefCell::default(),
+            presets: None,
             want: look,
             trial: None,
             tried: HashSet::new(),
@@ -904,7 +915,37 @@ impl Menu {
                 self.changed(now);
                 return Some(format!("Done again: {name}"));
             }
-            ("list", Some(row)) => *list = Some(self.write_list(row)),
+            ("list", Some(row)) => {
+                if let Row::Preset(item) = row {
+                    self.presets = Some((item, breast_support::entry_of(&self.shaped(item)?), breast_support::presets()));
+                }
+                *list = Some(self.write_list(row));
+            }
+            // The first line is what the top had when the list was opened.
+            ("pick", Some(Row::Preset(item))) => {
+                let (_, before, names) = self.presets.as_ref().filter(|p| p.0 == item && self.shaped(item).is_some())?;
+                match b.parse::<usize>().ok()?.checked_sub(1) {
+                    None => breast_support::put_back(item, before.clone()),
+                    Some(n) => breast_support::wear_preset(item, names.get(n)?),
+                }
+            }
+            ("act", Some(Row::Preset(item))) => return self.change_preset(item, b),
+            ("act", Some(Row::SavePreset(item))) => {
+                let name = outfits::tidy_name(b);
+                if name.is_empty() {
+                    return Some("Nothing saved: it needs a name.".to_owned());
+                }
+                return Some(match breast_support::save_preset(&self.shaped(item)?, &name, false) {
+                    Ok(()) => format!("Saved: {name}. Every top has it under {PRESET}."),
+                    Err(why) => why.to_owned(),
+                });
+            }
+            ("act", Some(Row::SaveOver(item))) => {
+                let piece = self.shaped(item)?;
+                let (name, _) = breast_support::preset_of(&piece)?;
+                let done = breast_support::save_preset(&piece, &name, true);
+                return Some(done.map_or_else(str::to_owned, |()| format!("Saved: {name}. Tops that have it already stay as they are.")));
+            }
             ("wear", Some(Row::Category(c))) => self.wear_line(c, b.parse().ok()?, now)?,
             ("act", Some(Row::Kit(kit))) => self.wear_kit(kit, now)?,
             ("pick", Some(Row::Mask(slot))) => return self.choose_mask(slot, b.parse().ok()?),
@@ -956,6 +997,22 @@ impl Menu {
             _ => {}
         }
         None
+    }
+
+    /// `<line of the list> <delete or name:New Name>`
+    fn change_preset(&mut self, item: u32, what: &str) -> Option<String> {
+        let (n, what) = what.split_once(' ')?;
+        let (_, _, names) = self.presets.as_ref().filter(|p| p.0 == item)?;
+        let old = names.get(n.parse::<usize>().ok()?.checked_sub(1)?)?.clone();
+        let new = what.strip_prefix("name:").map(outfits::tidy_name);
+        if new.as_deref() == Some("") || (new.is_none() && what != "delete") {
+            return None;
+        }
+        Some(match (breast_support::rename_preset(&old, new.as_deref()), new) {
+            (Err(why), _) => why.to_owned(),
+            (_, Some(new)) => format!("{old} is {new} now."),
+            (_, None) => format!("Deleted: {old}. Tops that have it stay as they are."),
+        })
     }
 
     fn act(&mut self, act: Act, name: &str, now: u64) -> Option<String> {
@@ -1343,6 +1400,15 @@ impl Menu {
                 let at = is.and_then(|m| masks.iter().position(|i| *i == m.item)).map_or(0, |i| i + 1);
                 put(at, format!("{}.Clothes{:08X}", self.who(), CAT_MASKS), &[], Some("Whichever I Put On"), &masks, &|_| 0);
             }
+            Row::Preset(item) => {
+                let Some((_, _, names)) = &self.presets else { return String::new() };
+                let is = self.shaped(item).and_then(|p| breast_support::preset_of(&p)).filter(|(_, is_same)| *is_same);
+                let at = is.and_then(|(name, _)| names.iter().position(|n| *n == name)).map_or(0, |i| i + 1);
+                let _ = writeln!(out, "{}\t{at}\tLucia.BreastPresets\t\n0\tAs It Is Now", row.id());
+                for (n, name) in names.iter().enumerate() {
+                    let _ = writeln!(out, "{}\t{}", n + 1, clean(name));
+                }
+            }
             _ => {}
         }
         out
@@ -1502,6 +1568,19 @@ impl Menu {
     /// The page with the breast sliders of a top.
     fn shape_rows(&self, out: &mut Vec<Line>, item: u32) {
         let (tab, title) = (self.tab, self.title(item));
+        let Some(piece) = self.shaped(item) else { return };
+        let preset = breast_support::preset_of(&piece);
+        let value = match &preset {
+            Some((name, true)) => name.clone(),
+            Some((name, false)) => format!("{name}, changed"),
+            None if breast_support::set_in(&piece) == 0 => "None".to_owned(),
+            None => "Not saved".to_owned(),
+        };
+        out.push(Line::new(Row::Preset(item), tab, PRESETS, PRESET, value, 'o', ""));
+        out.push(Line::new(Row::SavePreset(item), tab, PRESETS, "Save as a New Preset", String::new(), 'a', "g"));
+        if let Some((name, false)) = preset {
+            out.push(Line::new(Row::SaveOver(item), tab, PRESETS, format!("Save Over {name}"), String::new(), 'a', "q"));
+        }
         for (k, (_, name, kind)) in SHAPE.iter().enumerate() {
             let (Some(s), Some(her)) = (self.slider(item, k), self.slider_or(item, k, true)) else { continue };
             let was = *self.shapes.borrow_mut().entry((item, k)).or_insert(s.value);
@@ -1533,9 +1612,10 @@ impl Menu {
                 }
             }
             if let Some(piece) = self.shaped(item) {
-                let value = match breast_support::set_in(&piece) {
-                    0 => "Her body".to_owned(),
-                    n => format!("{n} set"),
+                let value = match (breast_support::preset_of(&piece), breast_support::set_in(&piece)) {
+                    (Some((name, true)), _) => name,
+                    (_, 0) => "Her body".to_owned(),
+                    (_, n) => format!("{n} set"),
                 };
                 out.push(Line::new(Row::Shape(item), tab, "Pieces", BREAST_SHAPE, value, 'p', ""));
             }
@@ -1665,6 +1745,8 @@ impl Menu {
 
 const SAVED_OUTFITS: &str = "Saved Outfits";
 const BREAST_SHAPE: &str = "Breast Shape";
+const PRESETS: &str = "Presets";
+const PRESET: &str = "Preset";
 
 /// A row of the menu as it is sent.
 struct Line {
@@ -1718,6 +1800,10 @@ enum Row {
     Shape(u32),
     Slider(u32, usize),
     HerOwn(u32),
+    /// On the same page: the list of the presets, and the buttons that save one.
+    Preset(u32),
+    SavePreset(u32),
+    SaveOver(u32),
     Outfit(u32),
     /// The page of the saved outfits.
     Saved,
@@ -1737,6 +1823,9 @@ impl Row {
             Self::Shape(i) => format!("p{i:08x}"),
             Self::Slider(i, k) => format!("s{i:08x}.{k}"),
             Self::HerOwn(i) => format!("h{i:08x}"),
+            Self::Preset(i) => format!("b{i:08x}"),
+            Self::SavePreset(i) => format!("n{i:08x}"),
+            Self::SaveOver(i) => format!("u{i:08x}"),
             Self::Outfit(s) => format!("o{s:08x}"),
             Self::Saved => "psaved".to_owned(),
             Self::Kit(k) => format!("k{k:08x}"),
@@ -1757,6 +1846,9 @@ impl Row {
                 Self::Slider(u32::from_str_radix(item, 16).ok()?, k.parse().ok().filter(|k| *k < SHAPE.len())?)
             }
             "h" => Self::HerOwn(hex()?),
+            "b" => Self::Preset(hex()?),
+            "n" => Self::SavePreset(hex()?),
+            "u" => Self::SaveOver(hex()?),
             "o" => Self::Outfit(hex()?),
             "p" if rest == "saved" => Self::Saved,
             "p" => Self::Shape(hex()?),
@@ -1831,7 +1923,7 @@ mod tests {
 
     #[test]
     fn rows_have_ids_that_come_back() {
-        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::HerOwn(5), Row::Outfit(SLOT), Row::Saved, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
+        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Outfit(SLOT), Row::Saved, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
             assert_eq!(Row::from_id(&row.id()), Some(row));
         }
         assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot"), Row::from_id("s000000c8.12"), Row::from_id("s000000c8")), (None, None, None, None, None, None, None));
@@ -1848,6 +1940,7 @@ mod tests {
         do_it(m, "page\tp000000c8");
         assert!(state(m).contains("\npage\t\n"));
         // An old file with nothing but a support.
+        breast_support::tests::forget(&[200]);
         breast_support::tests::support(200, 0.5);
         assert_eq!(line(m, "p000000c8"), "r\tp000000c8\t3\tPieces\tBreast Shape\tHer body\tp\t");
         assert!(state(m).contains("\nshaped\t000000c8\n"));
@@ -1855,7 +1948,7 @@ mod tests {
         do_it(m, "page\tp000000c8");
         assert_eq!((m.tab, state(m).contains("\npage\tBreast Shape\n")), (worn, true));
         let rows = m.rows();
-        assert_eq!((rows.len(), rows[0].name.as_str(), rows.last().unwrap().name.as_str()), (SHAPE.len() + 1, "Breast Sag", "Same as Her Body"));
+        assert_eq!((rows.len(), rows[2].name.as_str(), rows.last().unwrap().name.as_str()), (SHAPE.len() + 3, "Breast Sag", "Same as Her Body"));
         for (_, name, kind) in SHAPE {
             assert!(!name.is_empty() && race_menu::slider(kind, &mut breast_support::body()).is_some(), "{name}");
         }
@@ -1886,6 +1979,57 @@ mod tests {
         do_it(m, "act\th000000c8\t");
         assert_eq!(m.open_page(), None, "this one is only known from the file");
         assert!(m.undo.is_empty(), "clothes only");
+    }
+
+    #[test]
+    fn a_tops_sliders_go_on_another_top_by_name() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        // The shirt 200 and the jacket 101 are both over the chest.
+        breast_support::tests::forget(&[200, 101]);
+        [200, 101].iter().for_each(|i| breast_support::tests::support(*i, 0.5));
+        do_it(m, "page\tp000000c8");
+        let preset = |m: &Menu, id: &str| line(m, id).split('\t').nth(5).unwrap_or("-").to_owned();
+        assert_eq!(preset(m, "b000000c8"), "None");
+        assert!(do_it(m, "act\tn000000c8\t  ").unwrap().contains("needs a name"));
+        do_it(m, "set\ts000000c8.1\t0.5");
+        do_it(m, "set\ts000000c8.0\t-1");
+        assert_eq!((preset(m, "b000000c8"), line(m, "u000000c8")), ("Not saved".to_owned(), String::new()));
+        assert!(do_it(m, "act\tn000000c8\tTight").unwrap().starts_with("Saved: Tight."));
+        assert_eq!(do_it(m, "act\tn000000c8\ttight").unwrap(), "There is a preset with this name already.");
+        assert_eq!(preset(m, "b000000c8"), "Tight");
+        // Another top: shown while its line is looked at, and gone again with the first line.
+        do_it(m, "tab\t3");
+        assert!(line(m, "p000000c8").contains("\tBreast Shape\tTight\t"));
+        do_it(m, "page\tp00000065");
+        do_it(m, "set\ts00000065.2\t0.25");
+        assert_eq!(list(m, "b00000065"), "b00000065\t0\tLucia.BreastPresets\t\n0\tAs It Is Now\n1\tTight\n");
+        do_it(m, "pick\tb00000065\t1");
+        let at = |m: &Menu, k: usize| m.slider(101, k).unwrap().value;
+        assert_eq!((at(m, 0), at(m, 1), at(m, 2), preset(m, "b00000065")), (-1.0, 0.5, 0.0, "Tight".to_owned()));
+        do_it(m, "pick\tb00000065\t0");
+        assert_eq!((at(m, 1), at(m, 2), preset(m, "b00000065")), (0.0, 0.25, "Not saved".to_owned()));
+        do_it(m, "pick\tb00000065\t9");
+        do_it(m, "pick\tb00000065\t1");
+        assert!(list(m, "b00000065").starts_with("b00000065\t1\t"));
+        // Changed after that: the preset and the other top stay as they are until it is saved over.
+        do_it(m, "set\ts00000065.1\t1");
+        assert_eq!((preset(m, "b00000065"), line(m, "u00000065").split('\t').nth(4)), ("Tight, changed".to_owned(), Some("Save Over Tight")));
+        assert_eq!(m.slider(200, 1).unwrap().value, 0.5);
+        assert!(do_it(m, "act\tu00000065\t").unwrap().starts_with("Saved: Tight."));
+        assert_eq!((preset(m, "b00000065"), line(m, "u00000065")), ("Tight".to_owned(), String::new()));
+        do_it(m, "page\tp000000c8");
+        assert_eq!((preset(m, "b000000c8"), m.slider(200, 1).unwrap().value), ("Tight, changed".to_owned(), 0.5));
+        // A new name goes to the tops that have it, and a deleted one leaves them their sliders.
+        list(m, "b000000c8");
+        assert_eq!(do_it(m, "act\tb000000c8\t1 name:Sports Bra").unwrap(), "Tight is Sports Bra now.");
+        assert_eq!(preset(m, "b000000c8"), "Sports Bra, changed");
+        assert_eq!(do_it(m, "act\tb000000c8\t0 delete"), None);
+        list(m, "b000000c8");
+        assert!(do_it(m, "act\tb000000c8\t1 delete").unwrap().starts_with("Deleted: Sports Bra."));
+        assert_eq!((preset(m, "b000000c8"), m.slider(200, 1).unwrap().value), ("Not saved".to_owned(), 0.5));
+        breast_support::tests::forget(&[200, 101]);
     }
 
     #[test]
@@ -2098,6 +2242,19 @@ mod tests {
     }
 
     #[test]
+    fn a_shop_that_reads_the_wardrobes_list_is_no_wardrobe() {
+        // As in the logs of 2026-12-25: at home the tabs are up 0.1 s before the wardrobe counts as open.
+        assert!(has_tabs(100_500, 440, 100_000) && has_tabs(100_500, 440, 100_200));
+        assert!(!has_tabs(100_500, 440, 0), "never at a wardrobe in this game");
+        assert!(!has_tabs(900_500, 440, 100_000), "at home before, now in a shop");
+        let shop = 0x3A7D_C748;
+        assert!(is_shops_look(true, true, shop));
+        assert!(!is_shops_look(false, true, shop), "the wardrobe reads its list before its page is up");
+        assert!(!is_shops_look(true, false, shop), "a shop's list that was read with no page up");
+        assert!(!is_shops_look(true, true, CAT_WARDROBE_LUCIA) && !is_shops_look(true, true, 0));
+    }
+
+    #[test]
     fn pieces_go_off_and_on_again() {
         let _g = alone();
         let mut h = Heap::default();
@@ -2253,13 +2410,17 @@ mod tests {
             do_it(m, &format!("tab\t{t}"));
             write(format!("outfit-{t}.txt"), format!("open\t1\nnotice\t0 \n{}", state(m)));
         }
+        breast_support::tests::forget(&[200]);
         breast_support::tests::support(200, 0.5);
         do_it(m, &format!("tab\t{}", m.tabs().len() - 1));
         write("outfit-worn-top.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
         do_it(m, "page\tp000000c8");
         do_it(m, "set\ts000000c8.1\t0.5");
+        ["Sports Bra", "Tight Crop Top", "Loose Shirt"].iter().for_each(|n| _ = do_it(m, &format!("act\tn000000c8\t{n}")));
+        do_it(m, "set\ts000000c8.2\t0.25");
+        write("outfit-presets.txt".to_owned(), list(m, "b000000c8"));
         write("outfit-shape.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
-        breast_support::clear(200);
+        breast_support::tests::forget(&[200]);
         do_it(m, "page\tpsaved");
         write("outfit-saved.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
         write("outfit-list.txt".to_owned(), list(m, "c1"));

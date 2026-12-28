@@ -8,9 +8,13 @@
 //!
 //! A slider that is set takes the place of the one of her body while the piece is worn; the others stay hers. With two
 //! such pieces on, the one that was changed last (`set`, a count) wins, so that a change always shows.
+//!
+//! `breast_presets.json` `{"presets": {"Tight": {...}}}` has such entries under a name, to put on other pieces
+//! ([`save_preset`], [`wear_preset`]). A piece gets a copy, and remembers the name (`preset`). What an entry has that is
+//! not known here is kept and goes along.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -22,6 +26,7 @@ use crate::wardrobe_naked::WornPiece;
 /// Of the slider and the file: 0 holds nothing, 1 holds the breasts fully up against their hang, 2 is a push-up.
 pub const SUPPORT_RANGE: (f32, f32) = (0.0, 2.0);
 pub const FILE: &str = "breast_support.json";
+const PRESETS_FILE: &str = "breast_presets.json";
 const POLL_MS: u64 = 500;
 
 /// Bras, the plain top the game puts below clothes, swimsuits.
@@ -80,6 +85,51 @@ pub(crate) struct Entry {
     sliders: Sliders,
     /// Higher: changed later.
     set: u32,
+    /// The preset it was taken from or saved as.
+    preset: Option<String>,
+    /// What this version does not know.
+    more: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Entry {
+    fn is_empty(&self) -> bool {
+        self.support.is_none() && self.sliders.is_empty() && self.more.is_empty()
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        (self.support, &self.sliders, &self.more) == (other.support, &other.sliders, &other.more)
+    }
+
+    fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let number = |v: &serde_json::Value| v.as_f64().filter(|f| f.is_finite()).map(|f| f as f32);
+        let support = |v| number(v).map(|x| x.clamp(SUPPORT_RANGE.0, SUPPORT_RANGE.1));
+        let Some(o) = v.as_object() else {
+            return support(v).map(|x| Self { support: Some(x), ..Default::default() });
+        };
+        let is_known = |k: &str| ["support", "set", "preset"].contains(&k) || SLIDERS.contains(&k);
+        Some(Self {
+            support: o.get("support").and_then(support),
+            sliders: SLIDERS.iter().filter_map(|&s| Some((s, number(o.get(s)?)?))).collect(),
+            set: o.get("set").and_then(|n| n.as_u64()).map_or(0, |n| n.min(u64::from(u32::MAX / 2)) as u32),
+            preset: o.get("preset").and_then(|n| n.as_str()).map(str::to_owned),
+            more: o.iter().filter(|(k, _)| !is_known(k)).map(|(k, v)| (k.clone(), v.clone())).collect(),
+        })
+    }
+
+    /// A support alone is written as the number that it always was.
+    fn to_json(&self) -> serde_json::Value {
+        let number = |x: f32| serde_json::Value::from((f64::from(x) * 1000.0).round() / 1000.0);
+        let support = self.support.map(number);
+        if self.sliders.is_empty() && self.more.is_empty() && self.preset.is_none() {
+            return support.unwrap_or_default();
+        }
+        let mut all = self.more.clone();
+        all.extend(self.sliders.iter().map(|(k, &x)| ((*k).to_owned(), number(x))));
+        all.extend(support.map(|x| ("support".to_owned(), x)));
+        all.extend(self.preset.clone().map(|n| ("preset".to_owned(), n.into())));
+        all.insert("set".to_owned(), self.set.into());
+        all.into()
+    }
 }
 
 /// The sliders that the worn pieces set.
@@ -117,6 +167,8 @@ struct Runtime {
     items: Items,
     /// Changed by the menu and not in the file yet.
     unsaved: bool,
+    /// By name. `None`: not read yet.
+    presets: Option<BTreeMap<String, Entry>>,
     /// Her body without what the clothes set, for the menu.
     body: Option<BodyPreset>,
     /// By ped: what was put on last.
@@ -139,17 +191,7 @@ pub(crate) fn parse(text: &str) -> Option<Items> {
     let mut out = BTreeMap::new();
     if let Some(list) = root.as_object()?.get("items").and_then(|v| v.as_object()) {
         for (k, v) in list {
-            let number = |v: &serde_json::Value| v.as_f64().filter(|f| f.is_finite()).map(|f| f as f32);
-            let support = |v| number(v).map(|x| x.clamp(SUPPORT_RANGE.0, SUPPORT_RANGE.1));
-            let entry = match v.as_object() {
-                Some(o) => Some(Entry {
-                    support: o.get("support").and_then(support),
-                    sliders: SLIDERS.iter().filter_map(|&s| Some((s, number(o.get(s)?)?))).collect(),
-                    set: o.get("set").and_then(|n| n.as_u64()).map_or(0, |n| n.min(u64::from(u32::MAX / 2)) as u32),
-                }),
-                None => support(v).map(|x| Entry { support: Some(x), ..Default::default() }),
-            };
-            let (Some(key), Some(entry)) = (crate::garment_fixes::parse_key(k), entry) else {
+            let (Some(key), Some(entry)) = (crate::garment_fixes::parse_key(k), Entry::from_json(v)) else {
                 tracing::warn!("vi_body [breast support]: entry {k:?} skipped (0xITEM or 0xITEM:0xVARIANT, a number or sliders)");
                 continue;
             };
@@ -163,16 +205,7 @@ fn write(items: &Items) -> String {
     let list: serde_json::Map<_, _> = items
         .iter()
         .map(|(&(item, variant), entry)| {
-            let number = |x: f32| serde_json::Value::from((f64::from(x) * 1000.0).round() / 1000.0);
-            let key = variant.map_or_else(|| format!("0x{item:08X}"), |v| format!("0x{item:08X}:0x{v:08X}"));
-            let support = entry.support.map(number);
-            if entry.sliders.is_empty() {
-                return (key, support.unwrap_or_default());
-            }
-            let mut all: serde_json::Map<_, _> = entry.sliders.iter().map(|(k, &x)| ((*k).to_owned(), number(x))).collect();
-            all.extend(support.map(|x| ("support".to_owned(), x)));
-            all.insert("set".to_owned(), entry.set.into());
-            (key, all.into())
+            (variant.map_or_else(|| format!("0x{item:08X}"), |v| format!("0x{item:08X}:0x{v:08X}")), entry.to_json())
         })
         .collect();
     format!("{:#}\n", serde_json::json!({ "items": list }))
@@ -190,13 +223,20 @@ pub(crate) fn set(piece: &WornPiece, slider: &'static str, to: Option<f32>) {
         if slider == SAG && to.is_none() {
             entry.support = None;
         }
-        entry.set = rt.items.values().map(|e| e.set).max().unwrap_or(0) + 1;
-        rt.items.retain(|k, _| k.0 != piece.item);
-        if entry.support.is_some() || !entry.sliders.is_empty() {
-            rt.items.insert((piece.item, None), entry);
-        }
-        rt.unsaved = true;
+        rt.put(piece.item, entry);
     });
+}
+
+impl Runtime {
+    /// The entry of the piece in every style, as the one that was changed last.
+    fn put(&mut self, item: u32, mut entry: Entry) {
+        entry.set = self.items.values().map(|e| e.set).max().unwrap_or(0) + 1;
+        self.items.retain(|k, _| k.0 != item);
+        if !entry.is_empty() {
+            self.items.insert((item, None), entry);
+        }
+        self.unsaved = true;
+    }
 }
 
 /// The piece leaves her breasts as they are, but for what its kind holds up.
@@ -205,6 +245,110 @@ pub(crate) fn clear(item: u32) {
         rt.items.retain(|k, _| k.0 != item);
         rt.unsaved = true;
     });
+}
+
+/// What the piece has now, to be put back with [`put_back`].
+pub(crate) fn entry_of(piece: &WornPiece) -> Entry {
+    with_rt(|rt| entry_in(&rt.items, piece).cloned().unwrap_or_default())
+}
+
+pub(crate) fn put_back(item: u32, entry: Entry) {
+    with_rt(|rt| rt.put(item, entry));
+}
+
+fn presets_path() -> Option<PathBuf> {
+    crate::state::body_root().map(|r| r.join(PRESETS_FILE))
+}
+
+/// An unreadable file is put aside, not lost.
+fn read_presets(path: &Path) -> BTreeMap<String, Entry> {
+    let Ok(text) = std::fs::read_to_string(path) else { return BTreeMap::new() };
+    let root: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let Some(list) = root.get("presets").and_then(|v| v.as_object()) else {
+        tracing::warn!("vi_body [breast support]: {PRESETS_FILE} does not parse; a copy is kept beside it");
+        let _ = std::fs::copy(path, path.with_extension("json.broken"));
+        return BTreeMap::new();
+    };
+    list.iter().filter_map(|(name, v)| Some((name.clone(), Entry::from_json(v)?))).collect()
+}
+
+fn with_presets<R>(f: impl FnOnce(&mut Runtime, &mut BTreeMap<String, Entry>) -> R) -> R {
+    with_rt(|rt| {
+        let mut all = rt.presets.take().unwrap_or_else(|| presets_path().map_or_else(BTreeMap::new, |p| read_presets(&p)));
+        let out = f(rt, &mut all);
+        rt.presets = Some(all);
+        out
+    })
+}
+
+fn keep_presets(all: &BTreeMap<String, Entry>) {
+    let list: serde_json::Map<_, _> = all.iter().map(|(name, e)| (name.clone(), e.to_json())).collect();
+    if let Some(Err(e)) = presets_path().map(|p| body_core::write_json_atomic(&p, &serde_json::json!({ "presets": list }))) {
+        tracing::warn!("vi_body [breast support]: {PRESETS_FILE} not saved: {e}");
+    }
+}
+
+/// The names of the presets, as they are listed.
+pub(crate) fn presets() -> Vec<String> {
+    let mut names: Vec<_> = with_presets(|_, all| all.keys().cloned().collect());
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
+/// The preset that the piece has, and whether it is still as it was saved.
+pub(crate) fn preset_of(piece: &WornPiece) -> Option<(String, bool)> {
+    with_presets(|rt, all| {
+        let entry = entry_in(&rt.items, piece)?;
+        let name = entry.preset.clone()?;
+        let is_same = all.get(&name)?.is_same(entry);
+        Some((name, is_same))
+    })
+}
+
+/// Saves what the piece has under the name. With `over`, in place of what the name has.
+pub(crate) fn save_preset(piece: &WornPiece, name: &str, over: bool) -> Result<(), &'static str> {
+    with_presets(|rt, all| {
+        let Some(mut entry) = entry_in(&rt.items, piece).filter(|e| !e.is_empty()).cloned() else {
+            return Err("There is nothing to save yet: move a slider first.");
+        };
+        if !over && all.keys().any(|n| n.to_lowercase() == name.to_lowercase()) {
+            return Err("There is a preset with this name already.");
+        }
+        entry.preset = None;
+        all.insert(name.to_owned(), Entry { set: 0, ..entry.clone() });
+        keep_presets(all);
+        entry.preset = Some(name.to_owned());
+        rt.put(piece.item, entry);
+        Ok(())
+    })
+}
+
+/// The piece gets everything that the preset has, in place of its own.
+pub(crate) fn wear_preset(item: u32, name: &str) {
+    with_presets(|rt, all| {
+        if let Some(entry) = all.get(name) {
+            rt.put(item, Entry { preset: Some(name.to_owned()), ..entry.clone() });
+        }
+    });
+}
+
+/// `None` deletes it. The pieces that have it keep their sliders.
+pub(crate) fn rename_preset(name: &str, to: Option<&str>) -> Result<(), &'static str> {
+    with_presets(|rt, all| {
+        if to.is_some_and(|to| all.keys().any(|n| n != name && n.to_lowercase() == to.to_lowercase())) {
+            return Err("There is a preset with this name already.");
+        }
+        let entry = all.remove(name).ok_or("It is gone already.")?;
+        if let Some(to) = to {
+            all.insert(to.to_owned(), entry);
+        }
+        keep_presets(all);
+        for e in rt.items.values_mut().filter(|e| e.preset.as_deref() == Some(name)) {
+            e.preset = to.map(str::to_owned);
+        }
+        rt.unsaved = true;
+        Ok(())
+    })
 }
 
 /// A slider of the piece, if it is set.
@@ -369,7 +513,7 @@ pub(crate) mod tests {
         assert!(std::fs::read_to_string(&file).unwrap().contains("F001"), "not at every step of the slider");
         poll(10_600, &root);
         let text = std::fs::read_to_string(&file).unwrap();
-        let entry = Entry { support: Some(0.9), sliders: Sliders::from([("gcbreasts", 1.5), (SAG, 0.7)]), set: 2 };
+        let entry = Entry { support: Some(0.9), sliders: Sliders::from([("gcbreasts", 1.5), (SAG, 0.7)]), set: 2, ..Default::default() };
         assert_eq!(parse(&text).unwrap(), BTreeMap::from([((0xF002, None), entry)]), "{text}");
         poll(11_200, &root);
         assert_eq!((support_of(&tee(0xF001, 1)), support_of(&tee(0xF002, 5))), (Some(0.5), Some(0.9)));
@@ -418,6 +562,35 @@ pub(crate) mod tests {
             let (a, b) = (crate::sag_shape::hold(sag, support), crate::sag_shape::hold(held_sag(sag, support), 0.0));
             assert!((a.height - b.height).abs() < 0.03 && (a.turn - b.turn).abs() < 1e-5, "{sag} {support}");
         }
+    }
+
+    /// Without presets, and nothing set for these pieces.
+    pub(crate) fn forget(items: &[u32]) {
+        with_rt(|rt| {
+            rt.presets = Some(BTreeMap::new());
+            rt.items.retain(|k, _| !items.contains(&k.0));
+        });
+    }
+
+    #[test]
+    fn presets_keep_what_is_not_known_and_read_back() {
+        let e = Entry::from_json(&serde_json::json!({"support": 0.4, "sag": 0.5, "tightness": 1.25, "deep": {"a": [1]}, "set": 3, "preset": "Tight"})).unwrap();
+        assert_eq!((e.more.len(), e.preset.as_deref(), e.sliders.len()), (2, Some("Tight"), 1));
+        assert_eq!(Entry::from_json(&e.to_json()).unwrap(), e);
+        let alone = Entry::from_json(&serde_json::json!({"tightness": 2})).unwrap();
+        assert!(!alone.is_empty() && !alone.is_same(&e), "a value of a later version is worth keeping alone");
+        assert!(e.is_same(&Entry { set: 9, preset: None, ..e.clone() }));
+
+        let root = std::env::temp_dir().join(format!("vi_breast_presets_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join(PRESETS_FILE);
+        assert!(read_presets(&file).is_empty());
+        std::fs::write(&file, r#"{"presets": {"Tight": {"sag": -0.5, "tightness": 1}, "Old": 0.8}}"#).unwrap();
+        let all = read_presets(&file);
+        assert_eq!((all.len(), all["Tight"].sliders[SAG], all["Old"].support), (2, -0.5, Some(0.8)));
+        std::fs::write(&file, "{").unwrap();
+        assert!(read_presets(&file).is_empty() && root.join("breast_presets.json.broken").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
