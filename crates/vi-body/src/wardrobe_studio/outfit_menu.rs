@@ -65,8 +65,10 @@ pub(super) const SHAPE: [(&str, &str, WardrobeRowKind); breast_support::SLIDERS.
     (breast_support::SOFTNESS, "Breast Bounce Softness", WardrobeRowKind::BreastSoftness),
     (breast_support::SETTLING, "Breast Bounce Settling", WardrobeRowKind::BreastSettling),
     (breast_support::WEIGHT, "Breast Weight", WardrobeRowKind::BreastWeight),
-    (breast_support::UP_DOWN, "Breast Swing Up/Down", WardrobeRowKind::BreastUpDown),
-    (breast_support::BACK_FORTH, "Breast Swing Back/Forth", WardrobeRowKind::BreastBackForth),
+    (breast_support::UP, "Breast Swing Up", WardrobeRowKind::BreastUp),
+    (breast_support::DOWN, "Breast Swing Down", WardrobeRowKind::BreastDown),
+    (breast_support::FORWARD, "Breast Swing Forward", WardrobeRowKind::BreastForward),
+    (breast_support::BACK, "Breast Swing Back", WardrobeRowKind::BreastBack),
     (breast_support::LEFT_RIGHT, "Breast Swing Left/Right", WardrobeRowKind::BreastLeftRight),
 ];
 

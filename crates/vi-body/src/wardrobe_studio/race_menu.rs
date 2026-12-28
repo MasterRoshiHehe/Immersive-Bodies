@@ -279,8 +279,8 @@ fn heading(row: WardrobeRowKind) -> Option<&'static str> {
         W::WaistBone => "Waist",
         W::ThighBone | W::CalfBone => "Legs",
         W::PenisLength | W::PenisGirth | W::PenisHead | W::ScrotumSize => "Anatomy",
-        W::BreastBounce | W::BreastSoftness | W::BreastSettling | W::BreastWeight | W::BreastSag | W::BreastUpDown | W::BreastBackForth
-        | W::BreastLeftRight | W::ButtBounce | W::ButtSoftness | W::ButtSettling | W::ButtHeight => "Motion",
+        W::BreastBounce | W::BreastSoftness | W::BreastSettling | W::BreastWeight | W::BreastSag | W::BreastUp | W::BreastDown
+        | W::BreastForward | W::BreastBack | W::BreastLeftRight | W::ButtBounce | W::ButtSoftness | W::ButtSettling | W::ButtHeight => "Motion",
         W::Uncapped => "Limits",
         W::NormalTier | W::Cellulite | W::StretchmarksStyle | W::Stretchmarks | W::TanlinesStyle | W::Tanlines
         | W::BodySweat | W::BodyOil => "Skin Details",
@@ -422,8 +422,10 @@ fn motion(row: WardrobeRowKind, c: &mut BodyPhysicsConfig) -> Option<(&mut f32, 
         W::BreastSettling => (&mut c.settling, 0.0, 1.0),
         W::BreastWeight => (&mut c.breast_weight, jiggle::WEIGHT_RANGE.0, jiggle::WEIGHT_RANGE.1),
         W::BreastSag => (&mut c.sag, jiggle::SAG_RANGE.0, jiggle::SAG_RANGE.1),
-        W::BreastUpDown => (&mut c.swing_up_down, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
-        W::BreastBackForth => (&mut c.swing_back_forth, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
+        W::BreastUp => (&mut c.swing_up, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
+        W::BreastDown => (&mut c.swing_down, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
+        W::BreastForward => (&mut c.swing_forward, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
+        W::BreastBack => (&mut c.swing_back, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
         W::BreastLeftRight => (&mut c.swing_left_right, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),
         W::ButtSoftness => (&mut c.butt_softness, 0.0, 1.0),
         W::ButtSettling => (&mut c.butt_settling, 0.0, 1.0),
@@ -2153,6 +2155,20 @@ mod tests {
         LAST_CATALOG.store(before, Ordering::Release);
         assert!(in_shop_menu(false, 0x9D28_EA9C));
         assert!(in_shop_menu(true, 0));
+    }
+
+    /// Up and down, forward and back: each slider moves its own side and no other.
+    #[test]
+    fn each_side_of_the_swing_has_its_own_slider() {
+        use WardrobeRowKind as W;
+        let sides = [W::BreastUp, W::BreastDown, W::BreastForward, W::BreastBack, W::BreastLeftRight];
+        for (n, kind) in sides.into_iter().enumerate() {
+            assert!(FEMALE_ROWS.contains(&kind) && outfit_menu::SHAPE.iter().any(|s| s.2 == kind), "in both menus: {kind:?}");
+            let mut c = BodyPhysicsConfig::default();
+            *motion(kind, &mut c).unwrap().0 = 2.5;
+            let is = [c.swing_up, c.swing_down, c.swing_forward, c.swing_back, c.swing_left_right];
+            assert_eq!(is, std::array::from_fn(|i| if i == n { 2.5 } else { 1.0 }), "{kind:?}");
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use body_core::BodyPhysicsConfig;
 use serde_json::{Map, Value};
 
-use crate::breast_support::{BACK_FORTH, BOUNCE, LEFT_RIGHT, SAG, SETTLING, SOFTNESS, UP_DOWN, WEIGHT};
+use crate::breast_support::{BACK, BOUNCE, DOWN, FORWARD, LEFT_RIGHT, SAG, SETTLING, SOFTNESS, UP, WEIGHT};
 
 const FILE: &str = "physics_presets.json";
 const HEIGHT: &str = "height_mm";
@@ -30,14 +30,16 @@ pub(crate) type Values = BTreeMap<&'static str, f32>;
 /// A setting of physics.json by its name in a preset.
 type Field = (&'static str, fn(&mut BodyPhysicsConfig) -> &mut f32);
 
-const BREASTS: [Field; 8] = [
+const BREASTS: [Field; 10] = [
     (BOUNCE, |c| &mut c.breast),
     (SOFTNESS, |c| &mut c.softness),
     (SETTLING, |c| &mut c.settling),
     (WEIGHT, |c| &mut c.breast_weight),
     (SAG, |c| &mut c.sag),
-    (UP_DOWN, |c| &mut c.swing_up_down),
-    (BACK_FORTH, |c| &mut c.swing_back_forth),
+    (UP, |c| &mut c.swing_up),
+    (DOWN, |c| &mut c.swing_down),
+    (FORWARD, |c| &mut c.swing_forward),
+    (BACK, |c| &mut c.swing_back),
     (LEFT_RIGHT, |c| &mut c.swing_left_right),
 ];
 const BUTT: [Field; 4] = [
@@ -136,7 +138,14 @@ impl Store {
         let (_, preset) = self.list(part).find(|(n, _)| *n == name)?;
         let mut values = part.of(BodyPhysicsConfig::default());
         for (k, v) in &mut values {
-            if let Some(x) = preset.get(*k).and_then(Value::as_f64).filter(|x| x.is_finite()) {
+            // A preset from before up and down (forward and back) were apart has one value for both.
+            let both = match *k {
+                UP | DOWN => Some("swing_up_down"),
+                FORWARD | BACK => Some("swing_back_forth"),
+                _ => None,
+            };
+            let number = |key: &str| preset.get(key).and_then(Value::as_f64).filter(|x| x.is_finite());
+            if let Some(x) = number(k).or_else(|| both.and_then(number)) {
                 *v = x as f32;
             }
         }
@@ -303,11 +312,23 @@ pub(crate) mod tests {
     fn a_file_from_hand_or_from_later_is_read_and_kept() {
         let _g = alone();
         let text = r#"{"breasts": {"Odd": {"bounce": 9, "what": 1}, "Bad": 3}, "thighs": {}}"#;
-        let Value::Object(all) = serde_json::from_str(text).unwrap() else { panic!() };
-        with_store(|s| s.all = all);
+        let all_again = || {
+            let Value::Object(all) = serde_json::from_str(text).unwrap() else { panic!() };
+            all
+        };
+        with_store(|s| s.all = all_again());
         assert_eq!(values(Part::Breasts, "Odd").unwrap()[BOUNCE], 2.0);
         assert_eq!(values(Part::Breasts, "Odd").unwrap()[SOFTNESS], 0.5);
         assert!(values(Part::Breasts, "Bad").is_some() && names(Part::Butt).is_empty());
+        // Saved before up and down (forward and back) were apart: each side starts at the one value.
+        let text = r#"{"breasts": {"Old": {"swing_up_down": 2, "swing_back_forth": 0.5}, "Both": {"swing_up_down": 2, "swing_up": 0.5}}}"#;
+        let Value::Object(old) = serde_json::from_str(text).unwrap() else { panic!() };
+        with_store(|s| s.all = old);
+        let o = values(Part::Breasts, "Old").unwrap();
+        assert_eq!([o[UP], o[DOWN], o[FORWARD], o[BACK]], [2.0, 2.0, 0.5, 0.5]);
+        let b = values(Part::Breasts, "Both").unwrap();
+        assert_eq!([b[UP], b[DOWN], b[FORWARD], b[BACK]], [0.5, 2.0, 1.0, 1.0]);
+        with_store(|s| s.all = all_again());
         save(Part::Breasts, BODY, "Odd", &Part::Breasts.of(BodyPhysicsConfig::default()), true).unwrap();
         with_store(|s| assert!(s.all["breasts"]["Odd"]["what"] == 1 && s.all["breasts"]["Odd"]["bounce"] == 1.0 && s.all.contains_key("thighs")));
 

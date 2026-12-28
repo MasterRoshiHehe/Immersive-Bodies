@@ -108,6 +108,9 @@ const WIDE_BRAKE_FROM: f32 = 0.4;
 const WIDE_BRAKE: f32 = 8.0;
 /// The brake comes in over this much range past 100% (100% itself is as before).
 const WIDE_BRAKE_IN: f32 = 0.25;
+/// Swing (m, in the spring's own measure) over which the range of one side eases into the other's at its place. Wide
+/// enough that a side set far narrower than the other does not turn the swing back sharply at its end.
+const SIDE_EASE: f32 = 0.04;
 /// Gravity in the skeleton's own space.
 const DOWN: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 };
 /// Of the three swing-range sliders and physics.json.
@@ -177,15 +180,30 @@ const FOLLOWERS: [(u32, usize, f32); 39] = [
 
 /// Breast, butt, breast softness and settling, butt height in mm, butt softness and settling, hand contact (1/0),
 /// forearm contact (1/0), hand push in mm, hand grip, hang, how much tops shape the breasts (`f32` bits). Read on the posing thread without a lock.
-static CONFIG: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+static CONFIG: [AtomicU32; 21] = [const { AtomicU32::new(0) }; 21];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
 /// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), 1 for two layers over the chest, and
 /// how much the clothes hold the breasts up (`breast_support`, `f32` bits), then the bounce, softness, settling and sag of
 /// the worn top (not a number: none of its own), for each of `SKELS`.
-static ROOMS: [[AtomicU32; 12]; MAX_SETS] = [const {
+static ROOMS: [[AtomicU32; 14]; MAX_SETS] = [const {
     const NAN: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
-    [AtomicU32::new(0x3F80_0000), AtomicU32::new(0x3F80_0000), AtomicU32::new(0), AtomicU32::new(0), NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN]
+    [
+        AtomicU32::new(0x3F80_0000),
+        AtomicU32::new(0x3F80_0000),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        NAN,
+        NAN,
+        NAN,
+        NAN,
+        NAN,
+        NAN,
+        NAN,
+        NAN,
+        NAN,
+        NAN,
+    ]
 }; MAX_SETS];
 /// Way of each breast (left, right) that the worn top gives it, in its parent bone's axes (`top_press`, `f32` bits).
 static PRESSES: [[AtomicU32; 6]; MAX_SETS] = [const { [const { AtomicU32::new(0) }; 6] }; MAX_SETS];
@@ -226,6 +244,10 @@ pub fn config() -> BodyPhysicsConfig {
         swing_back_forth: v(14),
         swing_left_right: v(15),
         breast_weight: v(16),
+        swing_up: v(17),
+        swing_down: v(18),
+        swing_forward: v(19),
+        swing_back: v(20),
         ..BodyPhysicsConfig::default()
     }
 }
@@ -251,6 +273,10 @@ pub fn set_config(cfg: BodyPhysicsConfig) {
         c.swing_back_forth,
         c.swing_left_right,
         c.breast_weight,
+        c.swing_up,
+        c.swing_down,
+        c.swing_forward,
+        c.swing_back,
     ];
     for (cell, v) in CONFIG.iter().zip(all) {
         cell.store(v.to_bits(), Ordering::Relaxed);
@@ -485,33 +511,49 @@ fn spring(softness: f32, settling: f32, big: f32) -> (f32, f32) {
 }
 
 /// Damped spring towards `target` for `dt` seconds (semi-implicit Euler, 240 steps a second).
-/// The breast's own up/down, back/forth and left/right, and how far it swings along each (1 = as before). A wider
-/// range is a softer spring along that way (pull / range, damping / sqrt(range): it settles the same), so a swing
-/// along it goes further and slower.
+/// The breast's own up/down, back/forth and left/right, and how far it swings along each (1 = as before), on each
+/// side of its place: up and down, forward and back, and the same both ways to the sides. A wider range is a softer
+/// spring along that way (pull / range, damping / sqrt(range): it settles the same), so a swing along it goes further
+/// and slower.
 #[derive(Clone, Copy)]
 struct Ways {
     dir: [Vec3; 3],
-    range: [f32; 3],
+    /// Along `dir` (up, forward, to the side), then against it (down, back, to the other side).
+    range: [[f32; 2]; 3],
 }
 
 impl Ways {
-    const SAME: Ways = Ways { dir: [Vec3::ZERO; 3], range: [1.0; 3] };
+    const SAME: Ways = Ways { dir: [Vec3::ZERO; 3], range: [[1.0; 2]; 3] };
 
     /// Up (against gravity, square to where it points), forward (where it points), and to the side.
-    fn of(points: Option<Vec3>, range: [f32; 3]) -> Ways {
-        let range = range.map(|r| if r.is_finite() { r.clamp(SWING_RANGE.0, SWING_RANGE.1) } else { 1.0 });
+    fn of(points: Option<Vec3>, range: [[f32; 2]; 3]) -> Ways {
+        let range = range.map(|way| way.map(|r| if r.is_finite() { r.clamp(SWING_RANGE.0, SWING_RANGE.1) } else { 1.0 }));
         let fw = points.filter(|d| finite(*d) && d.len() > 1e-4).map_or(Vec3::new(0.0, -1.0, 0.0), |d| d.normalize());
         let up = DOWN.scale(-1.0).sub(fw.scale(-DOWN.dot(fw)));
-        if range == [1.0; 3] || up.len() < 1e-3 {
+        if range == [[1.0; 2]; 3] || up.len() < 1e-3 {
             return Ways::SAME;
         }
         let up = up.normalize();
         Ways { dir: [up, fw, fw.cross(up)], range }
     }
 
+    fn is_same(&self) -> bool {
+        self.range == [[1.0; 2]; 3]
+    }
+
     /// The widest range, for how far the limits go.
     fn widest(&self) -> f32 {
-        self.range.iter().fold(1.0f32, |m, r| m.max(*r))
+        self.range.iter().flatten().fold(1.0f32, |m, r| m.max(*r))
+    }
+
+    /// Range of way `n` where the swing is `x` along it: that side's, eased into the other's within `SIDE_EASE` of its
+    /// place, so the spring never changes at once where the swing crosses it (no jerk). Never below `MIN_RANGE`.
+    fn at(&self, n: usize, x: f32) -> f32 {
+        let [along, against] = self.range[n].map(|r| r.max(MIN_RANGE));
+        if along == against {
+            return along;
+        }
+        against + (along - against) * (0.5 + 0.5 * (x / SIDE_EASE).tanh())
     }
 }
 
@@ -534,12 +576,13 @@ struct Pull {
 impl Pull {
     fn accel(&self, d: Vec3, v: Vec3) -> Vec3 {
         let (k, c) = (self.k, self.c);
-        let own = if self.ways.range == [1.0; 3] {
+        let own = if self.ways.is_same() {
             d.scale(-k).sub(v.scale(c))
         } else {
-            self.ways.dir.iter().zip(self.ways.range).fold(Vec3::ZERO, |a, (e, r)| {
-                let r = r.max(MIN_RANGE);
-                a.sub(e.scale(k / r * d.dot(*e) + c / r.sqrt() * v.dot(*e)))
+            self.ways.dir.iter().enumerate().fold(Vec3::ZERO, |a, (n, e)| {
+                let x = d.dot(*e);
+                let r = self.ways.at(n, x);
+                a.sub(e.scale(k / r * x + c / r.sqrt() * v.dot(*e)))
             })
         };
         let own = if self.heavy > 1.0 { own.add(self.weighed(d, v)) } else { own };
@@ -551,11 +594,12 @@ impl Pull {
     }
 
     /// The brake of a swing on a wide range (`WIDE_BRAKE`), along each way as its own damping is (damping /
-    /// sqrt(range)). Measured by the damping of 100% weight for a light breast (heavier ones keep their own), and
-    /// never more than one step can take.
+    /// sqrt(range) on the side the swing is on). Its strength goes by the widest range on any side, so a swing that
+    /// crosses from a wide side to a narrow one is not let go at the middle.
+    /// Measured by the damping of 100% weight for a light breast (heavier ones keep their own), and never more than
+    /// one step can take.
     fn wide_brake(&self, d: Vec3, v: Vec3) -> Option<Vec3> {
-        let more = ((self.ways.widest() - 1.0) / WIDE_BRAKE_IN).min(1.0);
-        if !(more > 0.0 && self.wall > 0.0 && self.k > 0.0) {
+        if !(self.ways.widest() > 1.0 && self.wall > 0.0 && self.k > 0.0) {
             return None;
         }
         let past = d.len() / self.wall - WIDE_BRAKE_FROM;
@@ -563,9 +607,11 @@ impl Pull {
             return None;
         }
         let most = (STEPS_PER_S * self.fine) as f32;
-        let c = self.c * self.wall_k / self.k * WIDE_BRAKE * more * past * past;
-        Some(self.ways.dir.iter().zip(self.ways.range).fold(Vec3::ZERO, |a, (e, r)| {
-            a.sub(e.scale((c / r.max(MIN_RANGE).sqrt()).min(most) * v.dot(*e)))
+        let more = ((self.ways.widest() - 1.0) / WIDE_BRAKE_IN).min(1.0);
+        Some(self.ways.dir.iter().enumerate().fold(Vec3::ZERO, |a, (n, e)| {
+            let r = self.ways.at(n, d.dot(*e));
+            let c = self.c * self.wall_k / self.k * WIDE_BRAKE * more * past * past;
+            a.sub(e.scale((c / r.sqrt()).min(most) * v.dot(*e)))
         }))
     }
 
@@ -575,20 +621,22 @@ impl Pull {
         let (du, vu) = (d.dot(self.up), v.dot(self.up));
         // Eased over `WEIGHT_EASE` around its place, so the change of hold is never a jolt.
         let root = (du * du + WEIGHT_EASE * WEIGHT_EASE).sqrt();
-        // As the spring is along up and down (its range there).
-        let r = if self.ways.range == [1.0; 3] { 1.0 } else { self.ways.range[0].max(MIN_RANGE) };
-        let lift = self.k / r * (self.heavy - 1.0) * WEIGHT_LIFT * 0.5 * (du + root - WEIGHT_EASE);
-        let stop = self.c / r.sqrt() * (self.heavy.sqrt() - 1.0) * 0.5 * (1.0 - du / root) * vu;
+        // As the spring is along up (above its place) and down (below it).
+        let [up, down] = if self.ways.is_same() { [1.0; 2] } else { self.ways.range[0].map(|r| r.max(MIN_RANGE)) };
+        let lift = self.k / up * (self.heavy - 1.0) * WEIGHT_LIFT * 0.5 * (du + root - WEIGHT_EASE);
+        let stop = self.c / down.sqrt() * (self.heavy.sqrt() - 1.0) * 0.5 * (1.0 - du / root) * vu;
         self.up.scale(-(lift + stop))
     }
 
-    /// A way with no range does not move at all: what the step put on it is taken off again.
+    /// A way with no range on both sides does not move at all: what the step put on it is taken off again. A side
+    /// with no range alone is not clamped (that jolts at every turn); its stiff spring (`MIN_RANGE`) holds it.
     fn pin(&self, s: &mut Spring, target: Vec3) {
-        for (e, r) in self.ways.dir.iter().zip(self.ways.range) {
-            if r < MIN_RANGE {
-                let d = s.x.sub(target);
-                s.x = s.x.sub(e.scale(d.dot(*e)));
-                s.v = s.v.sub(e.scale(s.v.dot(*e)));
+        for (e, [along, against]) in self.ways.dir.iter().zip(self.ways.range) {
+            let x = s.x.sub(target).dot(*e);
+            let (held, v) = (s.v.dot(*e), s.v);
+            if along < MIN_RANGE && against < MIN_RANGE {
+                s.x = s.x.sub(e.scale(x));
+                s.v = v.sub(e.scale(held));
             }
         }
     }
@@ -1027,7 +1075,6 @@ impl Set {
         n
     }
 
-
     /// One pose of this skeleton, after the game (and the bone sliders) finished it. Returns the largest swing.
     unsafe fn pose(&mut self, skel: usize, now_s: f64, cfg: &BodyPhysicsConfig, room: Room) -> Option<f32> {
         if unsafe { Layout::read(skel) } != Some(self.layout) {
@@ -1050,10 +1097,11 @@ impl Set {
         // Sag and the clothes' support: the breast bone's turn and how still the breasts are held (`sag_shape`).
         let (sag, support) = room.sag(cfg.sag);
         let hold = crate::sag_shape::hold(sag, support);
+        let left_right = own.left_right.unwrap_or(cfg.swing_left_right);
         let swing_ranges = [
-            own.up_down.unwrap_or(cfg.swing_up_down),
-            own.back_forth.unwrap_or(cfg.swing_back_forth),
-            own.left_right.unwrap_or(cfg.swing_left_right),
+            [own.up.unwrap_or(cfg.swing_up), own.down.unwrap_or(cfg.swing_down)],
+            [own.forward.unwrap_or(cfg.swing_forward), own.back.unwrap_or(cfg.swing_back)],
+            [left_right, left_right],
         ];
         let weight = own.weight.unwrap_or(cfg.breast_weight);
         let weight = if weight.is_finite() { weight.clamp(WEIGHT_RANGE.0, WEIGHT_RANGE.1) } else { 1.0 };
@@ -1415,10 +1463,12 @@ pub fn on_pose(skel: usize) {
         softness: own(5),
         settling: own(6),
         sag: own(7),
-        up_down: own(8),
-        back_forth: own(9),
-        left_right: own(10),
-        weight: own(11),
+        up: own(8),
+        down: own(9),
+        forward: own(10),
+        back: own(11),
+        left_right: own(12),
+        weight: own(13),
     };
     let way: [f32; 6] = std::array::from_fn(|n| f32::from_bits(PRESSES[i][n].load(Ordering::Relaxed)));
     let press = Press { way: [[way[0], way[1], way[2]], [way[3], way[4], way[5]]] };
@@ -1492,7 +1542,7 @@ fn refresh_with(skels: &[(usize, Room)], index_of: impl Fn(usize, u32) -> Option
             at.store(v.to_bits(), Ordering::Relaxed);
         }
         let m = room.motion;
-        let all = [m.bounce, m.softness, m.settling, m.sag, m.up_down, m.back_forth, m.left_right, m.weight];
+        let all = [m.bounce, m.softness, m.settling, m.sag, m.up, m.down, m.forward, m.back, m.left_right, m.weight];
         let motion = all.iter().zip(&ROOMS[i][4..]).fold(false, |new, (v, at)| {
             let bits = v.unwrap_or(f32::NAN).to_bits();
             at.swap(bits, Ordering::Relaxed) != bits || new
@@ -2838,15 +2888,15 @@ mod tests {
                 softness: 1.0,
                 settling: 0.4158,
                 sag: 1.0,
-                swing_up_down: 3.0,
-                swing_back_forth: 3.0,
+                swing_up: 3.0, swing_down: 3.0,
+                swing_forward: 3.0, swing_back: 3.0,
                 swing_left_right: 3.0,
                 breast_weight: w,
                 ..still()
             };
             let (bone, middle, follower, game) = walk_roughness(&user, 2.5);
             assert!(bone.1 < 1.0 && middle.1 < 1.0 && follower.1 < 1.0, "weight {w}: {bone:?} {middle:?} {follower:?} (game {game:?})");
-            let (bone, middle, follower, _) = walk_roughness(&BodyPhysicsConfig { swing_up_down: 1.0, swing_back_forth: 1.0, swing_left_right: 1.0, ..user }, 2.5);
+            let (bone, middle, follower, _) = walk_roughness(&BodyPhysicsConfig { swing_up: 1.0, swing_down: 1.0, swing_forward: 1.0, swing_back: 1.0, swing_left_right: 1.0, ..user }, 2.5);
             // A heavy breast's hard stop at Bounce 200 and Softness 100 shows up to 1.2 mm here (0.75 at 100%).
             assert!(bone.1 < 1.2 && middle.1 < 1.2 && follower.1 < 1.2, "weight {w}, ranges 1: {bone:?} {middle:?} {follower:?}");
         }
@@ -2876,16 +2926,16 @@ mod tests {
             (up, side)
         };
         let base = run(still());
-        assert_eq!(base, run(BodyPhysicsConfig { swing_up_down: 1.0, swing_back_forth: 1.0, swing_left_right: 1.0, ..still() }));
-        let tall = run(BodyPhysicsConfig { swing_up_down: 2.0, ..still() });
+        assert_eq!(base, run(BodyPhysicsConfig { swing_up: 1.0, swing_down: 1.0, swing_forward: 1.0, swing_back: 1.0, swing_left_right: 1.0, ..still() }));
+        let tall = run(BodyPhysicsConfig { swing_up: 2.0, swing_down: 2.0, ..still() });
         assert!(tall.0 > base.0 * 1.3 && (tall.1 - base.1).abs() < base.1 * 0.25, "up/down 2: {tall:?} against {base:?}");
-        let flat = run(BodyPhysicsConfig { swing_up_down: 0.0, ..still() });
+        let flat = run(BodyPhysicsConfig { swing_up: 0.0, swing_down: 0.0, ..still() });
         assert!(flat.0 < base.0 * 0.3, "up/down 0: {flat:?} against {base:?}");
         let wide = run(BodyPhysicsConfig { swing_left_right: 3.0, ..still() });
         assert!(wide.1 > base.1 * 1.3, "left/right 3: {wide:?} against {base:?}");
         // A top's own range wins over hers.
         let (mut f, mut set) = hfake();
-        let room = Room { motion: Motion { up_down: Some(0.0), ..Default::default() }, ..NONE };
+        let room = Room { motion: Motion { up: Some(0.0), down: Some(0.0), ..Default::default() }, ..NONE };
         let mut t = 1.0;
         let mut up = 0.0f32;
         for n in 0..240 {
@@ -2894,12 +2944,85 @@ mod tests {
             f.locals[0] = [0.0, 0.0, 0.02 * (std::f32::consts::TAU * 1.6 * n as f32 / 30.0).sin()];
             f.game_pose(0.0, true);
             let rest = f.object(2);
-            unsafe { set.pose(f.at(), t, &BodyPhysicsConfig { swing_up_down: 3.0, ..still() }, room) };
+            unsafe { set.pose(f.at(), t, &BodyPhysicsConfig { swing_up: 3.0, swing_down: 3.0, ..still() }, room) };
             if n > 60 {
                 up = up.max((f.object(2)[2] - rest[2]).abs());
             }
         }
         assert!(up < base.0 * 0.3, "{up}");
+    }
+
+    /// The user's sliders with each side of the swing set on its own: up, down, forward, back, left/right.
+    fn sides(r: [f32; 5]) -> BodyPhysicsConfig {
+        BodyPhysicsConfig {
+            breast: 2.0,
+            softness: 1.0,
+            settling: 0.4158,
+            sag: 1.0,
+            swing_up: r[0],
+            swing_down: r[1],
+            swing_forward: r[2],
+            swing_back: r[3],
+            swing_left_right: r[4],
+            ..still()
+        }
+    }
+
+    #[test]
+    fn up_down_and_forward_back_set_apart_walk_smoothly() {
+        // Each side alone, wide or narrow; at 100% all round it is 1.9 mm.
+        for (r, most) in [
+            ([2.0, 1.0, 1.0, 1.0, 1.0], 1.2),
+            ([3.0, 0.5, 1.0, 1.0, 1.0], 1.5),
+            ([2.0, 1.0, 2.0, 0.5, 2.0], 1.5),
+            ([0.25, 1.0, 1.0, 1.0, 1.0], 3.0),
+            ([1.0, 0.25, 1.0, 1.0, 1.0], 3.0),
+            ([0.0, 1.0, 1.0, 1.0, 1.0], 4.5),
+            ([1.0, 1.0, 1.0, 0.0, 1.0], 4.5),
+        ] {
+            let worst = [0.8f32, 1.0, 1.2].iter().fold(0.0f32, |m, &pace| {
+                let (b, md, f, _) = walk_roughness_at(&sides(r), 2.5, pace);
+                m.max(b.1).max(md.1).max(f.1)
+            });
+            assert!(worst < most, "{r:?}: {worst} mm");
+        }
+    }
+
+    /// Farthest (mm) the breast bone goes up and down from where it starts while her chest rises and falls slowly.
+    fn slow_up_down(cfg: &BodyPhysicsConfig) -> [f32; 2] {
+        let (mut f, mut set) = hfake();
+        let mut t = 1.0;
+        let (mut hi, mut lo, mut start) = (f32::MIN, f32::MAX, 0.0);
+        for n in 0..600 {
+            t += 1.0 / 30.0;
+            finger(&mut f, -1.5, 0.0);
+            f.locals[0] = [0.0, 0.0, 0.12 * (std::f32::consts::TAU * 0.6 * (n as f32 / 30.0)).sin()];
+            f.game_pose(0.0, true);
+            f.size(2, 2.5);
+            f.size(3, 2.5);
+            let rest = f.object(2)[2];
+            unsafe { set.pose(f.at(), t, cfg, NONE) };
+            let z = f.object(2)[2] - rest;
+            if n == 5 {
+                start = z;
+            } else if n > 150 {
+                (hi, lo) = (hi.max(z), lo.min(z));
+            }
+        }
+        [(hi - start) * 1000.0, (start - lo) * 1000.0]
+    }
+
+    #[test]
+    fn each_side_of_the_swing_has_its_own_range() {
+        let [up, down] = slow_up_down(&sides([1.0; 5]));
+        let [less_up, same_down] = slow_up_down(&sides([0.25, 1.0, 1.0, 1.0, 1.0]));
+        assert!(less_up < 0.7 * up && same_down > 0.6 * down, "{up} {down} -> {less_up} {same_down}");
+        let [none_up, _] = slow_up_down(&sides([0.0, 1.0, 1.0, 1.0, 1.0]));
+        assert!(none_up < 0.6 * up, "{up} -> {none_up}");
+        let [same_up, less_down] = slow_up_down(&sides([1.0, 0.25, 1.0, 1.0, 1.0]));
+        assert!(same_up > 0.5 * up && less_down < 0.85 * down, "{up} {down} -> {same_up} {less_down}");
+        let [more_up, _] = slow_up_down(&sides([2.0, 1.0, 1.0, 1.0, 1.0]));
+        assert!(more_up > 1.5 * up, "{up} -> {more_up}");
     }
 
     /// Worst distance (mm) from a smooth path of the breast bone, its middle and a follower over walking paces from
@@ -2910,8 +3033,8 @@ mod tests {
             softness: 1.0,
             settling: 0.4158,
             sag: 1.0,
-            swing_up_down: ranges,
-            swing_back_forth: ranges,
+            swing_up: ranges, swing_down: ranges,
+            swing_forward: ranges, swing_back: ranges,
             swing_left_right: ranges,
             breast_weight: weight,
             ..still()
@@ -2956,8 +3079,8 @@ mod tests {
                 softness: 1.0,
                 settling: 0.4158,
                 sag: 1.0,
-                swing_up_down: r,
-                swing_back_forth: r,
+                swing_up: r, swing_down: r,
+                swing_forward: r, swing_back: r,
                 swing_left_right: r,
                 ..still()
             };
@@ -2984,7 +3107,6 @@ mod tests {
         assert!(two > 1.4 * one && two > 0.07, "100%: {one}, 200%: {two}");
     }
 
-
     #[test]
     fn wide_ranges_stay_smooth_while_she_walks() {
         let user = BodyPhysicsConfig {
@@ -2992,8 +3114,8 @@ mod tests {
             softness: 1.0,
             settling: 0.4158,
             sag: 1.0,
-            swing_up_down: 3.0,
-            swing_back_forth: 3.0,
+            swing_up: 3.0, swing_down: 3.0,
+            swing_forward: 3.0, swing_back: 3.0,
             swing_left_right: 3.0,
             ..still()
         };

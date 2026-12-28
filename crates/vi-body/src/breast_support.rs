@@ -77,7 +77,7 @@ pub(crate) fn size(body: Option<&BodyPreset>) -> f32 {
 }
 
 /// The breast sliders of the body menu, by the names they have in the file.
-pub const SLIDERS: [&str; 16] = [
+pub const SLIDERS: [&str; 18] = [
     "gcbreasts",
     "gcbreastheight",
     "gcbreastspacing",
@@ -91,8 +91,10 @@ pub const SLIDERS: [&str; 16] = [
     SOFTNESS,
     SETTLING,
     WEIGHT,
-    UP_DOWN,
-    BACK_FORTH,
+    UP,
+    DOWN,
+    FORWARD,
+    BACK,
     LEFT_RIGHT,
 ];
 pub const BONE: &str = "bone";
@@ -100,8 +102,13 @@ pub const SAG: &str = "sag";
 pub const BOUNCE: &str = "bounce";
 pub const SOFTNESS: &str = "softness";
 pub const SETTLING: &str = "settling";
-pub const UP_DOWN: &str = "swing_up_down";
-pub const BACK_FORTH: &str = "swing_back_forth";
+pub const UP: &str = "swing_up";
+pub const DOWN: &str = "swing_down";
+pub const FORWARD: &str = "swing_forward";
+pub const BACK: &str = "swing_back";
+/// One value for both sides, from before they were apart: read as both, never written.
+const UP_DOWN: &str = "swing_up_down";
+const BACK_FORTH: &str = "swing_back_forth";
 pub const LEFT_RIGHT: &str = "swing_left_right";
 /// Read once it is in `SLIDERS` (with its row in the outfit menu's `SHAPE`).
 pub const WEIGHT: &str = "weight";
@@ -160,10 +167,22 @@ impl Entry {
         let Some(o) = v.as_object() else {
             return support(v).map(|x| Self { support: Some(x), ..Default::default() });
         };
-        let is_known = |k: &str| ["support", "size", "bridge", "set", "preset"].contains(&k) || SLIDERS.contains(&k);
+        let is_known =
+            |k: &str| ["support", "size", "bridge", "set", "preset", UP_DOWN, BACK_FORTH].contains(&k) || SLIDERS.contains(&k);
         Some(Self {
             support: o.get("support").and_then(support),
-            sliders: SLIDERS.iter().filter_map(|&s| Some((s, number(o.get(s)?)?))).collect(),
+            sliders: SLIDERS
+                .iter()
+                .filter_map(|&s| {
+                    let both = match s {
+                        UP | DOWN => Some(UP_DOWN),
+                        FORWARD | BACK => Some(BACK_FORTH),
+                        _ => None,
+                    };
+                    let v = o.get(s).and_then(number).or_else(|| number(o.get(both?)?))?;
+                    Some((s, v))
+                })
+                .collect(),
             set: o.get("set").and_then(|n| n.as_u64()).map_or(0, |n| n.min(u64::from(u32::MAX / 2)) as u32),
             preset: o.get("preset").and_then(|n| n.as_str()).map(str::to_owned),
             size: o.get("size").and_then(number).map(|x| x.clamp(TOP_SIZE_RANGE.0, TOP_SIZE_RANGE.1)),
@@ -219,8 +238,10 @@ impl Fit {
             softness: at(SOFTNESS),
             settling: at(SETTLING),
             sag: at(SAG),
-            up_down: at(UP_DOWN),
-            back_forth: at(BACK_FORTH),
+            up: at(UP),
+            down: at(DOWN),
+            forward: at(FORWARD),
+            back: at(BACK),
             left_right: at(LEFT_RIGHT),
             weight: at(WEIGHT),
         }
@@ -733,8 +754,13 @@ pub(crate) mod tests {
         assert_eq!(fit_in(&items, &[bra, tee]).motion(), Motion { bounce: Some(0.1), sag: Some(-1.0), ..Default::default() });
         let swings = parse(r#"{"items": {"0x10": {"swing_up_down": 2, "swing_back_forth": 0, "set": 1}}}"#).unwrap();
         assert_eq!(parse(&write(&swings)).unwrap(), swings);
-        let own = Motion { up_down: Some(2.0), back_forth: Some(0.0), ..Default::default() };
+        let own = Motion { up: Some(2.0), down: Some(2.0), forward: Some(0.0), back: Some(0.0), ..Default::default() };
         assert_eq!(fit_in(&swings, &[tee]).motion(), own, "left/right follows her body");
+        let sides = parse(r#"{"items": {"0x10": {"swing_up_down": 2, "swing_down": 0.5, "swing_back": 3, "set": 1}}}"#).unwrap();
+        let own = Motion { up: Some(2.0), down: Some(0.5), back: Some(3.0), ..Default::default() };
+        assert_eq!(fit_in(&sides, &[tee]).motion(), own, "a side of its own wins over the old one for both");
+        assert!(!write(&sides).contains("swing_up_down"), "the old key is not written back");
+        assert_eq!(parse(&write(&sides)).unwrap(), sides);
         let mut none = None;
         fit_in(&items, &[vest]).shape(&mut none);
         assert!(none.is_none(), "the game's own body stays the game's");

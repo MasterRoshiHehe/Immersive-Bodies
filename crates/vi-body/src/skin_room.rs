@@ -52,16 +52,29 @@ pub struct Motion {
     pub settling: Option<f32>,
     /// Taken as it is: no clothes hold it up.
     pub sag: Option<f32>,
-    /// How far the breasts swing up and down, back and forth, left and right (`jiggle::SWING_RANGE`, 1 = as before).
-    pub up_down: Option<f32>,
-    pub back_forth: Option<f32>,
+    /// How far the breasts swing up, down, forward, back, and left and right (`jiggle::SWING_RANGE`, 1 = as before).
+    pub up: Option<f32>,
+    pub down: Option<f32>,
+    pub forward: Option<f32>,
+    pub back: Option<f32>,
     pub left_right: Option<f32>,
     /// How heavy the breasts feel (`jiggle::WEIGHT_RANGE`, 1 = as before).
     pub weight: Option<f32>,
 }
 
 const HERS: Motion =
-    Motion { bounce: None, softness: None, settling: None, sag: None, up_down: None, back_forth: None, left_right: None, weight: None };
+    Motion {
+        bounce: None,
+        softness: None,
+        settling: None,
+        sag: None,
+        up: None,
+        down: None,
+        forward: None,
+        back: None,
+        left_right: None,
+        weight: None,
+    };
 
 pub const NONE: Room = Room { breasts: 1.0, butt: 1.0, layered: false, support: 0.0, motion: HERS, press: Press { way: [[0.0; 3]; 2] } };
 

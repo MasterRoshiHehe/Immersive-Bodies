@@ -3914,10 +3914,21 @@ pub struct BodyPhysicsConfig {
     /// How much worn tops shape the breasts: 0 off, 1 as they are, 2 twice as tight.
     pub top_press: f32,
     /// How far the breasts swing up and down, back and forth, and left and right ([`Self::SWING_RANGE`], 1 = the
-    /// spring as it is; 2 = twice as far and slower that way, 0 = held nearly still that way).
+    /// spring as it is; 2 = twice as far and slower that way, 0 = held nearly still that way). Up/down and back/forth
+    /// are only read now: a side not in the file starts at them (`swing_up` and the others below are what count).
     pub swing_up_down: f32,
     pub swing_back_forth: f32,
     pub swing_left_right: f32,
+    /// Up and down, and forward and back, each on its own (user 2026-12-26). A file from before them has one value
+    /// for both sides (`swing_up_down`, `swing_back_forth`), and that one is used for each side.
+    #[serde(default = "BodyPhysicsConfig::not_given")]
+    pub swing_up: f32,
+    #[serde(default = "BodyPhysicsConfig::not_given")]
+    pub swing_down: f32,
+    #[serde(default = "BodyPhysicsConfig::not_given")]
+    pub swing_forward: f32,
+    #[serde(default = "BodyPhysicsConfig::not_given")]
+    pub swing_back: f32,
     /// How heavy the breasts feel when they bounce ([`Self::WEIGHT_RANGE`], 1 = as before). Heavier swings as fast, drops
     /// hard and rises less; lighter is quicker and smaller. The swing ranges stay the limit.
     pub breast_weight: f32,
@@ -3943,6 +3954,10 @@ impl Default for BodyPhysicsConfig {
             swing_up_down: 1.0,
             swing_back_forth: 1.0,
             swing_left_right: 1.0,
+            swing_up: 1.0,
+            swing_down: 1.0,
+            swing_forward: 1.0,
+            swing_back: 1.0,
             breast_weight: 1.0,
         }
     }
@@ -3970,6 +3985,9 @@ impl BodyPhysicsConfig {
         let softness = fix(self.softness, 0.0, 1.0, d.softness);
         let settling = fix(self.settling, 0.0, 1.0, d.settling);
         let sag = fix(self.sag, Self::SAG_RANGE.0, Self::SAG_RANGE.1, d.sag);
+        let swing = |v: f32, def: f32| fix(v, Self::SWING_RANGE.0, Self::SWING_RANGE.1, def);
+        let up_down = swing(self.swing_up_down, 1.0);
+        let back_forth = swing(self.swing_back_forth, 1.0);
         Self {
             schema_version: d.schema_version,
             breast: fix(self.breast, 0.0, 2.0, d.breast),
@@ -3985,9 +4003,13 @@ impl BodyPhysicsConfig {
             hand_grip: fix(self.hand_grip, 0.0, 1.0, d.hand_grip),
             sag: if self.schema_version < Self::VERSION && sag > 0.0 { sag * Self::SHOWN_BEFORE_2 } else { sag },
             top_press: fix(self.top_press, 0.0, 2.0, d.top_press),
-            swing_up_down: fix(self.swing_up_down, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
-            swing_back_forth: fix(self.swing_back_forth, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
-            swing_left_right: fix(self.swing_left_right, Self::SWING_RANGE.0, Self::SWING_RANGE.1, 1.0),
+            swing_up_down: up_down,
+            swing_back_forth: back_forth,
+            swing_left_right: swing(self.swing_left_right, 1.0),
+            swing_up: swing(self.swing_up, up_down),
+            swing_down: swing(self.swing_down, up_down),
+            swing_forward: swing(self.swing_forward, back_forth),
+            swing_back: swing(self.swing_back, back_forth),
             breast_weight: fix(self.breast_weight, Self::WEIGHT_RANGE.0, Self::WEIGHT_RANGE.1, 1.0),
         }
     }
@@ -4959,6 +4981,18 @@ mod tests {
         fs::write(store.physics_path(), r#"{"schema_version": 1, "sag": -0.5}"#).unwrap();
         assert_eq!(store.load_physics().sag, -0.5, "firm was never held up");
         let apart = BodyPhysicsConfig { softness: 0.9, butt_softness: 0.1, settling: 0.2, butt_settling: 0.8, ..Default::default() };
+        store.save_physics(&apart).unwrap();
+        assert_eq!(store.load_physics(), apart);
+        // From when up and down (forward and back) were one slider: each side starts at it.
+        fs::write(store.physics_path(), r#"{"swing_up_down": 2.5, "swing_back_forth": 0.5, "swing_left_right": 1.5}"#).unwrap();
+        for old in [store.load_physics(), store.reload_physics().unwrap()] {
+            assert_eq!((old.swing_up, old.swing_down, old.swing_forward, old.swing_back), (2.5, 2.5, 0.5, 0.5));
+            assert_eq!(old.swing_left_right, 1.5);
+        }
+        fs::write(store.physics_path(), r#"{"swing_up_down": 2.5, "swing_up": 0.25, "swing_back": 9}"#).unwrap();
+        let sides = store.load_physics();
+        assert_eq!((sides.swing_up, sides.swing_down, sides.swing_forward, sides.swing_back), (0.25, 2.5, 1.0, 3.0));
+        let apart = BodyPhysicsConfig { swing_up: 0.5, swing_down: 2.0, swing_forward: 1.5, swing_back: 0.0, ..Default::default() };
         store.save_physics(&apart).unwrap();
         assert_eq!(store.load_physics(), apart);
         fs::write(store.physics_path(), "not json").unwrap();
