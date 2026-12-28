@@ -1,47 +1,52 @@
-//! She leaves a wash as she is (user, 27 Dec 2026: "for the leave option, it currently is dress and leave, can you just
-//! have her stay nude when leaving?").
+//! She leaves a wash as she is with the plain "Leave" (user, 27 Dec 2026: "for the leave option, it currently is dress
+//! and leave, can you just have her stay nude when leaving?"; 20:21 UTC: "it should only be for the leave, not the
+//! leave and dress").
 //!
-//! The game puts her clothes back on when she leaves a shower, a bath or another washing spot. For a short while after
-//! she leaves, every garment it puts on comes off again, and her bare look afterwards counts as chosen, not as a
-//! shower, so the shower guard puts nothing back. Whatever dresses her after that (wardrobe, outfit menu, a mission)
-//! dresses her, and it stays.
-//!
-//! Leaving is read from her active outfit: the game's washing outfit slot while she washes, another one after.
+//! Leaving is read from her active outfit slot: the game's washing slot while she washes; plain Leave puts the
+//! bathrobe slot on, Leave and dress another one. Only after plain Leave, while she still wears the bathrobe slot,
+//! garments that show up come off (Better Shower fills the bathrobe slot with her washing look, so normally there
+//! is nothing to take off). Her bare look afterwards counts as chosen, not as a shower, so the shower guard puts
+//! nothing back. As soon as another slot is worn (wardrobe, outfit menu, a mission), nothing is taken off any more,
+//! and the first garment ends the chosen bare look.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::wardrobe_naked::{BASE_VARIANT, FULL_NAKED_STRIP, Step, WornPiece};
 
 /// The game's washing outfit slot (Lucia and Jason), seen with PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH.
 pub(crate) const WASH_OUTFIT: u32 = 0xA714_BF1A;
-/// The game dresses her in steps, and the shower guard saw it put clothes on once more up to 12 s later.
-const WINDOW_MS: u64 = 15_000;
+/// The wardrobe's Bathrobe row slot (catalog_shop_sp): what plain Leave puts on.
+pub(crate) const ROBE_OUTFIT: u32 = 0xE2C1_76D8;
 
-static WASHING: AtomicBool = AtomicBool::new(false);
-static LEFT_AT: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+static STRIP: AtomicBool = AtomicBool::new(false);
 static BARE: AtomicBool = AtomicBool::new(false);
 
-/// From the script thread: her active outfit now.
-pub(crate) fn note_outfit(outfit: u32, now: u64) {
-    let washing = outfit == WASH_OUTFIT;
-    let was = WASHING.swap(washing, Ordering::AcqRel);
-    if was && !washing {
-        LEFT_AT.store(now.max(1), Ordering::Release);
+/// From the script thread: her active outfit slot now.
+pub(crate) fn note_outfit(outfit: u32, _now: u64) {
+    let was = ACTIVE.swap(outfit, Ordering::AcqRel);
+    if was == outfit || outfit == 0 {
+        return;
+    }
+    if was == WASH_OUTFIT && outfit == ROBE_OUTFIT {
+        STRIP.store(true, Ordering::Release);
         BARE.store(true, Ordering::Release);
-        tracing::info!(
-            "vi_body [stay bare]: she left the wash, clothes the game puts on in the next {} s come off",
-            WINDOW_MS / 1000
-        );
-    } else if washing && !was {
-        LEFT_AT.store(0, Ordering::Release);
+        tracing::info!("vi_body [stay bare]: plain Leave, she stays as she is");
+    } else if was == WASH_OUTFIT {
+        STRIP.store(false, Ordering::Release);
         BARE.store(false, Ordering::Release);
+        tracing::info!("vi_body [stay bare]: Leave and dress (slot {outfit:#010x}), dressed as the game does");
+    } else if outfit == WASH_OUTFIT {
+        STRIP.store(false, Ordering::Release);
+        BARE.store(false, Ordering::Release);
+    } else if STRIP.swap(false, Ordering::AcqRel) {
+        tracing::info!("vi_body [stay bare]: another outfit slot (slot {outfit:#010x}), she may be dressed");
     }
 }
 
-/// Whether clothes the game puts on now come off again.
-pub(crate) fn stripping(now: u64) -> bool {
-    let at = LEFT_AT.load(Ordering::Acquire);
-    at != 0 && now.saturating_sub(at) < WINDOW_MS
+/// Whether garments that show up now come off again: after plain Leave, while the bathrobe slot is worn.
+pub(crate) fn stripping(_now: u64) -> bool {
+    STRIP.load(Ordering::Acquire)
 }
 
 /// Bare because she left a wash that way: no shower, nothing to put back.
@@ -49,11 +54,10 @@ pub(crate) fn chosen_bare() -> bool {
     BARE.load(Ordering::Acquire)
 }
 
-/// What she wears now: once the window is over, a garment means something dressed her again, and that stays.
+/// What she wears now: once nothing is taken off any more, a garment means something dressed her, and that stays.
 pub(crate) fn note_worn(has_garment: bool, now: u64) {
     if has_garment && BARE.load(Ordering::Acquire) && !stripping(now) {
         BARE.store(false, Ordering::Release);
-        LEFT_AT.store(0, Ordering::Release);
         tracing::info!("vi_body [stay bare]: dressed again, that stays");
     }
 }
@@ -82,26 +86,35 @@ mod tests {
     }
 
     #[test]
-    fn leaving_a_wash_strips_for_a_while_then_dressing_stays() {
-        let t = 1_000_000;
-        note_outfit(0x1234_5678, t);
+    fn only_plain_leave_keeps_her_bare_until_another_slot() {
+        const OWN: u32 = 0x1234_5678;
+        const OTHER: u32 = 0x2222_2222;
+        let t = 0;
+        note_outfit(OWN, t);
         assert!(!chosen_bare() && !stripping(t));
-        note_outfit(WASH_OUTFIT, t + 1_000);
+        note_outfit(WASH_OUTFIT, t);
         assert!(!chosen_bare(), "washing itself is still the shower guard's");
-        note_outfit(0x1234_5678, t + 20_000);
-        assert!(chosen_bare() && stripping(t + 20_000) && stripping(t + 34_000));
-        note_worn(true, t + 30_000);
-        assert!(chosen_bare(), "the game's own clothes in the window do not count");
-        assert!(!stripping(t + 35_001));
-        note_worn(false, t + 40_000);
-        assert!(chosen_bare(), "still bare after the window: still her choice");
-        note_worn(true, t + 50_000);
-        assert!(!chosen_bare() && !stripping(t + 50_000), "dressed later: stays dressed");
-        note_outfit(WASH_OUTFIT, t + 60_000);
-        note_outfit(0x1234_5678, t + 70_000);
-        assert!(chosen_bare() && stripping(t + 70_000), "every wash again");
-        note_outfit(WASH_OUTFIT, t + 80_000);
-        assert!(!chosen_bare() && !stripping(t + 80_000), "a new wash ends the old leave");
+        note_outfit(OWN, t);
+        assert!(!chosen_bare() && !stripping(t), "Leave and dress: dressed as the game does");
+        note_outfit(WASH_OUTFIT, t);
+        note_outfit(ROBE_OUTFIT, t);
+        assert!(chosen_bare() && stripping(t), "plain Leave");
+        note_worn(true, t);
+        assert!(chosen_bare(), "the bathrobe slot's clothes do not count");
+        note_outfit(0, t);
+        assert!(stripping(t), "an unreadable slot changes nothing");
+        note_outfit(OTHER, t);
+        assert!(chosen_bare() && !stripping(t), "another slot: nothing comes off any more");
+        note_worn(false, t);
+        assert!(chosen_bare());
+        note_worn(true, t);
+        assert!(!chosen_bare(), "dressed: stays dressed");
+        note_outfit(ROBE_OUTFIT, t);
+        assert!(!stripping(t), "the bathrobe chosen in the wardrobe is no Leave");
+        note_outfit(WASH_OUTFIT, t);
+        note_outfit(ROBE_OUTFIT, t);
+        note_outfit(WASH_OUTFIT, t);
+        assert!(!chosen_bare() && !stripping(t), "a new wash ends the old leave");
     }
 
     #[test]

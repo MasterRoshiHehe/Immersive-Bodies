@@ -67,14 +67,21 @@ std::arch::global_asm!(
     original = sym ORIGINAL,
 );
 
-fn keeps(enabled: bool, owner: u32, items: impl FnOnce() -> u32) -> bool {
+/// Only the character being played keeps a look as saved; the other lead is dressed by the game (user, 27 Dec 2026:
+/// Jason, called up, ran around in his underwear). Unknown player (still loading): both, as before.
+fn keeps(enabled: bool, owner: u32, played: Option<u32>, items: impl FnOnce() -> u32) -> bool {
     // An empty look (a new game) still gets the game's clothes.
-    enabled && matches!(owner, LUCIA | JASON) && items() != 0
+    enabled && matches!(owner, LUCIA | JASON) && played.is_none_or(|p| p == owner) && items() != 0
 }
 
 extern "win64" fn keep(owner: u32, slot: u32, id: u32) -> u32 {
     let mut count = 0;
-    let kept = keeps(state::is_enabled(), owner, || {
+    let played = rva::local_player_ped().and_then(rva::identify_ped).and_then(|c| match c {
+        CharacterSlot::Lucia => Some(LUCIA),
+        CharacterSlot::Jason => Some(JASON),
+        _ => None,
+    });
+    let kept = keeps(state::is_enabled(), owner, played, || {
         let look_of: extern "win64" fn(u32) -> usize =
             unsafe { std::mem::transmute(rva::base() + LOOK_OF) };
         let look = look_of(id);
@@ -168,7 +175,8 @@ std::arch::global_asm!(
 
 type Fill = extern "win64" fn(u32, usize, usize, usize, usize, usize) -> u8;
 
-/// Who the guard is for: the player as Lucia or Jason, or one of them while the wardrobe is open (its preview).
+/// Who the guard is for: any ped of the lead being played (the player, or a cutscene's copy of them), or a lead while
+/// the wardrobe is open (its preview).
 /// A call from inside the game's own fill goes on: the outer call takes out what both added.
 fn guards(on: bool, nested: bool, lead: bool, player: bool, in_wardrobe: bool) -> bool {
     on && !nested && lead && (player || in_wardrobe)
@@ -189,11 +197,13 @@ fn asked_for(piece: usize) -> u32 {
 /// `entry` is the stack at the call: return address, 4 shadow slots, arguments 5 and 6.
 extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const usize) -> u32 {
     let on = state::is_enabled() && KEEP_EMPTY_SLOTS.load(Ordering::Relaxed);
+    // By character, not by ped: a cutscene shows a copy of them (user, 27 Dec 2026: a top came on in a mission scene).
+    let lead = rva::identify_ped(ped).filter(|c| matches!(c, CharacterSlot::Lucia | CharacterSlot::Jason));
     if !guards(
         on,
         FILLING.get(),
-        matches!(rva::identify_ped(ped), Some(CharacterSlot::Lucia | CharacterSlot::Jason)),
-        rva::local_player_ped() == Some(ped),
+        lead.is_some(),
+        lead.is_some() && lead == rva::local_player_ped().and_then(rva::identify_ped),
         wardrobe_studio::in_wardrobe(),
     ) {
         return 0;
@@ -225,7 +235,7 @@ extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const us
         let player = rva::local_player_ped() == Some(ped);
         tracing::info!(
             "vi_body [saved look]: {from:#x} added {taken:08x?} to {}, taken out again",
-            if player { "what the player wears" } else { "the wardrobe preview" }
+            if player { "what the player wears" } else { "another copy of them (cutscene or wardrobe preview)" }
         );
     }
     0x100 | u32::from(answer)
@@ -446,11 +456,15 @@ mod tests {
 
     #[test]
     fn only_a_leads_saved_look_with_items_is_kept() {
-        assert!(keeps(true, LUCIA, || 1));
-        assert!(keeps(true, JASON, || 36));
-        assert!(!keeps(true, LUCIA, || 0));
-        assert!(!keeps(false, LUCIA, || 36));
-        assert!(!keeps(true, 0x1234_5678, || panic!("others are not looked up")));
+        assert!(keeps(true, LUCIA, None, || 1));
+        assert!(keeps(true, JASON, None, || 36));
+        assert!(keeps(true, LUCIA, Some(LUCIA), || 36));
+        assert!(!keeps(true, JASON, Some(LUCIA), || 36), "called up: the game dresses him");
+        assert!(keeps(true, JASON, Some(JASON), || 36), "switched to him: the rule follows");
+        assert!(!keeps(true, LUCIA, Some(JASON), || 36));
+        assert!(!keeps(true, LUCIA, None, || 0));
+        assert!(!keeps(false, LUCIA, None, || 36));
+        assert!(!keeps(true, 0x1234_5678, None, || panic!("others are not looked up")));
     }
 
     #[test]

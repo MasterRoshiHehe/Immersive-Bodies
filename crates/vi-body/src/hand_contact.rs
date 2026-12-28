@@ -83,8 +83,6 @@ pub(crate) const SKIN_TAGS: [u32; SKIN_BONES.len()] = skin_tags();
 const BEHIND: f32 = 0.06;
 /// Skin points that swing less than this share with the spring are not soft enough to push.
 const MIN_FOLLOW: f32 = 0.3;
-/// Share of a light press that soft tissue takes, the rest moves the breast.
-const SINKS: f32 = 0.7;
 
 /// How far Top Press moved her skin at each breast point (left 65, then right 65; model axes as made, metres, `f32`
 /// bits). Written when Top Press writes her mesh, read for every pose without a lock.
@@ -235,7 +233,7 @@ pub(crate) struct Surface {
     /// Middle of the points and how far the farthest one (with its disc) is from it.
     pub(crate) mid: Vec3,
     pub(crate) reach: f32,
-    /// How deep a hand sinks into it before it is moved (soft tissue, `top_press::skin::soft`). 0: it is moved at once.
+    /// Share of a press that its flesh takes, so that it is not moved by it too (soft tissue, `top_press::skin::soft`).
     pub(crate) gives: f32,
 }
 
@@ -323,12 +321,7 @@ impl Surface {
             }
         }
         if self.gives > 0.0 {
-            // The tissue takes a share of the way first, less and less of it.
-            return best.and_then(|(n, need, t)| {
-                let whole = need + off.dot(n).max(0.0);
-                let left = need - self.gives * (1.0 - (-SINKS * whole / self.gives).exp());
-                (left > 0.0).then_some((n, left, t))
-            });
+            return best.map(|(n, need, t)| (n, need * (1.0 - self.gives), t)).filter(|_| self.gives < 0.98);
         }
         best
     }
@@ -657,17 +650,18 @@ mod tests {
 
     /// Cost of one pose with both hands on her breasts (run with --ignored; timing, not a check).
     #[test]
-    fn soft_tissue_takes_a_part_of_a_press_and_less_of_a_deep_one() {
+    fn soft_tissue_takes_its_share_of_a_press() {
         let z = Vec3::ZERO;
         let mut s = Surface::new(SOFT[0], z, bone_from(&crate::soft_points::REST), swings(0), None).unwrap();
         let k = (0..s.n).max_by(|a, b| s.follow[*a].total_cmp(&s.follow[*b])).unwrap();
         let finger = |deep: f32| { let c = s.rel[k].add(s.face[k].scale(0.009 - deep)); [c, c] };
         let [light, deep] = [finger(0.004), finger(0.040)];
         let plain = [light, deep].map(|e| s.touch(z, z, e, 0.009).unwrap().1);
-        s.gives = 0.024;
-        let soft = [light, deep].map(|e| s.touch(z, z, e, 0.009).map_or(0.0, |t| t.1));
-        assert!(soft[0] < plain[0] * 0.5, "{plain:?} {soft:?}");
-        assert!(soft[1] > plain[1] - 0.024 && soft[1] < plain[1], "{plain:?} {soft:?}");
+        s.gives = 0.4;
+        let soft = [light, deep].map(|e| s.touch(z, z, e, 0.009).unwrap().1);
+        assert!((soft[0] - 0.6 * plain[0]).abs() < 1e-6 && (soft[1] - 0.6 * plain[1]).abs() < 1e-6, "{plain:?} {soft:?}");
+        s.gives = 1.0;
+        assert!(s.touch(z, z, deep, 0.009).is_none(), "two things that push one breast would push it twice");
     }
 
     #[test]

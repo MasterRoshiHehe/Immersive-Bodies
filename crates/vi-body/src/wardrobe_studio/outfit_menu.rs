@@ -305,6 +305,8 @@ enum Job {
     Active { slot: u32 },
     /// What the player wears is no saved outfit.
     Current,
+    /// These go into the wardrobe for nothing; `kit` is the ready-made outfit they make, or 0.
+    Own { kit: u32, items: Vec<u32> },
 }
 
 impl Job {
@@ -315,6 +317,7 @@ impl Job {
             Self::Clear { slot } => format!("clear {slot:08x}"),
             Self::Active { slot } => format!("active {slot:08x}"),
             Self::Current => "current".to_owned(),
+            Self::Own { kit, items } => format!("own {kit:08x} {}", items.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(",")),
         }
     }
 }
@@ -1092,6 +1095,18 @@ impl Menu {
             }
             ("wear", Some(Row::Category(c))) => self.wear_line(c, b.parse().ok()?, now)?,
             ("act", Some(Row::Kit(kit))) => self.wear_kit(kit, now)?,
+            ("own", Some(row @ (Row::Wear(_) | Row::Kit(_)))) => {
+                if self.job.is_some() {
+                    return Some("One moment, the last one is not done yet.".to_owned());
+                }
+                let (kit, items) = match row {
+                    Row::Wear(item) => (0, vec![item]),
+                    Row::Kit(kit) => (kit, self.kits.get(&kit)?.items()),
+                    _ => return None,
+                };
+                self.start_job(Job::Own { kit, items }, now);
+                return None;
+            }
             ("pick", Some(Row::Mask(slot))) => return self.choose_mask(slot, b.parse().ok()?),
             ("reset", Some(Row::Category(c))) => self.take_off_all(c, now),
             ("step" | "act", Some(Row::Wear(item))) => self.turn(item, now),
@@ -1298,6 +1313,11 @@ impl Menu {
             return (!self.is_leaving()).then(|| format!("That did not work: {}", if why.is_empty() { "the game refused" } else { why }));
         }
         match job {
+            Job::Own { kit, items } => {
+                self.owned.extend(items.into_iter().chain((kit != 0).then_some(kit)));
+                self.fill_stock();
+                Some("Added to her wardrobe.".to_owned())
+            }
             Job::Save { slot, label, number } => {
                 let (look, own) = (self.want.clone(), self.own_part());
                 with_book(|b| b.of_mut(lead).of_slot_mut(slot).look = own);
@@ -2311,6 +2331,19 @@ mod tests {
         let g = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         with_book(|b| *b = OutfitBook::default());
         g
+    }
+
+    #[test]
+    fn a_piece_or_outfit_that_is_not_owned_can_be_added() {
+        let mut h = Heap::default();
+        let mut m = menu(&mut h);
+        let mut out = None;
+        assert!(!m.owned.contains(&102));
+        m.run("own", "k0000038f", "", "", &mut out, 0); // 911, which needs the jacket 102
+        let (id, job, _) = m.job.clone().expect("a job");
+        assert!(job.line().starts_with("own 0000038f ") && job.line().contains("00000066"), "{}", job.line());
+        m.run("done", &id.to_string(), "1", "", &mut out, 0);
+        assert!(m.owned.contains(&102) && m.owned.contains(&911) && m.job.is_none());
     }
 
     #[test]

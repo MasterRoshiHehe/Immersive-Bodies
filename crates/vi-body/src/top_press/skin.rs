@@ -1730,7 +1730,7 @@ mod tests {
                 let seen = |q: V| high_of(q) > arm_top + 0.05 || high_of(q) < arm_low - 0.03;
                 if f == 119 {
                     let mut bins: std::collections::BTreeMap<[i32; 4], usize> = std::collections::BTreeMap::new();
-                    for (q, o) in t.creases() {
+                    for (q, o) in t.creased() {
                         *bins.entry([(high_of(q) - arm_top) / 0.03, (deep_of(q) - arm_deep) / 0.03, (side_of(q) - middle) / 0.05, (high_of(o) - low) / 0.05].map(|v| v.floor() as i32)).or_default() += 1;
                     }
                     let mut bins: Vec<_> = bins.into_iter().collect();
@@ -1812,6 +1812,162 @@ mod tests {
     }
 
     /// A garment as the game has it: `file;size word`.
+    /// With TOP_PRESS_POSES too (a folder of `*.hands`: her hand bones in the game's own everyday poses, frame by frame,
+    /// in the space of the spine bone her breasts hang from): size, arms and hands in each of them.
+    #[test]
+    fn soft_tissue_in_her_own_poses() {
+        use crate::hand_contact::{PER_SIDE, PIECES};
+        use crate::rva::Vec3;
+        let (Ok(dir), Ok(file), Ok(poses)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_POSE"), std::env::var("TOP_PRESS_POSES")) else { return };
+        let (rest, now) = pose(&file);
+        let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
+        let all: Vec<_> = levels(&[own], &[]).into_iter().filter(|l| l.places.len() > 500).collect();
+        let spine = now.0[&crate::bones::joaat32("SKEL_Spine6")];
+        let read = |name: &str| -> Vec<Vec<V>> {
+            let b = std::fs::read(format!("{poses}/{name}.hands")).unwrap();
+            let v: Vec<f32> = b[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            v.chunks_exact(2 * PER_SIDE * 3).map(|f| f.chunks_exact(3).map(|p| spine.point([p[0], p[1], p[2]])).collect()).collect()
+        };
+        let hanging = read("aback")[0].clone();
+        let only = std::env::var("ONLY").unwrap_or_default();
+        for name in ["inspect", "armscrossed", "upset", "worried", "aback"].into_iter().filter(|n| n.contains(&only)) {
+            let clip = read(name);
+            let mut t = soft::Trial::new(&all, Vec::new());
+            let bones = t.bones(&rest, &now);
+            let [up, front] = t.axes(&bones);
+            let whole = t.whole(&bones);
+            let mut ribs_at = 0.0f32;
+            let (mut slowest, mut all_ms, mut old): (f32, f32, Vec<Vec<V>>) = (0.0, 0.0, Vec::new());
+            println!("POSE {name}: {} frames, breasts of {:?} cm3", clip.len(), whole.map(|v| (v * 1e6).round()));
+            let frames = 18 + clip.len() + 50;
+            for f in 0..frames {
+                // From hanging arms into the pose over a quarter of a second, and back out of it.
+                let share = (f as f32 - 10.0).clamp(0.0, 8.0) / 8.0 - (f as f32 - 18.0 - clip.len() as f32).clamp(0.0, 8.0) / 8.0;
+                let at = &clip[f.saturating_sub(18).min(clip.len() - 1)];
+                let at: Vec<Vec3> = hanging.iter().zip(at).map(|(a, b)| { let p: V = std::array::from_fn(|c| a[c] + (b[c] - a[c]) * share); Vec3::new(p[0], p[1], p[2]) }).collect();
+                let mut hands = Vec::new();
+                for side in 0..2 {
+                    let mine: [Option<Vec3>; PER_SIDE] = std::array::from_fn(|k| Some(at[side * PER_SIDE + k]));
+                    hands.extend(PIECES.iter().map(|p| { let (a, b) = (p.a.at(&mine).unwrap(), p.b.at(&mine).unwrap()); Some(([[a.x, a.y, a.z], [b.x, b.y, b.z]], p.r)) }));
+                }
+                let start = std::time::Instant::now();
+                t.frame(&bones, hands.clone());
+                let ms = start.elapsed().as_secs_f32() * 1e3;
+                (slowest, all_ms) = (slowest.max(ms), all_ms + ms);
+                let (shown, held, soft, left, faces) = t.skins();
+                if f == 5 {
+                    for side in [false, true] {
+                        let span = |w: V| (0..held.len()).filter(|&i| left[i] == side && soft[i] > 0.5).map(|i| dot(held[i], w)).fold((9.0f32, -9.0f32), |a, v| (a.0.min(v), a.1.max(v)));
+                        let ribs: Vec<f32> = (0..held.len()).filter(|&i| left[i] == side && soft[i] > 0.02 && soft[i] < 0.2).map(|i| dot(held[i], front)).collect();
+                        ribs_at = ribs.iter().sum::<f32>() / ribs.len() as f32;
+                        println!("POSE   {} breast up {:.3?} forward {:.3?} ribs {:.3} up {up:.2?} front {front:.2?}", if side { "left" } else { "right" }, span(up), span(front), ribs.iter().sum::<f32>() / ribs.len() as f32);
+                    }
+                }
+                old.push(shown.clone());
+                let step = clip.len() / 6;
+                if ![14, 18, 22, 26, 30, frames - 1].contains(&f) && (f < 18 || (f - 18) % step != 0) { continue; }
+                let (mut long_edges, mut edges) = (0, 0);
+                for c in faces.iter().filter(|c| c.iter().all(|i| (*i as usize) < shown.len())) {
+                    if soft[c[0] as usize] > 0.3 {
+                        let len = |at: &[V]| { let d = sub(at[c[0] as usize], at[c[1] as usize]); dot(d, d).sqrt() };
+                        edges += 1;
+                        long_edges += usize::from(len(&shown) > 2.0 * len(held) + 0.001);
+                    }
+                }
+                let mut told = String::new();
+                for side in [true, false] {
+                    let mine: Vec<usize> = (0..shown.len()).filter(|&i| left[i] == side && soft[i] > 0.3).collect();
+                    // Skin in a hand or arm: how many places over 4 mm, and the deepest.
+                    let depth = |i: usize| hands.iter().flatten().enumerate().map(|(k, (e, r))| {
+                        let line = sub(e[1], e[0]);
+                        let s = (dot(sub(shown[i], e[0]), line) / dot(line, line).max(1e-12)).clamp(0.0, 1.0);
+                        let d: V = std::array::from_fn(|k| e[0][k] + line[k] * s - shown[i][k]);
+                        (r - dot(d, d).sqrt(), k)
+                    }).fold((0.0f32, 0), |a, b| if b.0 > a.0 { b } else { a });
+                    let within: Vec<(f32, usize)> = mine.iter().map(|&i| depth(i)).filter(|d| d.0 > 0.004).collect();
+                    let mut parts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                    within.iter().for_each(|d| *parts.entry(format!("{}{}", if d.1 < PIECES.len() { "l" } else { "r" }, d.1 % PIECES.len())).or_default() += 1);
+                    // Middle of an arm or hand under the skin: how many centimetres of it, and how far.
+                    if std::env::var("CUT").is_ok_and(|c| c.parse() == Ok(f)) {
+                        for &i in mine.iter().filter(|&&i| depth(i).0 > 0.012).step_by(5) {
+                            let to = |p: V| [cross(up, front), front, up].map(|w| (dot(p, w) * 1e3).round());
+                            println!("CUT in {:?} soft {:.2} held {:?} shown {:?} {}", depth(i), soft[i], to(held[i]), to(shown[i]), t.points(i));
+                        }
+                    }
+                    let (mut buried, mut deepest, mut gaps, mut front_low) = (0, 0.0f32, Vec::new(), 9.0f32);
+                    for (k, (e, r)) in hands.iter().flatten().enumerate() {
+                        let line = sub(e[1], e[0]);
+                        let many = (dot(line, line).sqrt() / 0.01).ceil() as usize;
+                        for s in 0..many {
+                            let p: V = std::array::from_fn(|c| e[0][c] + line[c] * (s as f32 + 0.5) / many as f32);
+                            // Skin straight under the middle of an arm: it is wrapped in.
+                            let side_way = cross(up, front);
+                            let at = |i: u32| { let d = sub(shown[i as usize], p); [dot(d, side_way), dot(d, front), dot(d, up)] };
+                            let under = faces.iter().filter(|c| c.iter().all(|i| (*i as usize) < shown.len() && left[*i as usize] == side) && soft[c[0] as usize] > 0.02).filter_map(|c| {
+                                let [a, b, c] = c.map(at);
+                                let area = |p: V, q: V| p[0] * q[1] - p[1] * q[0];
+                                let (u, v, w) = (area(b, c), area(c, a), area(a, b));
+                                if !((u > 0.0 && v > 0.0 && w > 0.0) || (u < 0.0 && v < 0.0 && w < 0.0)) { return None; }
+                                Some((u * a[2] + v * b[2] + w * c[2]) / (u + v + w))
+                            }).filter(|z| *z < 0.0).fold(-9.0f32, f32::max);
+                            if under > -0.3 { buried += 1; deepest = deepest.max(-under); }
+                            if k % PIECES.len() != 0 { continue; }
+                            let above = mine.iter().map(|&i| sub(shown[i], p)).filter(|d| dot(*d, side_way).abs() < 0.01 && dot(*d, front).abs() < *r && dot(*d, up) > 0.0).map(|d| dot(d, up) - r).fold(9.0f32, f32::min);
+                            if above < 0.08 { gaps.push(above * 1e3); }
+                            front_low = mine.iter().map(|&i| sub(shown[i], p)).filter(|d| dot(*d, side_way).abs() < 0.01 && dot(*d, front) > *r + 0.01).map(|d| dot(d, up) - r).fold(front_low, f32::min);
+                        }
+                    }
+                    gaps.sort_unstable_by(f32::total_cmp);
+                    let back = old.len().saturating_sub(16);
+                    let mut moved: Vec<f32> = mine.iter().map(|&i| { let d = sub(shown[i], old[back][i]); dot(d, d).sqrt() * 1e3 }).collect();
+                    moved.sort_unstable_by(f32::total_cmp);
+                    let deep = mine.iter().map(|&i| dot(shown[i], front)).fold(-9.0f32, f32::max) - mine.iter().map(|&i| dot(held[i], front)).fold(-9.0f32, f32::max);
+                    if f > 40 && f < 18 + clip.len() {
+                        let size = t.gone()[usize::from(side)] / whole[usize::from(side)];
+                        assert!(size.abs() < 0.1, "{name} {f}: each breast keeps its size, {size:.2}");
+                        assert!(clip.len() != 121 || moved[moved.len() / 2] < 6.0, "{name} {f}: it lies still on arms that rest");
+                    }
+                    told += &format!(" | {} size {:+.0}% in it {} {parts:?} ({:.0} mm) wrapped {buried} cm ({:.0}) gap {:.0?} front low {:.0} tip {:+.0} moved {:.0}/{:.0}", if side { "L" } else { "R" }, t.gone()[usize::from(side)] / whole[usize::from(side)] * 100.0, within.len(), within.iter().map(|d| d.0).fold(0.0, f32::max) * 1e3, deepest * 1e3, gaps.get(gaps.len() / 2), front_low.min(0.999) * 1e3, deep * 1e3, moved[moved.len() / 2], moved[moved.len() * 99 / 100]);
+                }
+                // Cross sections: what of her skin is at each depth, in the middle of each breast, in millimetres.
+                if std::env::var("CUT").is_ok_and(|c| c.parse() == Ok(f)) {
+                    println!("CUT {}", t.size());
+                    let mut bins: std::collections::BTreeMap<[i32; 3], usize> = std::collections::BTreeMap::new();
+                    for q in t.seen_creases(front, ribs_at + 0.05) { *bins.entry([cross(up, front), front, up].map(|w| (dot(q, w) / 0.03).floor() as i32 * 30)).or_default() += 1; }
+                    let mut bins: Vec<_> = bins.into_iter().collect();
+                    bins.sort_by_key(|b| std::cmp::Reverse(b.1));
+                    println!("CUT creases seen (across, forward, up): {:?}", &bins[..bins.len().min(24)]);
+                    let side_way = cross(up, front);
+                    for side in [true, false] {
+                        let mine = || (0..shown.len()).filter(|&i| left[i] == side && soft[i] > 0.5).map(|i| dot(held[i], side_way));
+                        let (lo, hi) = (mine().fold(9.0, f32::min), mine().fold(-9.0, f32::max));
+                        for part in [0.3, 0.5, 0.7f32] {
+                            let x = lo + (hi - lo) * part;
+                            println!("CUT {} at {part}", if side { "left" } else { "right" });
+                            for (e, r) in hands.iter().flatten() {
+                                let (a, b) = (dot(e[0], side_way) - x, dot(e[1], side_way) - x);
+                                if a * b < 0.0 { let p: V = std::array::from_fn(|c| e[0][c] + (e[1][c] - e[0][c]) * a / (a - b)); println!("CUT   arm at forward {:.0} up {:.0} r {:.0}", dot(p, front) * 1e3, dot(p, up) * 1e3, r * 1e3); }
+                            }
+                            for (what, at) in [("held", held), ("goal", &t.belongs()[..]), ("shown", &shown[..])] {
+                                let mut bins: std::collections::BTreeMap<i32, Vec<i32>> = std::collections::BTreeMap::new();
+                                for c in faces.iter().filter(|c| c.iter().all(|i| (*i as usize) < shown.len() && left[*i as usize] == side) && soft[c[0] as usize] > 0.0) {
+                                    for k in 0..3 {
+                                        let (p, q) = (at[c[k] as usize], at[c[(k + 1) % 3] as usize]);
+                                        let (a, b) = (dot(p, side_way) - x, dot(q, side_way) - x);
+                                        if a < 0.0 && b >= 0.0 { let m: V = std::array::from_fn(|c| p[c] + (q[c] - p[c]) * a / (a - b)); bins.entry((dot(m, front) * 1e3 / 15.0).floor() as i32).or_default().push((dot(m, up) * 1e3) as i32); }
+                                    }
+                                }
+                                println!("CUT   {what} {}", bins.into_iter().map(|(y, mut z)| { z.sort_unstable(); let mut runs: Vec<(i32, i32)> = Vec::new(); for v in z { match runs.last_mut() { Some(r) if v - r.1 < 16 => r.1 = v, _ => runs.push((v, v)) } } format!("{}:{}", y * 15, runs.iter().map(|r| if r.0 == r.1 { r.0.to_string() } else { format!("{}-{}", r.0, r.1) }).collect::<Vec<_>>().join("/")) }).collect::<Vec<_>>().join("  "));
+                            }
+                        }
+                    }
+                }
+                println!("POSE {f:3}{told} | long {long_edges} of {edges} creases {:?}", t.creases(front, ribs_at + 0.05));
+            }
+            println!("POSE {name}: slowest {slowest:.1} ms, {:.1} on average, at rest again {}", all_ms / frames as f32, !t.is_moving());
+        }
+    }
+
     fn raw(line: &str) -> Piece {
         let (file, size) = line.split_once(';').unwrap();
         let mut b = vec![0u8; 16];
