@@ -87,6 +87,9 @@ pub struct LeadOutfits {
     pub last: Option<Look>,
     /// By the number of the game's slot, in hex.
     pub saved: BTreeMap<String, SavedOutfit>,
+    /// The menu's pages of outfits in the order that the player gave them, by the ids of their rows. Only the menu
+    /// knows it: nothing moves in the game's slots.
+    pub order: BTreeMap<String, Vec<String>>,
 }
 
 impl LeadOutfits {

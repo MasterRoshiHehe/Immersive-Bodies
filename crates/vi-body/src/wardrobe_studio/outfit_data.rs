@@ -55,6 +55,9 @@ pub(super) const SAVED_SLOTS: [(u32, u32); 10] = [
 /// The slots that the More Saved Outfits mod adds, after the ten.
 const MORE_SLOTS: u32 = 0x5AFE_0000;
 /// The wardrobe's rows of one outfit each: the slot, the wardrobe's item for it, and the name.
+/// The group of ready-made outfits that come with the story.
+pub(super) const STORY: u32 = 0x3481_0FFC;
+
 pub(super) const ROW_SLOTS: [(u32, u32, &str); 5] = [
     (0x41E5_E6B6, 0x5A9A_00A4, "Workout Wear"),
     (0x44A7_2B72, 0x84E5_08BA, "Swimwear"),
@@ -464,7 +467,6 @@ pub(super) mod tests {
     pub(in super::super) const JACKETS: u32 = 0x9EC1_A181;
     const SHIRTS: u32 = 0x44FF_F8CC;
 
-    const STORY: u32 = 0x3481_0FFC;
     const WORDS: Words = Words { text: &word, product: &|i| if i == 103 { word(10) } else { None } };
 
     pub(in super::super) fn word(h: u32) -> Option<String> {

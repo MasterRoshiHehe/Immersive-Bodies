@@ -23,7 +23,7 @@ const EXTREME_FLOOR: f32 = 0.9;
 const SOFT: f32 = 0.15;
 /// Breast Height units added at the firm end (sag -1) or by a push-up top (support 2): about 12 mm higher on her preset.
 pub const LIFT_MAX: f32 = 0.75;
-/// Highest Breast Height a lift goes to (the rig's own end).
+/// Highest Breast Height a lift goes to; the slider alone goes further.
 const CEILING: f32 = 1.5;
 /// Share of the free bounce taken away at the firm end, and by a push-up top.
 const FIRM_STILL: f32 = 0.6;
@@ -159,7 +159,8 @@ mod tests {
         assert_eq!(lowered(-0.8, -0.5, FLOOR), -0.8, "a preset already lower is left alone");
         assert_eq!(lowered(0.3, 0.0, FLOOR), 0.3);
         assert!(close(lowered(0.748, 0.75, FLOOR), 1.498));
-        assert_eq!(lowered(1.2, 0.75, FLOOR), 1.5, "never past the rig's end");
+        assert_eq!(lowered(1.2, 0.75, FLOOR), 1.5, "a lift ends there");
+        assert_eq!(lowered(2.0, 0.75, FLOOR), 2.0, "a slider past it stays what it is");
         let mut last = f32::MIN;
         for i in 0..=300 {
             let own = -1.5 + i as f32 * 0.01;

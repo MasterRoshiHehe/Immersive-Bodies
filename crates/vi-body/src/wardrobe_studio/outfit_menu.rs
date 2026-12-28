@@ -329,6 +329,9 @@ pub(super) struct Menu {
     saved_at: u64,
     start: Look,
     want: Look,
+    /// The button "Clothes off": what was worn. It goes on again with the button or when the menu closes, and is
+    /// forgotten when something else is put on.
+    bared: Option<Look>,
     /// What the row that the player is on would look like, and everything that was looked at like that.
     trial: Option<Look>,
     tried: HashSet<u32>,
@@ -540,6 +543,7 @@ impl Menu {
             player: Dresser::default(),
             shown_id: Cell::default(),
             from: None,
+            bared: None,
             save: None,
             job: None,
             trunk: None,
@@ -669,15 +673,37 @@ impl Menu {
         if self.want == before {
             return;
         }
+        // Put on while undressed: undo goes back to the clothes, not to none.
+        let before = self.bared.clone().unwrap_or(before);
+        self.can_undo(name, before);
+        self.changed(now);
+    }
+
+    fn can_undo(&mut self, name: String, before: Look) {
         if self.undo.len() >= MOST_UNDO {
             self.undo.remove(0);
         }
         self.undo.push((name, before));
         self.redo.clear();
+    }
+
+    /// Clothes off or on again, to see her body. No step to undo: the same button does that.
+    fn undress(&mut self, now: u64) {
+        let put_on = self.bared.take();
+        if put_on.is_none() && !self.has_clothes() {
+            return;
+        }
+        let worn = std::mem::replace(&mut self.want, put_on.clone().unwrap_or_default());
         self.changed(now);
+        self.bared = put_on.is_none().then_some(worn);
+    }
+
+    fn has_clothes(&self) -> bool {
+        self.want.0.iter().any(|p| !is_games_own(p.item))
     }
 
     fn changed(&mut self, now: u64) {
+        self.bared = self.bared.take().filter(|_| !self.has_clothes());
         if self.hidden {
             self.want.0.retain(|p| !self.games.contains(&p.item));
         }
@@ -907,7 +933,7 @@ impl Menu {
                 self.page = None;
                 self.try_on(None);
             }
-            ("page", Some(Row::Saved)) => {
+            ("page", Some(Row::Saved | Row::Bought | Row::Games)) => {
                 self.try_on(None);
                 (self.tab, self.page) = (0, row);
                 self.search.clear();
@@ -917,6 +943,7 @@ impl Menu {
                 (self.tab, self.page) = (self.tabs().len() - 1, row);
                 self.search.clear();
             }
+            ("move", Some(row)) => self.move_row(row, b.parse().ok()?)?,
             ("try", row) => self.try_on(row.and_then(|r| self.look_of_row(r, b.parse().unwrap_or(0)))),
             ("find", _) => {
                 self.search = a.trim().to_lowercase();
@@ -1049,8 +1076,17 @@ impl Menu {
                 self.save = Some((Job::Save { slot, label, number }, now));
                 None
             }
+            Act::Undress => {
+                self.undress(now);
+                None
+            }
             Act::Bare => {
-                self.change("Take Everything Off".to_owned(), now, |w| w.0.clear());
+                let name = "Take Everything Off".to_owned();
+                if let Some(worn) = self.bared.take() {
+                    self.can_undo(name, worn); // they are off already, now for good
+                } else {
+                    self.change(name, now, |w| w.0.clear());
+                }
                 None
             }
             Act::Back => {
@@ -1205,6 +1241,9 @@ impl Menu {
     fn leave(&mut self, how: Leaving, now: u64) {
         if self.leaving.is_none() {
             self.try_on(None);
+            if self.bared.is_some() {
+                self.undress(now);
+            }
             tracing::info!("vi_body [outfits]: leaving {how:?}, wearing {:08x?}", self.want.items());
             self.leaving = Some((how, now));
             if how == Leaving::ToPage {
@@ -1218,6 +1257,7 @@ impl Menu {
         if discard && !self.is_leaving() {
             self.save = None;
             self.want = self.start.clone();
+            self.bared = None;
             self.changed(now);
         }
         self.leave(Leaving::WithPage, now);
@@ -1453,9 +1493,12 @@ impl Menu {
         put("find", &self.search);
         put("page", match self.open_page() {
             Some(Row::Saved) => SAVED_OUTFITS,
+            Some(Row::Bought) => BOUGHT_OUTFITS,
+            Some(Row::Games) => GAMES_OUTFITS,
             Some(_) => BREAST_SHAPE,
             None => "",
         });
+        put("order", if matches!(self.open_page(), Some(Row::Saved | Row::Bought | Row::Games)) { "1" } else { "" });
         let worn = self.want.0.iter().map(|p| p.item).chain(self.worn_kit());
         put("worn", &worn.map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" "));
         let styled = self.want.0.iter().filter(|p| ways_to_wear(p.item).len() > 1);
@@ -1473,6 +1516,8 @@ impl Menu {
             ""
         };
         put("busy", busy);
+        // As RaceMenu has it: empty where the button has nothing to do.
+        put("bare", if self.bared.is_some() { "ON" } else if self.has_clothes() { "OFF" } else { "" });
         for r in self.rows() {
             let _ = write!(
                 out,
@@ -1506,8 +1551,13 @@ impl Menu {
                 self.shape_rows(&mut out, item);
                 return out;
             }
-            Some(_) => {
-                self.saved_rows(&mut out);
+            Some(page) => {
+                match page {
+                    Row::Bought => self.bought_rows(&mut out),
+                    Row::Games => self.games_rows(&mut out),
+                    _ => self.saved_rows(&mut out),
+                }
+                self.put_in_order(page, &mut out);
                 return out;
             }
             None => {}
@@ -1707,23 +1757,96 @@ impl Menu {
         Line::new(Row::Kit(kit), 0, heading, self.title(kit), value.to_owned(), 'f', flags)
     }
 
-    /// The first tab, in the wardrobe's order: the saved outfits, then its rows of one outfit, then its groups.
-    fn outfit_rows(&self, out: &mut Vec<Line>, heading: &str) {
-        let n = data::outfit_rows(&self.saved).iter().filter(|s| s.look.is_some()).count();
-        out.push(Line::new(Row::Saved, 0, heading, SAVED_OUTFITS, if n == 0 { String::new() } else { n.to_string() }, 'p', ""));
-        let all = with_book(|b| b.show_all);
-        let mut slots: Vec<u32> = Vec::new();
-        for &item in &self.list.front {
-            if let Some((slot, ..)) = ROW_SLOTS.iter().find(|(_, i, _)| *i == item) {
-                slots.push(*slot);
-                out.extend(self.outfit(*slot).map(|s| self.outfit_row(s, heading)));
-            } else if self.kits.contains_key(&item) && (all || self.owned.contains(&item) || self.has_kit(item, &self.owned)) {
-                out.push(self.kit_row(item, heading));
+    /// The page's rows as the player has ordered them; what is new comes after those. Empty places and groups stay
+    /// last. A row that can be moved has the flag `d`.
+    fn put_in_order(&self, page: Row, rows: &mut [Line]) {
+        let order = with_book(|b| b.of(self.lead).order.get(&page.id()).cloned()).unwrap_or_default();
+        let place = |l: &Line| order.iter().position(|id| *id == l.row.id()).unwrap_or(order.len());
+        for l in rows.iter_mut() {
+            let stays = match l.row {
+                Row::Category(_) => page == Row::Bought,
+                Row::Kit(k) => page == Row::Bought && !self.has(k),
+                _ => l.flags.contains('e') && !l.flags.contains('r'),
+            };
+            if !stays {
+                l.flags.push('d');
             }
         }
-        let rest = ROW_SLOTS.iter().filter(|(slot, ..)| !slots.contains(slot));
-        out.extend(rest.filter_map(|(slot, ..)| self.outfit(*slot)).map(|s| self.outfit_row(s, heading)));
-        out.extend((0..self.list.categories.len()).filter(|&c| self.is_outfits(c)).filter_map(|c| self.category_row(c, heading)));
+        rows.sort_by_key(|l| (!l.flags.contains('d'), place(l)));
+    }
+
+    /// Puts a row of the open page in another place among those that can be moved, counted from 0.
+    fn move_row(&self, row: Row, to: usize) -> Option<()> {
+        let page = self.open_page()?;
+        let mut order: Vec<_> = self.rows().iter().filter(|l| l.flags.contains('d')).map(|l| l.row.id()).collect();
+        let from = order.iter().position(|id| *id == row.id())?;
+        let id = order.remove(from);
+        order.insert(to.min(order.len()), id);
+        with_book(|b| {
+            let old = b.of_mut(self.lead).order.entry(page.id()).or_default();
+            // What is not there at the moment keeps a place, behind the others.
+            old.retain(|id| !order.contains(id));
+            order.append(old);
+            *old = order;
+        });
+        keep_book();
+        Some(())
+    }
+
+    /// Whether the lead has this ready-made outfit.
+    fn has(&self, kit: u32) -> bool {
+        self.owned.contains(&kit) || self.has_kit(kit, &self.owned)
+    }
+
+    fn is_story(&self, category: usize) -> bool {
+        self.list.categories.get(category).is_some_and(|c| c.node == data::STORY)
+    }
+
+    /// The ready-made outfits beside the wardrobe's groups; all of them when everything is shown.
+    fn single_kits(&self) -> impl Iterator<Item = u32> {
+        let all = with_book(|b| b.show_all);
+        self.list.front.iter().copied().filter(move |k| self.kits.contains_key(k) && (all || self.has(*k)))
+    }
+
+    /// The groups with ready-made outfits, but for the story's.
+    fn kit_groups(&self) -> impl Iterator<Item = usize> {
+        (0..self.list.categories.len()).filter(|&c| self.is_outfits(c) && !self.is_story(c))
+    }
+
+    /// The page of the ready-made outfits that the lead has. When everything is shown, the rest is below, in its groups.
+    fn bought_rows(&self, out: &mut Vec<Line>) {
+        let groups = self.kit_groups().flat_map(|c| self.stock[c].iter().copied()).filter(|k| self.has(*k));
+        let mut kits: Vec<u32> = Vec::new();
+        for kit in self.single_kits().chain(groups) {
+            if !kits.contains(&kit) {
+                kits.push(kit);
+            }
+        }
+        out.extend(kits.into_iter().map(|k| self.kit_row(k, BOUGHT_OUTFITS)));
+        if with_book(|b| b.show_all) {
+            out.extend(self.kit_groups().filter_map(|c| self.category_row(c, "All of Them")));
+        }
+    }
+
+    /// The page of the game's own rows: those of one outfit in the wardrobe's order, and the story's outfits.
+    fn games_rows(&self, out: &mut Vec<Line>) {
+        let slot_of = |item: u32| ROW_SLOTS.iter().find(|(_, i, _)| *i == item).map(|(slot, ..)| *slot);
+        let mut slots: Vec<u32> = self.list.front.iter().filter_map(|&i| slot_of(i)).collect();
+        slots.extend(ROW_SLOTS.iter().map(|(slot, ..)| *slot).filter(|s| !slots.contains(s)).collect::<Vec<_>>());
+        out.extend(slots.into_iter().filter_map(|s| self.outfit(s)).map(|s| self.outfit_row(s, GAMES_OUTFITS)));
+        let story = (0..self.list.categories.len()).filter(|&c| self.is_outfits(c) && self.is_story(c));
+        out.extend(story.filter_map(|c| self.category_row(c, GAMES_OUTFITS)));
+    }
+
+    /// The first tab: nothing on, to start anew, and the pages of outfits.
+    fn outfit_rows(&self, out: &mut Vec<Line>, heading: &str) {
+        out.push(Line::new(Row::Act(Act::Bare), 0, heading, "Naked", String::new(), 'a', ""));
+        let saved = data::outfit_rows(&self.saved).iter().filter(|s| s.look.is_some()).count();
+        let bought = self.kit_groups().flat_map(|c| self.stock[c].iter().copied()).chain(self.single_kits()).filter(|k| self.has(*k));
+        let bought = bought.collect::<HashSet<_>>().len();
+        for (row, name, n) in [(Row::Saved, SAVED_OUTFITS, saved), (Row::Bought, BOUGHT_OUTFITS, bought), (Row::Games, GAMES_OUTFITS, 0)] {
+            out.push(Line::new(row, 0, heading, name, if n == 0 { String::new() } else { n.to_string() }, 'p', ""));
+        }
     }
 
     /// What the search finds: saved outfits, categories, and every piece by its name.
@@ -1742,6 +1865,8 @@ impl Menu {
         let (mut fixed, tabs) = (Vec::new(), self.tabs());
         self.outfit_rows(&mut fixed, &tabs[0]);
         self.saved_rows(&mut fixed);
+        fixed.extend(self.single_kits().map(|k| self.kit_row(k, BOUGHT_OUTFITS)));
+        self.games_rows(&mut fixed);
         self.worn_rows(&mut fixed, tabs.len() - 1);
         fixed.retain(|l| !matches!(l.row, Row::Category(_)));
         out.extend(fixed.into_iter().filter(|l| !matches!(l.row, Row::Wear(_) | Row::Style(_) | Row::Shape(_))).filter(|l| fits(format!("{} {}", l.heading, l.name))));
@@ -1784,6 +1909,8 @@ impl Menu {
 }
 
 const SAVED_OUTFITS: &str = "Saved Outfits";
+const BOUGHT_OUTFITS: &str = "Purchased Outfits";
+const GAMES_OUTFITS: &str = "Game Outfits";
 const BREAST_SHAPE: &str = "Breast Shape";
 const PRESETS: &str = "Presets";
 const RESET_SHAPE: &str = "Reset to Body Preset";
@@ -1814,6 +1941,7 @@ impl Line {
 enum Act {
     New,
     Bare,
+    Undress,
     Back,
     Game,
     ShowAll,
@@ -1821,9 +1949,10 @@ enum Act {
 }
 
 impl Act {
-    const ALL: [(Self, &str); 6] = [
+    const ALL: [(Self, &str); 7] = [
         (Self::New, "new"),
         (Self::Bare, "bare"),
+        (Self::Undress, "undress"),
         (Self::Back, "back"),
         (Self::Game, "game"),
         (Self::ShowAll, "all"),
@@ -1846,8 +1975,10 @@ enum Row {
     SavePreset(u32),
     SaveOver(u32),
     Outfit(u32),
-    /// The page of the saved outfits.
+    /// The pages of the saved outfits, of the ready-made ones that the lead has, and of the game's own rows.
     Saved,
+    Bought,
+    Games,
     /// A ready-made outfit.
     Kit(u32),
     /// The mask of the outfit in this slot. No row of its own, only a list.
@@ -1869,6 +2000,8 @@ impl Row {
             Self::SaveOver(i) => format!("u{i:08x}"),
             Self::Outfit(s) => format!("o{s:08x}"),
             Self::Saved => "psaved".to_owned(),
+            Self::Bought => "pbought".to_owned(),
+            Self::Games => "pgames".to_owned(),
             Self::Kit(k) => format!("k{k:08x}"),
             Self::Mask(s) => format!("m{s:08x}"),
             Self::Act(a) => format!("x{}", Act::ALL.iter().find(|(b, _)| *b == a).map_or("", |(_, n)| n)),
@@ -1892,6 +2025,8 @@ impl Row {
             "u" => Self::SaveOver(hex()?),
             "o" => Self::Outfit(hex()?),
             "p" if rest == "saved" => Self::Saved,
+            "p" if rest == "bought" => Self::Bought,
+            "p" if rest == "games" => Self::Games,
             "p" => Self::Shape(hex()?),
             "k" => Self::Kit(hex()?),
             "m" => Self::Mask(hex()?),
@@ -1964,7 +2099,7 @@ mod tests {
 
     #[test]
     fn rows_have_ids_that_come_back() {
-        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Outfit(SLOT), Row::Saved, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
+        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Outfit(SLOT), Row::Saved, Row::Bought, Row::Games, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
             assert_eq!(Row::from_id(&row.id()), Some(row));
         }
         assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot"), Row::from_id("s000000c8.12"), Row::from_id("s000000c8")), (None, None, None, None, None, None, None));
@@ -2021,6 +2156,49 @@ mod tests {
         do_it(m, "act\th000000c8\t");
         assert_eq!(m.open_page(), None, "this one is only known from the file");
         assert!(m.undo.is_empty(), "clothes only");
+    }
+
+    #[test]
+    fn clothes_off_is_only_for_a_look() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        let bare = |m: &Menu| state(m).lines().find_map(|l| l.strip_prefix("bare\t").map(str::to_owned)).unwrap();
+        let worn = m.want.clone();
+        assert!(!worn.0.is_empty());
+        assert_eq!(bare(m), "OFF");
+        do_it(m, "act\txundress\t");
+        assert_eq!((m.want.0.len(), bare(m).as_str(), m.undo.len()), (0, "ON", 0));
+        do_it(m, "act\txundress\t");
+        assert_eq!((&m.want, bare(m).as_str()), (&worn, "OFF"));
+        // Something put on in between is a new look: the old one does not come back.
+        do_it(m, "act\txundress\t");
+        m.change("Piece".to_owned(), 1_000, |w| w.0.push(worn.0[0]));
+        assert_eq!((m.want.0.len(), bare(m).as_str()), (1, "OFF"));
+        do_it(m, "undo");
+        assert_eq!((&m.want, bare(m).as_str()), (&worn, "OFF"), "undo has the old clothes");
+        // Take Everything Off is for good.
+        do_it(m, "act\txundress\t");
+        do_it(m, "act\txbare\t");
+        assert_eq!(bare(m), "");
+        do_it(m, "undo");
+        assert_eq!(m.want, worn);
+        do_it(m, "redo");
+        assert_eq!(bare(m), "");
+        do_it(m, "act\txundress\t");
+        m.leave(Leaving::WithPage, 1_000);
+        assert!(m.want.0.is_empty());
+    }
+
+    #[test]
+    fn she_is_dressed_again_when_the_menu_closes() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        let worn = m.want.clone();
+        do_it(m, "act\txundress\t");
+        m.close(false, 1_000);
+        assert_eq!(m.want, worn);
     }
 
     #[test]
@@ -2142,16 +2320,22 @@ mod tests {
         assert_eq!(m.tabs(), ["Outfits", "Tops", "Accessories", "Wearing"]);
         let rows = |m: &Menu| m.rows().iter().map(|l| (l.name.clone(), l.kind)).collect::<Vec<_>>();
         let own = |all: &[(&str, char)]| all.iter().map(|(n, k)| ((*n).to_owned(), *k)).collect::<Vec<_>>();
-        // The wardrobe has the swimwear between its ready-made outfits and its groups.
-        assert_eq!(rows(m), own(&[("Saved Outfits", 'p'), ("Piece 0000", 'f'), ("Swimwear", 'f'), ("Story", 'o')]));
+        assert_eq!(rows(m), own(&[("Naked", 'a'), ("Saved Outfits", 'p'), ("Purchased Outfits", 'p'), ("Game Outfits", 'p')]));
+        assert!(line(m, "pbought").contains("\tPurchased Outfits\t1\t"));
+        do_it(m, "page\tpbought");
+        assert!(state(m).contains("\npage\tPurchased Outfits\norder\t1\n"));
+        assert_eq!(rows(m), own(&[("Piece 0000", 'f')]));
+        do_it(m, "page\tpgames");
+        assert_eq!(rows(m), own(&[("Swimwear", 'f'), ("Story", 'o')]));
         assert_eq!(list(m, "c0"), "c0\t0\tLucia.Clothes34810FFC\tEveryday Sets|More\n1\tStory 1\t2\t00000390\n", "of the others not all is owned");
 
         do_it(m, "wear\tc0\t1");
         assert_eq!(m.want.items(), [104, 201]);
         assert!(state(m).contains("\nworn\t00000068 000000c9 00000390\n"));
-        assert!(line(m, "c0").ends_with("Story\tStory 1\to\t"));
+        assert!(line(m, "c0").ends_with("Story\tStory 1\to\td"));
         do_it(m, "act\tk0000038e\t");
-        assert_eq!((m.want.items(), line(m, "k0000038e").ends_with("\tWorn\tf\twk")), (vec![105, 200], true));
+        do_it(m, "page\tpbought");
+        assert_eq!((m.want.items(), line(m, "k0000038e").ends_with("\tWorn\tf\twkd")), (vec![105, 200], true));
         do_it(m, "undo");
         do_it(m, "undo");
         assert_eq!(m.want.items(), [200, 101]);
@@ -2162,6 +2346,42 @@ mod tests {
         assert!(line(m, "ofd375f91").contains("\tEmpty\tSave Current Outfit\tf\te"));
         do_it(m, "tab\t0");
         assert_eq!(rows(m).len(), 4);
+        do_it(m, "act\txbare\t");
+        assert!(m.want.0.is_empty());
+    }
+
+    #[test]
+    fn outfits_stay_in_the_order_they_are_dragged_into() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        let ids = |m: &Menu| m.rows().iter().map(|l| l.row.id()).collect::<Vec<_>>();
+        let slots = m.saved.iter().map(|s| s.slot).collect::<Vec<_>>();
+        assert_eq!(do_it(m, "move\toe251a9c6\t1"), None, "no page is open");
+        do_it(m, "page\tpgames");
+        assert_eq!(ids(m), ["o44a72b72", "c0"]);
+        do_it(m, "move\tc0\t0");
+        assert_eq!(ids(m), ["c0", "o44a72b72"]);
+        do_it(m, "move\tc0\t9");
+        assert_eq!(ids(m), ["o44a72b72", "c0"], "not past the end");
+        do_it(m, "move\tc0\t0");
+        // An empty place stays last and cannot be moved.
+        do_it(m, "page\tpsaved");
+        do_it(m, "move\tofd375f91\t0");
+        assert_eq!(ids(m), ["oe251a9c6", "ofd375f91"]);
+        m.saved.iter_mut().find(|s| s.slot == FREE).unwrap().look = Some(look(&[200]));
+        do_it(m, "move\tofd375f91\t0");
+        assert_eq!(ids(m), ["ofd375f91", "oe251a9c6"]);
+        assert!(line(m, "ofd375f91").ends_with("d"));
+        // One that is away for a while has its place when it is back.
+        m.saved.iter_mut().find(|s| s.slot == FREE).unwrap().look = None;
+        assert_eq!(ids(m), ["oe251a9c6", "ofd375f91"]);
+        m.saved.iter_mut().find(|s| s.slot == FREE).unwrap().look = Some(look(&[200]));
+        assert_eq!(ids(m), ["ofd375f91", "oe251a9c6"]);
+        do_it(m, "page\tpgames");
+        assert_eq!(ids(m), ["c0", "o44a72b72"], "each page has its own");
+        assert_eq!(m.saved.iter().map(|s| s.slot).collect::<Vec<_>>(), slots, "nothing moves in the game");
+        with_book(|b| b.lucia.order.clear());
     }
 
     #[test]
@@ -2335,12 +2555,13 @@ mod tests {
         let _g = alone();
         let mut h = Heap::default();
         let m = &mut menu(&mut h);
-        assert!(line(m, "o44a72b72").contains("Outfits\tSwimwear\t1 piece\tf\tr"));
+        do_it(m, "page\tpgames");
+        assert!(line(m, "o44a72b72").contains("Outfits\tSwimwear\t1 piece\tf\trd"));
         do_it(m, "page\tpsaved");
-        assert_eq!(line(m, "oe251a9c6"), "r\toe251a9c6\t0\tSaved Outfits\tOutfit 1\t2 pieces\tf\t");
+        assert_eq!(line(m, "oe251a9c6"), "r\toe251a9c6\t0\tSaved Outfits\tOutfit 1\t2 pieces\tf\td");
         do_it(m, "act\toe251a9c6\twear");
         assert_eq!(m.want.items(), [104, 201]);
-        assert!(line(m, "oe251a9c6").ends_with("\tWorn\tf\tw"));
+        assert!(line(m, "oe251a9c6").ends_with("\tWorn\tf\twd"));
 
         // A new one waits for the player to wear it, then goes to the free slot under the typed name.
         do_it(m, "wear\tc2\t1");
@@ -2392,7 +2613,7 @@ mod tests {
         let m = &mut menu(&mut h);
         let worn = |m: &mut Menu| {
             let mut all = Vec::new();
-            for page in ["tab\t0", "page\tpsaved"] {
+            for page in ["page\tpgames", "page\tpbought", "page\tpsaved"] {
                 do_it(m, page);
                 all.extend(m.rows().iter().filter(|l| l.flags.contains('w')).map(|l| l.row));
             }
@@ -2430,7 +2651,7 @@ mod tests {
         do_it(m, "page\tpsaved");
         assert!(list(m, "me251a9c6").starts_with("me251a9c6\t0\tLucia.Clothes50F178C2\t\n0\tWhichever I Put On\n1\tMasks 1\t"));
         assert!(do_it(m, "pick\tme251a9c6\t1").unwrap().starts_with("Outfit 1 goes with Masks 1."));
-        assert!(line(m, "oe251a9c6").ends_with("\t2 pieces, own mask\tf\tm"));
+        assert!(line(m, "oe251a9c6").ends_with("\t2 pieces, own mask\tf\tmd"));
         assert!(list(m, "me251a9c6").starts_with("me251a9c6\t1\t"));
 
         let worn = |items: &[(u32, u32)]| {
@@ -2504,6 +2725,10 @@ mod tests {
         breast_support::tests::forget(&[200]);
         do_it(m, "page\tpsaved");
         write("outfit-saved.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
+        do_it(m, "page\tpgames");
+        write("outfit-games.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
+        do_it(m, "page\tpbought");
+        write("outfit-bought.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
         write("outfit-list.txt".to_owned(), list(m, "c1"));
         write("outfit-story.txt".to_owned(), list(m, "c0"));
         write("outfit-masks.txt".to_owned(), list(m, "me251a9c6"));

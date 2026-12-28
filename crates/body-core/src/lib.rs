@@ -1971,7 +1971,9 @@ pub const NATIVE_MORPH_CHANNELS: &[NativeMorphChannel] = &[
         std_min: -1.0,
         std_max: 1.0,
         ext_min: -1.5,
-        ext_max: 1.5,
+        // Raised from 1.5 (2026-12-26). Rig measurement: up to 2 the underside of large breasts stays whole, past it the
+        // lower bone (BM_*_Bot_Breast) turns inside out and folds grow.
+        ext_max: 2.0,
     },
     NativeMorphChannel {
         id: "gcbreastspacing",
