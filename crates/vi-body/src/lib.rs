@@ -53,6 +53,7 @@ mod workout;
 mod game_script;
 mod breast_support;
 mod bridge;
+mod cost;
 mod sag_shape;
 mod garment_fixes;
 mod sun_exposure;
@@ -678,11 +679,15 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
     }
 
     let now = now_ms();
+    static PEOPLE: AtomicUsize = AtomicUsize::new(0);
+    cost::tell(now, PEOPLE.load(Ordering::Relaxed));
+    let _tick = cost::time(cost::Work::Tick);
 
     // 1. Poll external offline 3D Studio / Preset Installer / obody.json changes every 200 ms.
     let last_hr = LAST_HOT_RELOAD_MS.load(Ordering::Relaxed);
     if now.saturating_sub(last_hr) >= 200 {
         LAST_HOT_RELOAD_MS.store(now, Ordering::Relaxed);
+        let _files = cost::time(cost::Work::Files);
         if state::poll_hot_reload() {
             hair_makeup::reload_all_persistent_body_mods();
             wardrobe_studio::refresh_all_labels(now);
@@ -699,12 +704,18 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
 
     // 2. Tick native Wardrobe Body Studio Left/Right scrubbing, native OBody NPC picker window,
     // and native accessory-preservation save-load capture.
-    wardrobe_studio::tick(now);
+    {
+        let _menus = cost::time(cost::Work::Menus);
+        wardrobe_studio::tick(now);
+    }
     obody_ui::tick(now);
     workout::tick(now);
     face_mesh::tick(now, wardrobe_studio::race_menu::is_open());
     cloth_marks::tick(now);
-    top_press::skin::tick(now);
+    {
+        let _skin = cost::time(cost::Work::Skin);
+        top_press::skin::tick(now);
+    }
     accessory_guard::tick(now);
 
     // 2b. Track Safehouse Wardrobe open/close transitions at 60 Hz on the script thread so
@@ -739,6 +750,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         || (in_menu && (breast_support::changed_clothes() || top_press::is_reading()));
 
     if dirty || scan_due {
+        let _scan = cost::time(cost::Work::Scan);
         LAST_PED_SCAN_MS.store(now, Ordering::Relaxed);
         morphs::update_desired_tiers();
         body_details::update_desired_details();
@@ -761,6 +773,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 story_slot,
             });
         });
+
+        PEOPLE.store(live_peds.len(), Ordering::Relaxed);
 
         let refit_cfg = state::garment_refit();
         let player = rva::local_player_ped();
@@ -989,8 +1003,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 let worn = wardrobe_naked::worn_pieces(row.ped);
                 let slots: Vec<u32> = worn.iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
                 breast_support::remember_body(desired.as_ref());
-                // While her body is being edited, it is shown as it is.
-                let fit = if wardrobe_studio::race_menu::is_editing_body() { Default::default() } else { breast_support::fit(&worn) };
+                // Also while her body is edited: she looks the same in every menu as in play.
+                let fit = breast_support::fit(&worn);
                 fit.shape(&mut desired);
                 let mut refit = state::garment_refit();
                 if let Some(preset) = &desired {
@@ -1011,8 +1025,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 let (sag, support) = room.sag(jiggle::config().sag);
                 reshape = sag_shape::set(row.ped, sag_shape::hold(sag, support));
                 reshape |= breast_support::is_new_for(row.ped, &fit);
-                let strength = if wardrobe_studio::race_menu::is_editing_body() { 0.0 } else { jiggle::config().top_press };
-                room.press = top_press::tick(row.ped, now, breast_support::tightness(&worn), strength, breast_support::size(desired.as_ref()), &people, !is_player || !has_stand_in);
+                room.press = top_press::tick(row.ped, now, breast_support::tightness(&worn), jiggle::config().top_press, breast_support::size(desired.as_ref()), &people, !is_player || !has_stand_in);
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 
@@ -1798,6 +1811,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             cloth_marks::aim(player, in_jackets);
         }
         let layered: Vec<usize> = physics_skels.iter().filter(|(_, room)| room.layered).map(|(skel, _)| *skel).collect();
+        let _bones = cost::time(cost::Work::Bones);
         bones::refresh_tracked_skeletons(&bone_entries, &layered, &refit_cfg);
         jiggle::refresh(&physics_skels);
         face_bones::refresh(&shaped_faces);

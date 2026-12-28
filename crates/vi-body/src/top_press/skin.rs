@@ -6,12 +6,15 @@
 //!
 //! The rules of `face_mesh` for writing are kept: nothing while the played character changes or the game loads, nor for
 //! 8 s after it, and right before a write the mesh must still be there and hold what was left in it.
+//!
+//! The script thread only copies finished shapes into the mesh. What they look like is worked out by [`work_out`] on a
+//! thread of its own: that takes some milliseconds for each.
 
 mod along;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use super::shape::{self, Cell, Field, Held, V, ease};
 use super::{DRAWABLES, HEADER, Piece, REACH};
@@ -36,6 +39,9 @@ const LEVELS: [usize; 4] = [0x50, 0x58, 0x60, 0x68];
 /// A change of shape takes this long, in steps of this much.
 const EASE_MS: f32 = 350.0;
 const WRITE_MS: u64 = 30;
+/// It eases in over so many shapes, worked out on a thread of their own. No more than a few wait there to be written.
+const STEPS: u32 = 11;
+const AHEAD: usize = 3;
 const CHECK_MS: u64 = 1_000;
 const RETRY_MS: u64 = 2_000;
 /// The renderer draws from its own copy, which for a mesh that was just loaded can be made after ours was shown.
@@ -797,7 +803,12 @@ fn read_u32(at: usize, n: usize) -> Option<Vec<u32>> {
 fn write_u32(at: usize, v: &[u32]) -> bool {
     // An odd one at an end goes with what is beside it.
     let even = at & !7;
-    let Some(mut words) = read_words(even, (v.len() * 4 + (at - even)).div_ceil(8)) else { return false };
+    let count = v.len() + (at - even) / 4;
+    let mut words = vec![0u64; count.div_ceil(2)];
+    for end in [(at != even).then_some(0), (count % 2 == 1).then_some(count / 2)].into_iter().flatten() {
+        let Some(w) = read_words(even + 8 * end, 1) else { return false };
+        words[end] = w[0];
+    }
     for (i, v) in v.iter().enumerate() {
         let i = i + (at - even) / 4;
         let shift = 32 * (i & 1);
@@ -855,19 +866,91 @@ fn geometries(at: usize) -> Option<Vec<(usize, usize, usize)>> {
 /// A mesh of hers in memory and what is in it.
 struct Shown {
     level: Arc<Level>,
-    cells: Vec<Cell>,
+    cells: Arc<Vec<Cell>>,
     bends: Arc<Bends>,
-    from: Vec<V>,
+    /// What it should show: the shape for this, or as made.
+    aim: Option<Field>,
     now: Vec<V>,
-    goal: Vec<V>,
     /// The points as left in memory.
     left: Vec<u64>,
-    started: u64,
-    moving: bool,
+    /// What it should show is not worked out yet.
+    due: bool,
+    job: Option<Job>,
     told: Told,
     /// How her skin bends in what was written, and how often it was written: what lies on it follows.
     bent: Vec<Bent>,
     turn: u32,
+}
+
+/// One shape on the way to what a mesh should show.
+struct Step {
+    /// From 0 to 1: when it is to be seen.
+    at: f32,
+    way: Vec<V>,
+    bent: Vec<Bent>,
+    words: Words,
+}
+
+/// The shapes of one mesh while they are worked out and written.
+struct Job {
+    from: mpsc::Receiver<Step>,
+    ready: VecDeque<Step>,
+    /// All of them are here.
+    all: bool,
+    /// When the first one was there.
+    started: Option<u64>,
+    /// One of them was written.
+    seen: bool,
+}
+
+impl Job {
+    fn take(&mut self) {
+        while !self.all && self.ready.len() < AHEAD {
+            match self.from.try_recv() {
+                Ok(step) => self.ready.push_back(step),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.all = true,
+            }
+        }
+    }
+
+    /// The last shape that is to be seen by now. Those before it are dropped.
+    fn next(&mut self, now: u64, at_once: bool) -> Option<&Step> {
+        self.take();
+        if self.started.is_none() && !self.ready.is_empty() {
+            self.started = Some(now);
+        }
+        let started = self.started?;
+        let gone = now.saturating_sub(started) as f32 / EASE_MS + 1.0 / STEPS as f32;
+        let due = |s: &Step| at_once || s.at <= gone + 1e-3;
+        while self.ready.get(1).is_some_and(due) {
+            self.ready.pop_front();
+            self.take();
+        }
+        self.ready.front().filter(|s| due(s))
+    }
+}
+
+/// On a thread of its own: the shapes that take a mesh from `now` to what `aim` makes of it, one after the other. Nothing
+/// when it is there already.
+fn work_out(level: &Level, (cells, bends): (&[Cell], &Bends), aim: Option<&Field>, now: &[V], steps: u32, send: impl Fn(Step) -> bool) {
+    let goal = match aim {
+        Some(f) if cells.len() == level.places.len() => level.ways(f, cells, bends),
+        _ => vec![[0.0; 3]; level.places.len()],
+    };
+    if !goal.iter().zip(now).any(|(a, b)| sub(*a, *b).iter().any(|d| d.abs() > 2e-5)) {
+        return;
+    }
+    for k in 1..=steps {
+        let at = k as f32 / steps as f32;
+        let x = at * at * (3.0 - 2.0 * at);
+        let way: Vec<V> = if k == steps { goal.clone() } else { now.iter().zip(&goal).map(|(a, b)| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * x)).collect() };
+        let bent = level.bent(&way);
+        let words = level.shaped(&way, &bent);
+        if !send(Step { at, way, bent, words }) {
+            return;
+        }
+    }
 }
 
 /// Written, but the renderer has not been told; how often it was told again, and since when that counts.
@@ -896,15 +979,29 @@ impl Told {
 }
 
 impl Shown {
-    fn aim(&mut self, field: Option<&Field>, now: u64) {
-        let goal = match field {
-            Some(f) if self.cells.len() == self.level.places.len() => self.level.ways(f, &self.cells, &self.bends),
-            _ => vec![[0.0; 3]; self.level.places.len()],
-        };
-        if goal.iter().zip(&self.goal).any(|(a, b)| sub(*a, *b).iter().any(|d| d.abs() > 2e-5)) {
-            self.from.clone_from(&self.now);
-            (self.goal, self.started, self.moving) = (goal, now, true);
+    fn aim(&mut self, field: Option<&Field>) {
+        if self.aim.as_ref() != field {
+            self.aim = field.copied();
+            self.due = true;
         }
+    }
+
+    /// Something else lies over her: what it should show has to be worked out again.
+    fn lies(&mut self, cells: Vec<Cell>, bends: Arc<Bends>) {
+        if !Arc::ptr_eq(&self.bends, &bends) || *self.cells != cells {
+            (self.cells, self.bends, self.due) = (Arc::new(cells), bends, true);
+        }
+    }
+
+    /// Starts from what is in the mesh now, also when it was on the way to something else.
+    fn start(&mut self, steps: u32) {
+        let (send, from) = mpsc::sync_channel(AHEAD);
+        let (level, cells, bends, aim, now) = (self.level.clone(), self.cells.clone(), self.bends.clone(), self.aim, self.now.clone());
+        let job = move || work_out(&level, (&cells, &bends), aim.as_ref(), &now, steps, |s| send.send(s).is_ok());
+        let started = std::thread::Builder::new().name("vi_body her skin".into()).spawn(job).is_ok();
+        // Without a thread it is tried again.
+        self.due = !started;
+        self.job = started.then_some(Job { from, ready: VecDeque::new(), all: false, started: None, seen: false });
     }
 }
 
@@ -946,19 +1043,19 @@ pub fn known_along() -> Vec<Arc<Along>> {
 
 /// Script thread: an outfit was read. `found`: meshes of hers with what lies over each of their places. `along`: what lies
 /// on them and is skin too.
-pub fn wear(ped: usize, worn: &[Piece], found: Vec<OnHer>, along: &[Arc<Along>], field: Option<&Field>, now: u64) {
+pub fn wear(ped: usize, worn: &[Piece], found: Vec<OnHer>, along: &[Arc<Along>], field: Option<&Field>) {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() && found.is_empty() {
         return;
     }
-    guard.get_or_insert_default().wear(ped, worn, found, along, field, now);
+    guard.get_or_insert_default().wear(ped, worn, found, along, field);
 }
 
 /// Script thread, each scan of the people around: the way the skin should go, `None` for none.
-pub fn aim(ped: usize, field: Option<&Field>, now: u64) {
+pub fn aim(ped: usize, field: Option<&Field>) {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = guard.as_mut().filter(|s| s.ped == ped) {
-        s.shown.iter_mut().for_each(|m| m.aim(field, now));
+        s.shown.iter_mut().for_each(|m| m.aim(field));
     }
 }
 
@@ -977,11 +1074,11 @@ pub fn tick(now: u64) {
 }
 
 impl State {
-    fn wear(&mut self, ped: usize, worn: &[Piece], found: Vec<OnHer>, along: &[Arc<Along>], field: Option<&Field>, now: u64) {
+    fn wear(&mut self, ped: usize, worn: &[Piece], found: Vec<OnHer>, along: &[Arc<Along>], field: Option<&Field>) {
         (self.ped, self.worn) = (ped, worn.to_vec());
         for (level, cells, bends) in found {
             if let Some(s) = self.shown.iter_mut().find(|s| s.level.points == level.points) {
-                (s.cells, s.bends) = (cells, bends);
+                s.lies(cells, bends);
                 continue;
             }
             let fresh = self.fresh.entry(level.count).or_insert_with(|| level.own.clone());
@@ -999,11 +1096,11 @@ impl State {
             let still = vec![[0.0; 3]; level.places.len()];
             let left = level.own.clone();
             self.shown.push(Shown {
-                level, cells, bends, from: still.clone(), now: still.clone(), goal: still, left, started: now, moving: false, told: Told::default(), bent: Vec::new(), turn: 0,
+                level, cells: Arc::new(cells), bends, aim: None, now: still, left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
             });
         }
         along.iter().for_each(|a| along::Rider::add(&mut self.along, a));
-        self.shown.iter_mut().for_each(|m| m.aim(field, now));
+        self.shown.iter_mut().for_each(|m| m.aim(field));
     }
 
     fn tick(&mut self, now: u64, base: usize, busy: bool) {
@@ -1017,38 +1114,45 @@ impl State {
         }
         if now >= self.next_check {
             self.next_check = now + CHECK_MS;
-            self.check(now);
+            self.check();
         }
         let Some(renderer) = self.renderer.filter(|_| now >= self.next_write) else { return };
         let start = std::time::Instant::now();
         let (mut wrote, mut done) = (false, true);
         for m in &mut self.shown {
-            let since = now.saturating_sub(m.started);
-            if m.moving {
-                if !m.level.is_worn(&self.worn) {
-                    continue;
+            let worn = (m.due || m.job.is_some()) && m.level.is_worn(&self.worn);
+            if !worn && m.job.take().is_some() {
+                // Nobody sees it: it waits until it is worn again.
+                m.due = true;
+            }
+            if worn {
+                let at_once = crate::jiggle::at_once();
+                // While a slider is dragged each job still gets its first shape in, or her skin would stand still.
+                if m.due && m.job.as_ref().is_none_or(|j| j.seen) {
+                    m.start(if at_once { 1 } else { STEPS });
                 }
-                if !m.level.there() || m.level.in_memory().as_ref() != Some(&m.left) {
-                    self.next_check = 0;
-                    done = false;
-                    continue;
+                done = false;
+                let Some(job) = &mut m.job else { continue };
+                if job.next(now, at_once).is_some() {
+                    if !m.level.there() || m.level.in_memory().as_ref() != Some(&m.left) {
+                        self.next_check = 0;
+                        continue;
+                    }
+                    let Some(step) = job.ready.pop_front() else { continue };
+                    job.seen = true;
+                    if m.level.middle {
+                        publish(self.ped, &m.level, &step.way, || m.level.write(&step.words));
+                    } else {
+                        m.level.write(&step.words);
+                    }
+                    (m.now, m.bent, m.left, m.turn) = (step.way, step.bent, step.words.points, m.turn + 1);
+                    m.told.again(now);
+                    wrote = true;
                 }
-                let took = if crate::jiggle::at_once() { 0.0 } else { EASE_MS };
-                let x = if since as f32 >= took { 1.0 } else { since as f32 / took };
-                let x = x * x * (3.0 - 2.0 * x);
-                m.now = m.from.iter().zip(&m.goal).map(|(a, b)| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * x)).collect();
-                m.bent = m.level.bent(&m.now);
-                let words = m.level.shaped(&m.now, &m.bent);
-                if m.level.middle {
-                    publish(self.ped, &m.level, &m.now, || m.level.write(&words));
-                } else {
-                    m.level.write(&words);
+                job.take();
+                if job.all && job.ready.is_empty() {
+                    m.job = None;
                 }
-                m.left = words.points;
-                (m.moving, m.turn) = (x < 1.0, m.turn + 1);
-                m.told.again(now);
-                wrote = true;
-                done &= !m.moving;
             }
             m.told.tell(now, || m.level.is_worn(&self.worn) && m.level.there(), || face_mesh::show(renderer, base, m.level.points, m.level.len));
         }
@@ -1092,7 +1196,7 @@ impl State {
 
     /// Meshes that are gone are forgotten; one that was loaded again gets its shape again. One she does not wear now
     /// stays known, for it can come back with our shape in it.
-    fn check(&mut self, now: u64) {
+    fn check(&mut self) {
         self.along.retain_mut(along::Rider::check);
         let fresh = &self.fresh;
         self.shown.retain_mut(|m| {
@@ -1110,8 +1214,8 @@ impl State {
                 if m.level.middle {
                     withdraw(m.level.points);
                 }
-                let still = vec![[0.0; 3]; m.level.places.len()];
-                (m.from, m.now, m.left, m.started, m.moving) = (still.clone(), still, words, now, m.goal.iter().any(|g| *g != [0.0; 3]));
+                (m.now, m.left, m.job) = (vec![[0.0; 3]; m.level.places.len()], words, None);
+                m.due = m.aim.is_some();
                 return true;
             }
             tracing::warn!("vi_body [top press]: something else changed a body mesh of hers, it is left alone");
@@ -1186,6 +1290,7 @@ fn publish(person: usize, level: &Level, way: &[V], write: impl FnOnce() -> bool
         BLOCK.used.store(used as u32, Ordering::Relaxed);
         BLOCK.by.store(list, Ordering::Release);
     });
+    crate::hand_contact::top_ways(&level.places, way);
 }
 
 /// The mesh at `points` holds nothing of ours any more.
@@ -1195,6 +1300,7 @@ fn withdraw(points: usize) {
             BLOCK.person.store(0, Ordering::Relaxed);
             BLOCK.used.store(0, Ordering::Relaxed);
         });
+        crate::hand_contact::top_ways(&[], &[]);
     }
 }
 
@@ -1381,7 +1487,9 @@ mod tests {
             let cloth = [cloth];
             let tight = std::env::var("TOP_PRESS_TIGHT").ok().and_then(|t| t.parse().ok()).unwrap_or(1.0);
             let size = std::env::var("TOP_PRESS_SIZE").ok().and_then(|t| t.parse().ok()).unwrap_or(2.1);
+            let start = std::time::Instant::now();
             let mut field = Field::solve(&cloth[0].cells, tight, size).alone(alone.is_some());
+            println!("{} SOLVE {:.0} us", top.rsplit('/').next().unwrap(), start.elapsed().as_secs_f64() * 1e6);
             let lies = lies(top);
             let on = |l: &Arc<Level>, cloth: &[shape::Cloth]| on_her(l.clone(), cloth, lies.as_deref().unwrap_or(&[]), ways.as_ref());
             let start = std::time::Instant::now();
@@ -1452,9 +1560,13 @@ mod tests {
             let mut game = vec![0u8; 16];
             let base = game.as_mut_ptr() as usize;
             let mut now = 10_000;
+            let slowest = std::cell::Cell::new([0.0f64; 3]);
+            let timed = |k: usize, f: &mut dyn FnMut()| { let t = std::time::Instant::now(); f(); let t = t.elapsed().as_secs_f64() * 1e6; let mut all = slowest.get(); all[k] = all[k].max(t); all[2] += t; slowest.set(all) };
             let mut run = |s: &mut State, ms: u64| for _ in 0..ms / 16 {
                 now += 16;
-                s.tick(now, base, false);
+                // The shapes come from another thread, which has all the time it needs in the game.
+                s.shown.iter_mut().filter_map(|m| m.job.as_mut()).for_each(|j| while !j.all && j.ready.len() < AHEAD { j.take(); std::thread::yield_now() });
+                timed(1, &mut || s.tick(now, base, false));
                 let b = &BLOCK;
                 assert_eq!(b.turn.load(Ordering::Relaxed) % 2, 0);
             };
@@ -1462,12 +1574,60 @@ mod tests {
             let skin = std::env::var("TOP_PRESS_ALONG").ok().map(|f| blocks(&std::fs::read(f).unwrap()));
             let on_skin = skin.iter().flat_map(|p| along(p, &levels, &[])).collect::<Vec<_>>();
             let worn: Vec<Piece> = [own].into_iter().chain(skin).collect();
-            s.wear(7, &worn, found(&cloth), &on_skin, Some(&field), 10_000);
+            let read_already = found(&cloth);
+            let mut read_already = Some(read_already);
+            timed(0, &mut || s.wear(7, &worn, read_already.take().unwrap(), &on_skin, Some(&field)));
             run(&mut s, 800);
+            let [aimed, tick, all] = slowest.get();
+            println!("{} GAMETIME aimed {aimed:.0} us, slowest tick {tick:.0} us, all of it {all:.0} us", top.rsplit('/').next().unwrap());
             if skin.is_some() {
                 assert_eq!(on_skin.len(), 3, "every level but the box far away");
                 println!("{} ALONG{}", top.rsplit('/').next().unwrap(), along::tests::off_her_skin(&s.along, &s.shown));
             }
+            // Each mesh holds what this top makes of it, to the last bit.
+            let holds = |s: &State, when: &str| {
+                for l in &levels {
+                    let (_, cells, bends) = on(l, &cloth);
+                    let way = l.ways(&field, &cells, &bends);
+                    let want = l.shaped(&way, &l.bent(&way));
+                    let run = |r: &Run, n: usize| read_u32(l.points + r.at, n * l.own.len());
+                    assert!(l.in_memory().as_ref() == Some(&want.points) && run(&l.normals, 1).as_ref() == Some(&want.normals), "{top}: {} points, {when}", l.count);
+                    assert!(l.tangents.as_ref().and_then(|r| run(r, 1)) == want.tangents && l.slopes.as_ref().and_then(|(n, r)| run(r, *n)) == want.slopes, "{top}: {} points, {when}", l.count);
+                }
+                assert!(s.shown.iter().all(|m| m.job.is_none() && !m.due), "nothing is left to do, {when}");
+            };
+            holds(&s, "eased in");
+            // Turned round on the way, taken off in the middle of that, and on again.
+            s.shown.iter_mut().for_each(|m| m.aim(None));
+            run(&mut s, 160);
+            assert!(s.shown.iter().all(|m| m.job.is_some()), "on the way");
+            s.worn.clear();
+            let left = levels.iter().map(|l| l.in_memory()).collect::<Vec<_>>();
+            run(&mut s, 160);
+            assert!(s.shown.iter().all(|m| m.job.is_none() && m.due) && levels.iter().map(|l| l.in_memory()).eq(left), "it waits");
+            s.worn = worn.clone();
+            s.shown.iter_mut().for_each(|m| m.aim(Some(&field)));
+            run(&mut s, 800);
+            holds(&s, "after a turn on the way");
+            // A slider dragged: something new in every tick, and her skin still goes along.
+            let turns = s.shown.iter().map(|m| m.turn).collect::<Vec<_>>();
+            for k in 0..20 {
+                s.shown.iter_mut().for_each(|m| m.aim(if k % 2 == 0 { None } else { Some(&field) }));
+                run(&mut s, 16);
+            }
+            assert!(s.shown.iter().zip(turns).all(|(m, t)| m.turn >= t + 4), "it goes along");
+            run(&mut s, 800);
+            holds(&s, "after a slider was dragged");
+            // The game loads them again while they are on the way to something else.
+            s.shown.iter_mut().for_each(|m| m.aim(None));
+            run(&mut s, 160);
+            for l in &levels {
+                let n = l.places.len();
+                assert!(l.write(&l.shaped(&vec![[0.0; 3]; n], &vec![[0.0; 12]; n])));
+            }
+            s.shown.iter_mut().for_each(|m| m.aim(Some(&field)));
+            run(&mut s, 1_600);
+            holds(&s, "loaded again");
             let middle = levels.iter().find(|l| l.middle).unwrap();
             let used = BLOCK.used.load(Ordering::Relaxed) as usize;
             assert_eq!((BLOCK.person.load(Ordering::Relaxed), BLOCK.points.load(Ordering::Relaxed)), (7, middle.points));
@@ -1481,13 +1641,50 @@ mod tests {
                 assert_eq!(words[p.point as usize], want);
             }
             assert!(marked(&words));
-            s.wear(7, &worn, found(&[]), &on_skin, None, 11_000);
+            s.wear(7, &worn, found(&[]), &on_skin, None);
             run(&mut s, 800);
             assert!(s.along.iter().all(along::tests::as_made), "back as it was");
             assert_eq!(BLOCK.person.load(Ordering::Relaxed), 0);
             for (l, (p, n)) in levels.iter().zip(&before) {
                 assert!(l.in_memory().as_ref() == Some(p) && read_u32(l.points + l.normals.at, l.own.len()).as_ref() == Some(n), "back as it was");
             }
+        }
+    }
+
+    #[test]
+    fn shapes_are_shown_when_they_are_due() {
+        let step = |k: u32| Step { at: k as f32 / STEPS as f32, way: Vec::new(), bent: Vec::new(), words: Words { points: vec![u64::from(k)], normals: Vec::new(), tangents: None, slopes: None } };
+        let job = |n: u32| {
+            let (send, from) = mpsc::channel();
+            (1..=n).for_each(|k| send.send(step(k)).unwrap());
+            (send, Job { from, ready: VecDeque::new(), all: false, started: None, seen: false })
+        };
+        // One every 32 ms, however long the first one took.
+        let (_open, mut j) = job(STEPS);
+        for k in 1..=u64::from(STEPS) {
+            assert_eq!(j.next(5_000 + 32 * (k - 1), false).unwrap().words.points[0], k);
+            j.ready.pop_front();
+            assert!(j.next(5_000 + 32 * (k - 1), false).is_none(), "the next one is not due");
+        }
+        // A slow frame leaves some out, never the last one.
+        let (send, mut j) = job(STEPS);
+        assert_eq!(j.next(5_000, false).unwrap().words.points[0], 1);
+        drop(send);
+        assert_eq!(j.next(9_000, false).unwrap().words.points[0], u64::from(STEPS));
+        // None there yet.
+        let (_open, mut j) = job(0);
+        assert!(j.next(5_000, true).is_none() && j.started.is_none() && !j.all);
+    }
+
+    #[test]
+    fn single_words_leave_what_is_beside_them() {
+        let mut m = vec![u64::MAX; 6];
+        let at = m.as_mut_ptr() as usize;
+        for (from, n) in [(0, 4), (1, 3), (0, 3), (1, 4), (1, 1), (0, 1), (3, 8)] {
+            m.fill(u64::MAX);
+            assert!(write_u32(at + 4 * from, &(1..=n as u32).collect::<Vec<_>>()));
+            let want: Vec<u32> = (0..12).map(|i| if (from..from + n).contains(&i) { (i - from) as u32 + 1 } else { u32::MAX }).collect();
+            assert_eq!(read_u32(at, 12).unwrap(), want, "{from} {n}");
         }
     }
 

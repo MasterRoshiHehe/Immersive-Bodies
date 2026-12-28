@@ -1160,6 +1160,7 @@ impl Set {
                         target,
                         |k| b.get(k as usize).copied().flatten(),
                         |k| under.get(k as usize).is_some_and(|u| u.as_ref().is_some_and(|u| u.0 == i)),
+                        (i < 2).then_some((p.pq, i)),
                     ),
                     _ => None,
                 };
@@ -1393,6 +1394,7 @@ pub fn on_pose(skel: usize) {
     let room = Room { breasts, butt, layered, support: f32::from_bits(ROOMS[i][3].load(Ordering::Relaxed)), motion, press };
     let mut guard = SETS[i].lock().unwrap_or_else(|e| e.into_inner());
     let Some(set) = guard.as_mut() else { return };
+    let _springs = crate::cost::time(crate::cost::Work::PoseSprings);
     if let Some(largest) = unsafe { set.pose(skel, now_s(), &config(), room) } {
         HITS.fetch_add(1, Ordering::Relaxed);
         PEAK.fetch_max((largest * 100_000.0) as u32, Ordering::Relaxed);

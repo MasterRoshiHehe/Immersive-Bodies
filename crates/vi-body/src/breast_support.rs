@@ -199,6 +199,11 @@ impl Fit {
         self.0.is_empty()
     }
 
+    /// Whether the clothes have their own value for this one of [`SLIDERS`].
+    pub(crate) fn sets(&self, slider: &str) -> bool {
+        self.0.contains_key(slider)
+    }
+
     /// Her body with these sliders. Only ever for the copy that is shown.
     pub(crate) fn shape(&self, preset: &mut Option<BodyPreset>) {
         for (&key, &x) in self.0.iter().filter(|(k, _)| **k == BONE || k.starts_with("gc")) {
@@ -496,6 +501,11 @@ fn fit_in(items: &Items, worn: &[WornPiece]) -> Fit {
     Fit(all.into_iter().flat_map(|e| e.sliders.iter().map(|(&k, &x)| (k, x))).collect())
 }
 
+#[cfg(test)]
+pub(crate) fn fit_of(text: &str, item: u32) -> Fit {
+    fit_in(&parse(text).unwrap(), &[WornPiece { item, variant: 0, slot: 0 }])
+}
+
 /// Whether this ped was shown with other sliders until now.
 pub(crate) fn is_new_for(ped: usize, fit: &Fit) -> bool {
     const KEEP: usize = 4;
@@ -514,9 +524,6 @@ pub(crate) fn is_new_for(ped: usize, fit: &Fit) -> bool {
 /// For the game's own rebuilds of the body, at every change of pieces: her body with the sliders and the sag of what she
 /// wears now, or of what she was shown with last where that can't be read. So she never shows another shape first.
 pub(crate) fn shape_as_worn(ped: usize, preset: &mut Option<BodyPreset>) {
-    if crate::wardrobe_studio::race_menu::is_editing_body() {
-        return;
-    }
     let worn = crate::wardrobe_naked::worn_pieces(ped);
     if worn.is_empty() {
         let fit = with_rt(|rt| rt.shown.iter().find(|(p, _)| *p == ped).map(|(_, fit)| fit.clone()));

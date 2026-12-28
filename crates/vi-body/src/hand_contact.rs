@@ -13,8 +13,12 @@
 //!
 //! Everything is in the skeleton's own space, so walking or driving gives a hand no speed of its own.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::bones::{Quat, joaat32};
 use crate::rva::Vec3;
+use crate::top_press::data::{LEFT as MADE_LEFT, RIGHT as MADE_RIGHT, TO_PARENT_L, TO_PARENT_R};
 use crate::soft_points::{
     LEFT_BREAST, LEFT_BREAST_DISK, LEFT_BUTT, LEFT_BUTT_DISK, RIGHT_BREAST, RIGHT_BREAST_DISK, RIGHT_BUTT,
     RIGHT_BUTT_DISK, SKIN_BONES, SkinPoint,
@@ -79,6 +83,76 @@ pub(crate) const SKIN_TAGS: [u32; SKIN_BONES.len()] = skin_tags();
 const BEHIND: f32 = 0.06;
 /// Skin points that swing less than this share with the spring are not soft enough to push.
 const MIN_FOLLOW: f32 = 0.3;
+
+/// How far Top Press moved her skin at each breast point (left 65, then right 65; model axes as made, metres, `f32`
+/// bits). Written when Top Press writes her mesh, read for every pose without a lock.
+static TOP_WAYS: [[AtomicU32; 3]; 2 * BREAST_POINTS] = [const { [const { AtomicU32::new(0) }; 3] }; 2 * BREAST_POINTS];
+const BREAST_POINTS: usize = 65;
+/// The mesh place nearest to each breast point, for the mesh it was found in (its number of places and first place).
+static NEAREST: Mutex<Option<(usize, [f32; 3], Vec<Option<usize>>)>> = Mutex::new(None);
+/// A mesh place further than this from a breast point is not its skin.
+const NEAR_PLACE: f32 = 0.03;
+/// Most a top moves the skin (Top Press shows 64 mm at most).
+const MOST_TOP_WAY: f32 = 0.1;
+
+/// Top Press wrote her mesh: `places` as made and how far each was moved (empty: nothing moved any more). The breast
+/// points take the way of the place they lie on, so her hands meet the skin where it is shown.
+pub(crate) fn top_ways(places: &[([f32; 3], [f32; 3])], way: &[[f32; 3]]) {
+    let ways = nearest_ways(places, way);
+    for (cell, w) in TOP_WAYS.iter().zip(ways) {
+        for (c, x) in cell.iter().zip(w) {
+            c.store(x.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// The way of the place each breast point lies on (none for a point with no place near it).
+fn nearest_ways(places: &[([f32; 3], [f32; 3])], way: &[[f32; 3]]) -> [[f32; 3]; 2 * BREAST_POINTS] {
+    let mut ways = [[0.0f32; 3]; 2 * BREAST_POINTS];
+    if !places.is_empty() && way.len() == places.len() {
+        let mut near = NEAREST.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (places.len(), places[0].0);
+        if near.as_ref().is_none_or(|n| (n.0, n.1) != key) {
+            let made = MADE_LEFT.iter().chain(MADE_RIGHT.iter());
+            let found = made
+                .map(|m| {
+                    let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - m.0[k]).powi(2)).sum::<f32>();
+                    let (j, d) = places.iter().enumerate().map(|(j, p)| (j, d2(&p.0))).fold((0, f32::MAX), |a, b| if b.1 < a.1 { b } else { a });
+                    (d <= NEAR_PLACE * NEAR_PLACE).then_some(j)
+                })
+                .collect();
+            *near = Some((key.0, key.1, found));
+        }
+        if let Some((_, _, found)) = near.as_ref() {
+            for (w, j) in ways.iter_mut().zip(found) {
+                let Some(v) = j.map(|j| way[j]).filter(|v| v.iter().all(|x| x.is_finite())) else { continue };
+                let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                *w = if len > MOST_TOP_WAY { v.map(|x| x * MOST_TOP_WAY / len) } else { v };
+            }
+        }
+    }
+    ways
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests run side by side: one test's ways stay on its own thread.
+    static TEST_WAYS: std::cell::Cell<Option<[[f32; 3]; 2 * BREAST_POINTS]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Top Press's way at point `k` of breast `side` (0 left, 1 right), in the axes of the breast bone's parent.
+fn top_way(side: usize, k: usize) -> Vec3 {
+    let Some(cell) = TOP_WAYS.get(side * BREAST_POINTS + k) else { return Vec3::ZERO };
+    let w = cell.each_ref().map(|c| f32::from_bits(c.load(Ordering::Relaxed)));
+    #[cfg(test)]
+    let w = TEST_WAYS.with(|t| t.get()).map_or(w, |t| t[side * BREAST_POINTS + k]);
+    if w == [0.0; 3] {
+        return Vec3::ZERO;
+    }
+    let to = if side == 0 { &TO_PARENT_L } else { &TO_PARENT_R };
+    let dot = |r: &[f32; 3]| r[0] * w[0] + r[1] * w[1] + r[2] * w[2];
+    Vec3::new(dot(&to[0]), dot(&to[1]), dot(&to[2]))
+}
 
 /// Turn, place and size of a bone in the skeleton's own space.
 pub(crate) type BoneAt = (Quat, Vec3, [f32; 3]);
@@ -156,11 +230,14 @@ pub(crate) struct Surface {
 impl Surface {
     /// The skin of `soft` around the spring bone at `bone_at`; `moves` tells the bones that swing with the spring
     /// (the spring bone and what hangs from it). `None` when fewer than half of its points are known.
+    /// `top`: for a breast, the turn of its spring bone's parent and which breast; its skin then lies where Top Press
+    /// put it.
     pub(crate) fn new(
         soft: Soft,
         bone_at: Vec3,
         bone: impl Fn(u8) -> Option<Frame>,
         moves: impl Fn(u8) -> bool,
+        top: Option<(Quat, usize)>,
     ) -> Option<Self> {
         let mut s = Self {
             rel: [Vec3::ZERO; MAX_POINTS],
@@ -171,8 +248,13 @@ impl Surface {
             mid: Vec3::ZERO,
             reach: 0.0,
         };
-        for (point, &disk) in soft.0.iter().zip(soft.1).take(MAX_POINTS) {
+        for (k, (point, &disk)) in soft.0.iter().zip(soft.1).take(MAX_POINTS).enumerate() {
             let Some((p, face, size, follow)) = skin(point, &bone, &moves) else { continue };
+            // The mesh was moved as made; the bones carry that way along, at their size.
+            let p = match top.map(|(pq, side)| (pq, top_way(side, k))) {
+                Some((pq, w)) if w.len() > 0.0 => p.add(pq.rotate_vec(w).scale(size.clamp(0.5, 3.0))),
+                _ => p,
+            };
             s.rel[s.n] = p.sub(bone_at);
             s.face[s.n] = face;
             s.follow[s.n] = follow;
@@ -448,7 +530,7 @@ mod tests {
                 assert!((w - 1.0).abs() < 1e-3 && p.iter().all(|e| (e.0 as usize) < SKIN_BONES.len()));
             }
             for (label, table) in [("rest", &REST), ("posed", &POSED)] {
-                let s = Surface::new(*soft, Vec3::ZERO, bone_from(table), swings(k)).unwrap();
+                let s = Surface::new(*soft, Vec3::ZERO, bone_from(table), swings(k), None).unwrap();
                 assert_eq!(s.n, soft.0.len(), "{k} {label}");
                 // Most of it swings with the spring.
                 let soft_points = s.follow[..s.n].iter().filter(|&&f| f >= MIN_FOLLOW).count();
@@ -460,9 +542,68 @@ mod tests {
     }
 
     #[test]
+    fn top_press_points_are_the_soft_points_in_the_same_order() {
+        use crate::soft_points::REST;
+        for (side, (soft, made)) in [(&LEFT_BREAST, &MADE_LEFT), (&RIGHT_BREAST, &MADE_RIGHT)].into_iter().enumerate() {
+            for (k, (point, m)) in soft.iter().zip(made.iter()).enumerate() {
+                // REST is in body.glb's axes; Top Press's points are in the game's (glb = game x, z, -y).
+                let (p, _, _, _) = skin(point, bone_from(&REST), swings(side)).unwrap();
+                let game = Vec3::new(p.x, -p.z, p.y);
+                assert!(near(game, m.0, 0.002), "{side} {k}: {game:?} against {:?}", m.0);
+            }
+        }
+    }
+
+    /// Turn of a rotation matrix given by its columns.
+    fn quat_of(c: [[f32; 3]; 3]) -> Quat {
+        let (m00, m11, m22) = (c[0][0], c[1][1], c[2][2]);
+        let w = (1.0 + m00 + m11 + m22).max(1e-9).sqrt() * 0.5;
+        let s = 0.25 / w;
+        Quat::from_arr([(c[1][2] - c[2][1]) * s, (c[2][0] - c[0][2]) * s, (c[0][1] - c[1][0]) * s, w]).normalize()
+    }
+
+    #[test]
+    fn her_hand_meets_the_skin_where_a_top_put_it() {
+        use crate::soft_points::REST;
+        // Her mesh as Top Press sees it: the left breast pressed 20 mm in, the right one bulging 20 mm out.
+        let places: Vec<_> = MADE_LEFT.iter().chain(MADE_RIGHT.iter()).map(|m| (m.0, m.1)).collect();
+        let way: Vec<[f32; 3]> = places.iter().enumerate().map(|(j, p)| p.1.map(|x| x * if j < BREAST_POINTS { -0.02 } else { 0.02 })).collect();
+        let ways = nearest_ways(&places, &way);
+        assert!(ways.iter().zip(&way).all(|(a, b)| a == b));
+        // At rest the parent's axes turn back into the model's (the rows of TO_PARENT are that turn's columns), and the
+        // game's axes into body.glb's, which REST is in.
+        let back = |t: &[[f32; 3]; 3]| quat_of(t.map(|r| [r[0], r[2], -r[1]]));
+        TEST_WAYS.with(|t| t.set(Some(ways)));
+        for side in 0..2 {
+            let plain = Surface::new(SOFT[side], Vec3::ZERO, bone_from(&REST), swings(side), None).unwrap();
+            let pq = back(if side == 0 { &TO_PARENT_L } else { &TO_PARENT_R });
+            let topped = Surface::new(SOFT[side], Vec3::ZERO, bone_from(&REST), swings(side), Some((pq, side))).unwrap();
+            for i in 0..plain.n {
+                let moved = topped.rel[i].sub(plain.rel[i]);
+                let out = moved.dot(plain.face[i]);
+                assert!((moved.len() - 0.02).abs() < 1e-3, "{side} {i}: {moved:?}");
+                assert!(if side == 0 { out < -0.019 } else { out > 0.019 }, "{side} {i}: {out}");
+            }
+            // A finger 10 mm in front of the skin as made: in the bulge, out of the pressed skin.
+            let i = (0..plain.n).filter(|&i| plain.follow[i] > 0.6).max_by(|&a, &b| plain.rel[a].dot(plain.face[a]).total_cmp(&plain.rel[b].dot(plain.face[b]))).unwrap();
+            let (p, n) = (plain.rel[i], plain.face[i]);
+            let across = n.cross(Vec3::new(0.0, 0.0, 1.0)).normalize().scale(0.03);
+            let c = p.add(n.scale(0.009 + 0.010));
+            let finger = [c.sub(across), c.add(across)];
+            let z = Vec3::ZERO;
+            assert!(plain.touch(z, z, finger, 0.009).is_none());
+            assert_eq!(topped.touch(z, z, finger, 0.009).is_some(), side == 1, "side {side}");
+        }
+        TEST_WAYS.with(|t| t.set(None));
+        // No top: nothing moves.
+        let none = nearest_ways(&[], &[]);
+        assert!(none.iter().all(|w| *w == [0.0; 3]));
+    }
+
+    #[test]
     fn a_hand_touches_the_skin_surface_not_a_guess_around_it() {
         use crate::soft_points::REST;
-        let s = Surface::new(SOFT[0], Vec3::ZERO, bone_from(&REST), swings(0)).unwrap();
+        let s = Surface::new(SOFT[0], Vec3::ZERO, bone_from(&REST), swings(0), None).unwrap();
         // In the game about half of each breast point swings with the spring (the rest is held by the chest).
         assert!(s.follow[..s.n].iter().all(|&f| f > 0.3 && f < 0.7));
         // The most forward point of the left breast that swings the most, and the way it faces.
@@ -502,7 +643,7 @@ mod tests {
             let table: Vec<bool> = (0..SKIN_BONES.len() as u8).map(swings(k)).collect();
             move |b: u8| table[b as usize]
         };
-        let s0 = Surface::new(SOFT[0], Vec3::ZERO, &posed, swings(0)).unwrap();
+        let s0 = Surface::new(SOFT[0], Vec3::ZERO, &posed, swings(0), None).unwrap();
         let i = (0..s0.n).max_by(|&a, &b| s0.rel[a].dot(s0.face[a]).total_cmp(&s0.rel[b].dot(s0.face[b]))).unwrap();
         let c = s0.rel[i].add(s0.face[i].scale(0.005));
         let cap = Capsule { was: [c, c.add(Vec3::new(0.03, 0.0, 0.0))], now: [c, c.add(Vec3::new(0.03, 0.0, 0.0))], r: 0.009, id: 0 };
@@ -512,7 +653,7 @@ mod tests {
         for _ in 0..runs {
             // Every soft part measured (both hands close to all four), then 4 spring steps x 20 hand pieces on each breast.
             for k in 0..4 {
-                let s = Surface::new(SOFT[k], Vec3::ZERO, &posed, swings(k)).unwrap();
+                let s = Surface::new(SOFT[k], Vec3::ZERO, &posed, swings(k), None).unwrap();
                 if k < 2 {
                     for step in 0..4 {
                         for _ in 0..20 {
@@ -527,7 +668,7 @@ mod tests {
         let start = std::time::Instant::now();
         for _ in 0..runs {
             for k in 0..4 {
-                std::hint::black_box(Surface::new(SOFT[k], Vec3::ZERO, &posed, swings(k)).unwrap());
+                std::hint::black_box(Surface::new(SOFT[k], Vec3::ZERO, &posed, swings(k), None).unwrap());
             }
         }
         println!("TIMING  of it measuring the skin: {:.1} us", start.elapsed().as_secs_f64() * 1e6 / runs as f64);

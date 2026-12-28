@@ -21,7 +21,7 @@ use super::*;
 use crate::obody_target::{self, TargetedPed};
 use crate::char_people::KINDS;
 use crate::physics_presets::{self, BODY, Part};
-use crate::{face_mesh, obody_naked, obody_ui, underwear};
+use crate::{breast_support, face_mesh, obody_naked, obody_ui, underwear};
 
 /// The heading of the presets for the "Motion" sliders.
 const PHYSICS: &str = "Physics Presets";
@@ -925,8 +925,6 @@ struct Wire {
 
 static WIRE: Mutex<Option<Wire>> = Mutex::new(None);
 static OPEN: AtomicBool = AtomicBool::new(false);
-/// The race menu itself, not the outfit menu.
-static BODY_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn wire() -> MutexGuard<'static, Option<Wire>> {
     WIRE.lock().unwrap_or_else(|e| e.into_inner())
@@ -934,11 +932,6 @@ fn wire() -> MutexGuard<'static, Option<Wire>> {
 
 pub(crate) fn is_open() -> bool {
     OPEN.load(Ordering::Acquire)
-}
-
-/// Her own body is being edited, here or on another page.
-pub(crate) fn is_editing_body() -> bool {
-    BODY_OPEN.load(Ordering::Acquire) || state::has_ingame_draft(CharacterSlot::Lucia)
 }
 
 /// The slider of a row and the values it has in this preset and these settings.
@@ -1065,7 +1058,6 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
         notice = (notice.0 + 1, said);
     }
     OPEN.store(open || outfit.is_some() || switching.is_some(), Ordering::Release);
-    BODY_OPEN.store(open, Ordering::Release);
     let none = !open && outfit.is_none() && switching.is_none();
     let wardrobe = none && outfit_menu::can_open(now, in_wardrobe);
     // On the way from one menu to the other the script hears nothing, so what it shows stays.
@@ -1327,6 +1319,26 @@ impl Menu {
         }
     }
 
+    /// A line for the player at the start of moving a slider that shows nothing now: her clothes have their own value for
+    /// it, and she looks here as she does in play.
+    fn held_by_clothes(&self, row: Row, fit: &breast_support::Fit, now: u64) -> Option<String> {
+        let Row::Studio(_, kind) = row else { return None };
+        let (_, name, _) = outfit_menu::SHAPE.iter().find(|(key, _, k)| *k == kind && fit.sets(key))?;
+        if self.slot != CharacterSlot::Lucia || self.is_same_edit(&row.id(), now) {
+            return None;
+        }
+        Some(format!("The top she wears has its own {name}. This one shows when the top is off."))
+    }
+
+    /// What the clothes on her set.
+    fn fit(&self) -> breast_support::Fit {
+        breast_support::fit(&wardrobe_naked::worn_pieces(self.ped))
+    }
+
+    fn is_same_edit(&self, id: &str, now: u64) -> bool {
+        self.last_edit.as_ref().is_some_and(|(last, at)| last == id && now.saturating_sub(*at) < SAME_EDIT_MS)
+    }
+
     /// Runs one command. The answer is a line for the player.
     fn run(&mut self, verb: &str, a: &str, b: &str, c: &str, list: &mut Option<String>, now: u64) -> Option<String> {
         let row = Row::from_id(a, self.slot);
@@ -1369,11 +1381,15 @@ impl Menu {
             "focus" => self.focus = row,
             "step" => {
                 let dir = if b.starts_with('-') { -1.0 } else { 1.0 };
+                let held = self.held_by_clothes(row?, &self.fit(), now);
                 self.step(row?, dir, c.parse().unwrap_or(1), now);
+                return held;
             }
             "set" => {
                 let v = b.parse().ok().filter(|v: &f32| v.is_finite())?;
+                let held = self.held_by_clothes(row?, &self.fit(), now);
                 self.set(row?, v, now);
+                return held;
             }
             "pick" => {
                 let (row, to) = (row?, b.parse().ok()?);
@@ -1478,7 +1494,7 @@ impl Menu {
     /// Runs a change so that it can be undone.
     fn edit(&mut self, row: Row, now: u64, change: impl FnOnce(CharacterSlot)) {
         let id = row.id();
-        let same = self.last_edit.as_ref().is_some_and(|(last, at)| *last == id && now.saturating_sub(*at) < SAME_EDIT_MS);
+        let same = self.is_same_edit(&id, now);
         let before = if same { None } else { Shot::take(self.slot) };
         change(self.slot);
         self.last_edit = Some((id, now));
@@ -2245,6 +2261,17 @@ mod tests {
                 let row = text.lines().find(|l| l.split('\t').nth(4) == Some(name)).map(str::to_owned);
                 row.unwrap_or_else(|| panic!("no {name} in\n{text}"))
             };
+            // She keeps what her top sets while her body is edited, so a slider that seems dead says why, once a drag.
+            let own = breast_support::fit_of(r#"{"items": {"0x10": {"gcbreasts": 1.5, "sag": 0.2}}}"#, 0x10);
+            let row = |key: &str| Row::Studio(0, outfit_menu::SHAPE.iter().find(|s| s.0 == key).unwrap().2);
+            let said = |m: &Menu, key, now| m.held_by_clothes(row(key), &own, now);
+            assert_eq!(said(&m, "gcbreasts", 100).is_some_and(|t| t.contains("its own Breasts.")), slot == CharacterSlot::Lucia);
+            assert_eq!(said(&m, "sag", 100).is_some(), slot == CharacterSlot::Lucia);
+            assert_eq!((said(&m, "weight", 100), m.held_by_clothes(row("sag"), &Default::default(), 100)), (None, None), "follows her body");
+            m.last_edit = Some((row("sag").id(), 100));
+            assert_eq!(said(&m, "sag", 200), None, "still the same drag");
+            assert_eq!(said(&m, "sag", 100 + SAME_EDIT_MS).is_some(), slot == CharacterSlot::Lucia);
+            m.last_edit = None;
             let (jaw, tan) = (id("Jaw Width"), id("Tanlines"));
             m.run("tab", "5", "", "", &mut list, 1_000);
             assert!(line(&m, "Jaw Width").contains("\tn\t\t0.00000\t"));

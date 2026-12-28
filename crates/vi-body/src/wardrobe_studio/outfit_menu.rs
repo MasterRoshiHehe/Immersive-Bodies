@@ -51,7 +51,7 @@ const OWN_HOOD: u32 = 0x65A5_57A0;
 const NOT_THAT_COLOUR: [u32; 2] = [OWN_HOOD, 0xE578_C76E];
 
 /// The breast sliders of a top, in the order and with the names of the body menu.
-const SHAPE: [(&str, &str, WardrobeRowKind); breast_support::SLIDERS.len()] = [
+pub(super) const SHAPE: [(&str, &str, WardrobeRowKind); breast_support::SLIDERS.len()] = [
     (breast_support::SAG, "Breast Sag", WardrobeRowKind::BreastSag),
     ("gcbreasts", "Breasts", WardrobeRowKind::Morph("gcbreasts", "Breasts")),
     ("gcbreastheight", "Breast Height", WardrobeRowKind::Morph("gcbreastheight", "Breast Height")),

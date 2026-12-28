@@ -1663,6 +1663,7 @@ unsafe extern "system" fn hook_pose_update(skel: usize, frame_data: usize, map: 
         unsafe { apply_armpit_preview_to_skel(skel, arm_w) };
     }
     if let Some(entry) = find_tracked(skel) {
+        let _bones = crate::cost::time(crate::cost::Work::PoseBones);
         unsafe { apply_bones_to_skel(skel, &entry) };
     }
     // Last, on the finished pose. Not in `hook_skel_update`: `Update` rebuilds the object transforms from
@@ -1684,6 +1685,7 @@ unsafe extern "system" fn hook_skel_update(skel: usize) {
         unsafe { apply_armpit_preview_to_skel(skel, arm_w) };
     }
     if let Some(entry) = find_tracked(skel) {
+        let _bones = crate::cost::time(crate::cost::Work::PoseBones);
         unsafe { apply_bones_to_skel(skel, &entry) };
     }
 }

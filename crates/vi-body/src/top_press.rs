@@ -10,7 +10,7 @@
 //!
 //! How the game lays out a mesh is from vicerpf's docs/FORMAT.md (MIT), JUNKYARD's part.py and ogc-cloth (GPL-3).
 
-mod data;
+pub(crate) mod data;
 mod fit;
 mod other;
 pub(crate) mod shape;
@@ -375,9 +375,9 @@ pub(crate) fn tick(ped: usize, now: u64, tight: f32, strength: f32, size: f32, p
     if let Some(f) = w.found.as_ref().filter(|_| seen && (read || of != w.of)) {
         let field = w.field.as_ref();
         if read {
-            skin::wear(ped, &w.worn, f.own.clone(), &f.along, field, now);
+            skin::wear(ped, &w.worn, f.own.clone(), &f.along, field);
         } else {
-            skin::aim(ped, field, now);
+            skin::aim(ped, field);
         }
     }
     press
