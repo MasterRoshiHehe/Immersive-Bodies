@@ -456,13 +456,14 @@ fn stiller((k, c): (f32, f32), still: f32) -> (f32, f32) {
     (k * f * f, c * f * (1.0 + 0.5 * still.clamp(0.0, 1.0)))
 }
 
-/// The same spring on a breast `weight` times as heavy: pull and damping per kilogram both go down by the weight, so it
-/// swings slower (by its square root), lags further behind her body and settles later; lighter the other way.
+/// The same spring on a breast `weight` times as heavy: its pull per kilogram goes down by the weight, so it swings
+/// slower (by the square root). Heavy tissue also holds it more (damping up by the fourth root): it lags behind her body
+/// and hardly bounces back. Light: quick and springy (damping down with the speed).
 fn heavier((k, c): (f32, f32), weight: f32) -> (f32, f32) {
     if weight == 1.0 {
         return (k, c);
     }
-    (k / weight, c / weight)
+    (k / weight, if weight < 1.0 { c / weight.sqrt() } else { c * weight.powf(0.25) })
 }
 
 fn spring(softness: f32, settling: f32, big: f32) -> (f32, f32) {
@@ -509,6 +510,8 @@ struct Pull {
     k: f32,
     c: f32,
     wall: f32,
+    /// Pull the soft wall is measured by: the spring's own at 100% weight, so a heavy breast meets as firm a wall.
+    wall_k: f32,
     ways: Ways,
     /// Steps per `STEPS_PER_S` step: more for a light breast, whose quicker spring needs smaller ones.
     fine: f64,
@@ -525,7 +528,7 @@ impl Pull {
                 a.sub(e.scale(k / r * d.dot(*e) + c / r.sqrt() * v.dot(*e)))
             })
         };
-        own.add(walled(d, v, k, c, self.wall))
+        own.add(walled(d, v, self.wall_k, c, self.wall))
     }
 
     /// A way with no range does not move at all: what the step put on it is taken off again.
@@ -1204,7 +1207,8 @@ impl Set {
             let ways = if i < 2 { Ways::of(p.points, swing_ranges) } else { Ways::SAME };
             let free = free * ways.widest();
             let fine = if i < 2 { (1.0 / weight as f64).max(1.0).ceil() } else { 1.0 };
-            let pull = Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), ways, fine };
+            let wall_k = if i < 2 { k * weight } else { k };
+            let pull = Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), wall_k, ways, fine };
             // How far hands may push the shown skin in during this pose (`PUSH_SPEED`).
             let mut budget = PUSH_SPEED * dt as f32;
             match surface {
@@ -2706,12 +2710,19 @@ mod tests {
     }
 
     #[test]
-    fn heavy_breasts_swing_further_slower_and_settle_later() {
+    fn heavy_breasts_swing_further_and_slower_and_hardly_bounce_back() {
         let base = after_a_drop(&still(), NONE);
         assert_eq!(base, after_a_drop(&BodyPhysicsConfig { breast_weight: 1.0, ..still() }, NONE));
         let at = |w: f32| drop_motion(&after_a_drop(&BodyPhysicsConfig { breast_weight: w, ..still() }, NONE));
-        let (b, heavy, light) = (drop_motion(&base), at(3.0), at(0.4));
-        assert!(heavy.0 > b.0 * 1.2 && heavy.1 > b.1 && heavy.2 > b.2, "heavy {heavy:?} against {b:?}");
+        // How far it comes back past its place after the first swing, as a share of that swing.
+        let back = |way: &[f32]| {
+            let (peak, cross, _) = drop_motion(way);
+            way[cross.min(way.len())..].iter().take_while(|d| d.signum() != way[0].signum()).fold(0.0f32, |m, d| m.max(d.abs())) / peak
+        };
+        let weighed = |w: f32| after_a_drop(&BodyPhysicsConfig { breast_weight: w, ..still() }, NONE);
+        let (b, heavy, light) = (drop_motion(&base), at(4.0), at(0.25));
+        assert!(heavy.0 > b.0 * 1.2 && heavy.1 > b.1 && heavy.2 <= b.2 * 3 / 2, "heavy {heavy:?} against {b:?}");
+        assert!(back(&weighed(4.0)) < back(&base) * 0.5, "heavy bounces back {} against {}", back(&weighed(4.0)), back(&base));
         assert!(light.0 < b.0 * 0.8 && light.1 <= b.1 && light.2 < b.2, "light {light:?} against {b:?}");
         // The lightest on the firmest hold (the quickest spring there is) stays calm, and the heaviest inside its limit.
         let quick = after_a_drop(&BodyPhysicsConfig { breast_weight: WEIGHT_RANGE.0, sag: -1.0, ..still() }, Room { support: 2.0, ..NONE });
@@ -2740,6 +2751,8 @@ mod tests {
             };
             let (bone, middle, follower, game) = walk_roughness(&user, 2.5);
             assert!(bone.1 < 1.0 && middle.1 < 1.0 && follower.1 < 1.0, "weight {w}: {bone:?} {middle:?} {follower:?} (game {game:?})");
+            let (bone, middle, follower, _) = walk_roughness(&BodyPhysicsConfig { swing_up_down: 1.0, swing_back_forth: 1.0, swing_left_right: 1.0, ..user }, 2.5);
+            assert!(bone.1 < 1.0 && middle.1 < 1.0 && follower.1 < 1.0, "weight {w}, ranges 1: {bone:?} {middle:?} {follower:?}");
         }
     }
 

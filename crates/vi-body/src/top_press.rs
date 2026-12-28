@@ -39,8 +39,8 @@ const LOOK_MS: u64 = 200;
 const LEVEL: usize = 0x50;
 const REACH: usize = 0x400;
 /// An outfit is read once it has been the same for this long, and again later: its meshes may still be loading.
-/// In a menu it is read at once.
-const PLAY_MS: [u64; 3] = [400, 2_500, 8_000];
+/// In a menu it is read at once. A later reading also finds where ogc-cloth has lifted the edges to.
+const PLAY_MS: [u64; 4] = [400, 1_000, 2_500, 8_000];
 const MENU_MS: [u64; 6] = [0, 120, 400, 1_200, 3_000, 8_000];
 
 /// The smallest size of a top.
@@ -135,13 +135,15 @@ fn geometry(at: usize, names: Option<&[u32]>, out: &mut Mesh) -> Option<()> {
         out.holds.extend(holds);
     }
     let faces = faces(&bytes(pointer(list + 0x18)?, len)?, count)?;
-    // ogc-cloth may have moved them already.
+    // ogc-cloth may have moved them already: where they are now is where the cloth ends.
     let (mut head, mut words) = (bytes(points, HEADER)?, read_words(points + HEADER, count)?);
+    let shown = positions(&head, &words)?;
     if let Some(mut made) = other::original(points, count) {
         words = made.split_off(other::BOX);
         head.splice(HEADER - 8 * other::BOX.., made.into_iter().flat_map(u64::to_le_bytes));
     }
     out.points.extend(positions(&head, &words)?);
+    out.lifted.extend(shown);
     out.faces.extend(faces.into_iter().map(|f| f.map(|i| i + from)));
     Some(())
 }
@@ -159,6 +161,9 @@ fn drawable(at: usize) -> Option<Mesh> {
         for k in 0..usize::from(n) {
             geometry(pointer(list + 8 * k)?, names.as_deref(), &mut out)?;
         }
+    }
+    if out.lifted == out.points {
+        out.lifted.clear();
     }
     (!out.faces.is_empty()).then_some(out)
 }
@@ -221,10 +226,12 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
             continue;
         };
         let size = other::size(at);
-        let made = size.map_or_else(|| made.clone(), |s| made.sized(s));
+        let mut made = size.map_or_else(|| made.clone(), |s| made.sized(s));
+        let lifted = std::mem::take(&mut made.lifted);
+        let whole = || Mesh { lifted: lifted.clone(), ..made.clone() };
         let sits = || {
             let (now, rest) = body.as_ref()?;
-            sits::sits(&made, &Ways::new(now, rest, &sits::brought(at)), skin.as_ref()?)
+            sits::sits(&whole(), &Ways::new(now, rest, &sits::brought(at)), skin.as_ref()?)
         };
         let over = shape::look(&made);
         if over.1.is_none() {
@@ -238,7 +245,7 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
                 out.sitting += usize::from(sits.is_some());
                 out.shown.push((at, size));
                 lies.extend(body.as_ref().and_then(|(now, rest)| Some((sits::posed(&made, &Ways::new(now, rest, &sits::brought(at)))?, made.faces.clone()))));
-                tops.push(sits.unwrap_or(cloth));
+                tops.push(sits.or_else(|| if lifted.is_empty() { None } else { shape::look(&whole()).1 }).unwrap_or(cloth));
             }
         }
     }
@@ -253,6 +260,7 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
         if let (Some(old), Some(new)) = (&b.cells, &out.cells)
             && same_size
             && shape::alike(old, new)
+            && shape::ends_alike(&b.cloth, &out.cloth)
         {
             (out.cells, out.cloth) = (b.cells, b.cloth.clone());
             stays = own.iter().map(|l| b.own.iter().find(|o| o.0.points == l.points).cloned()).collect();
@@ -766,7 +774,39 @@ mod tests {
         other::tests::MADE.lock().unwrap().insert(points as u64, was);
         m.put(points + HEADER, 0u64);
         m.put(points + 0x60, [5.0f32; 3]);
-        assert_eq!(drawable(top).unwrap().points, made.points);
+        let moved = drawable(top).unwrap();
+        assert!(moved.points == made.points && moved.lifted.len() == made.points.len() && moved.lifted != made.points);
+    }
+
+    #[test]
+    fn once_ogc_cloth_has_lifted_a_top_her_skin_rises_at_its_new_edge() {
+        let mut m = Memory::default();
+        let (skin, top) = (m.drawable(&shell(0.0, f32::MAX)), m.drawable(&shell(0.003, middle())));
+        let her = m.person();
+        m.wear(her, &[skin, top]);
+        let read = |before: Option<&Found>| find(&pieces(her), None, before, &[her], &[her]);
+        // The way to the edge from a place on the skin over it.
+        let at = SKIN.iter().filter(|p| p.0[0] > 0.0).min_by(|a, b| {
+            let far = |p: &(V, V)| (p.0[0] - 0.09).abs() + (p.0[2] - middle() - 0.03).abs();
+            far(a).total_cmp(&far(b))
+        }).unwrap();
+        let edge = |f: &Found| shape::cells_at(&f.cloth, &[*at])[0];
+        let made = read(None);
+
+        let geometry = pointer(pointer(pointer(pointer(pointer(top + LEVEL).unwrap()).unwrap()).unwrap() + 8).unwrap()).unwrap();
+        let points = pointer(pointer(geometry + 8).unwrap() + 0x18).unwrap();
+        let was = read_words(points + 0x60, 4 + drawable(top).unwrap().points.len()).unwrap();
+        other::tests::MADE.lock().unwrap().insert(points as u64, was);
+        // It lifts all of it by so much. The box begins with the way up.
+        let base = read_safe::<f32>(points + 0x60).unwrap();
+        let mut lift = |by: f32| m.put(points + 0x60, base + by);
+        lift(0.012);
+        let lifted = read(Some(&made));
+        assert!(edge(&lifted).height.is_none() && edge(&lifted).edge < edge(&made).edge - 0.003, "{:?} {:?}", edge(&made), edge(&lifted));
+        assert!((edge(&lifted).rim - edge(&made).rim).abs() < 0.002, "the skin goes no higher for it");
+        // From then on it stays, for the two would follow each other.
+        lift(0.014);
+        assert!(Arc::ptr_eq(&read(Some(&lifted)).cloth, &lifted.cloth));
     }
 
     /// Run with `--ignored --nocapture`: what a frame, a scan and a change of clothes cost.

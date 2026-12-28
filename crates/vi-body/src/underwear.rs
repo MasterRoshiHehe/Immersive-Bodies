@@ -1038,6 +1038,12 @@ pub(crate) fn just_loaded(now: u64) -> bool {
     settling(LOADED_MS.load(Ordering::Acquire), now)
 }
 
+/// How long ago the saved outfit was put on the player.
+pub(crate) fn since_load(now: u64) -> Option<u64> {
+    let at = LOADED_MS.load(Ordering::Acquire);
+    (at != 0).then(|| now.saturating_sub(at))
+}
+
 fn settling(loaded: u64, now: u64) -> bool {
     loaded != 0 && now.saturating_sub(loaded) < LOAD_SETTLES_MS
 }

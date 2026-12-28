@@ -398,7 +398,7 @@ pub fn sits(mesh: &Mesh, ways: &Ways, skin: &Skin) -> Option<Mesh> {
         return None;
     }
     let mut near: Vec<(f32, u32)> = Vec::new();
-    let points = mesh.points.iter().zip(&mesh.holds).map(|(&p, hold)| {
+    let mut back = |points: &[V]| points.iter().zip(&mesh.holds).map(|(&p, hold)| {
         let made: Vec<f32> = skin.made.iter().map(|q| far(*q, p)).collect();
         let least = made.iter().copied().fold(f32::MAX, f32::min).sqrt();
         if least > AROUND {
@@ -418,6 +418,7 @@ pub fn sits(mesh: &Mesh, ways: &Ways, skin: &Skin) -> Option<Mesh> {
         }
         let back = Place(way.0.map(|c| c.map(|v| v / all))).inverse()?.point(now);
         Some(if far(back, p) < MOST * MOST { back } else { p })
-    }).collect::<Option<Vec<V>>>()?;
-    Some(mesh.sits(points))
+    }).collect::<Option<Vec<V>>>();
+    let lifted = back(&mesh.lifted)?;
+    Some(Mesh { lifted, ..mesh.sits(back(&mesh.points)?) })
 }

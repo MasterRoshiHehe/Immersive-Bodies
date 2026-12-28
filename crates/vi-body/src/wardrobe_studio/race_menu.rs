@@ -886,6 +886,27 @@ struct Menu {
     physics: Option<(BodyPhysicsConfig, Vec<String>)>,
 }
 
+#[derive(Clone, Copy)]
+struct Switch {
+    since: u64,
+    ped: usize,
+    handle: u32,
+}
+
+/// How long the clothes may take.
+const SWITCH_MS: u64 = 5_000;
+
+impl Switch {
+    /// `None`: not yet.
+    fn go(self, in_wardrobe: bool, now: u64) -> Option<Result<outfit_menu::Menu, &'static str>> {
+        match obody_naked::toggle_label(self.ped, self.handle) {
+            "OFF" => Some(outfit_menu::Menu::open(in_wardrobe, true, now)),
+            _ if now.saturating_sub(self.since) < SWITCH_MS => None,
+            _ => Some(Err("Closed and saved: the clothes did not go on again.")),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Wire {
     commands: VecDeque<String>,
@@ -895,6 +916,8 @@ struct Wire {
     menu: Option<Menu>,
     /// The outfit menu. It goes over the same lines, and only one of the two is open.
     outfit: Option<Box<outfit_menu::Menu>>,
+    /// From this menu to the outfit menu, which waits for the clothes that this one took off.
+    switching: Option<Switch>,
     /// Whether the outfit menu can open now, as last sent.
     wardrobe: bool,
     next_read: u64,
@@ -934,15 +957,15 @@ pub(super) fn slider(kind: WardrobeRowKind, d: &mut BodyPreset) -> Option<Slider
 
 /// Script thread, every tick. `true`: the menu is open and the wardrobe has nothing to do.
 pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
-    let (commands, mut menu, mut outfit, mut notice, next_read) = {
+    let (commands, mut menu, mut outfit, mut switching, mut notice, next_read) = {
         let mut guard = wire();
         let Some(w) = guard.as_mut() else { return false };
         let wardrobe = outfit_menu::can_open(now, in_wardrobe);
-        if w.menu.is_none() && w.outfit.is_none() && w.commands.is_empty() && w.wardrobe == wardrobe {
+        if w.menu.is_none() && w.outfit.is_none() && w.switching.is_none() && w.commands.is_empty() && w.wardrobe == wardrobe {
             return false;
         }
         w.wardrobe = wardrobe;
-        (std::mem::take(&mut w.commands), w.menu.take(), w.outfit.take(), w.notice.clone(), w.next_read)
+        (std::mem::take(&mut w.commands), w.menu.take(), w.outfit.take(), w.switching.take(), w.notice.clone(), w.next_read)
     };
     let busy = !commands.is_empty();
     let mut list = None;
@@ -981,9 +1004,25 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             }
             continue;
         }
+        if switching.is_some() {
+            if verb == "close" {
+                switching = None;
+            }
+            continue;
+        }
         match (verb, &mut menu) {
+            ("wardrobe", Some(m)) => {
+                // What was already off when this menu opened stays off, and the clothes could not be told then.
+                if !m.bared && matches!(obody_naked::toggle_label(m.ped, m.handle), "ON" | "Preparing...") {
+                    say("Put the clothes on first.".to_owned());
+                } else if let Some(m) = menu.take() {
+                    switching = Some(Switch { since: now, ped: m.ped, handle: m.handle });
+                    tracing::info!("vi_body [race menu]: on to the outfit menu");
+                    m.close(false, now);
+                }
+            }
             // At the wardrobe RaceMenu's own key asks for this menu too: RaceMenu cannot open there.
-            ("open", None) if a == "outfit" || in_wardrobe => match outfit_menu::Menu::open(in_wardrobe, now) {
+            ("open", None) if a == "outfit" || in_wardrobe => match outfit_menu::Menu::open(in_wardrobe, false, now) {
                 Ok(m) => outfit = Some(Box::new(m)),
                 Err(why) => say(why.to_owned()),
             },
@@ -1004,6 +1043,14 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             _ => {}
         }
     }
+    let mut switched = false;
+    if let Some(end) = switching.and_then(|s| s.go(in_wardrobe, now)) {
+        (switching, switched) = (None, true);
+        match end {
+            Ok(m) => outfit = Some(Box::new(m)),
+            Err(why) => say(why.to_owned()),
+        }
+    }
     if let Some(o) = &mut outfit {
         if let Some(text) = o.tick(in_wardrobe, busy, now) {
             notice = (notice.0 + 1, text);
@@ -1017,11 +1064,12 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
     if let Some(said) = menu.as_ref().and_then(|m| m.live(now)) {
         notice = (notice.0 + 1, said);
     }
-    OPEN.store(open || outfit.is_some(), Ordering::Release);
+    OPEN.store(open || outfit.is_some() || switching.is_some(), Ordering::Release);
     BODY_OPEN.store(open, Ordering::Release);
-    let none = !open && outfit.is_none();
+    let none = !open && outfit.is_none() && switching.is_none();
     let wardrobe = none && outfit_menu::can_open(now, in_wardrobe);
-    let text = (busy || none || now >= next_read).then(|| write_state(menu.as_ref(), outfit.as_deref(), wardrobe, &notice));
+    // On the way from one menu to the other the script hears nothing, so what it shows stays.
+    let text = (switching.is_none() && (busy || none || switched || now >= next_read)).then(|| write_state(menu.as_ref(), outfit.as_deref(), wardrobe, &notice));
     let look = match &outfit {
         Some(o) => write_look(o.shown_ped()).map(|t| t + &o.shown_line()),
         None => menu.as_ref().and_then(Menu::write_look),
@@ -1031,6 +1079,7 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
     let w = guard.get_or_insert_default();
     w.menu = menu;
     w.outfit = outfit;
+    w.switching = switching;
     w.notice = notice;
     // A list that was asked for is always sent, also when it is the same again.
     for (out, (new, always)) in w.out.iter_mut().zip([(&text, false), (&list, true), (&look, false)]) {

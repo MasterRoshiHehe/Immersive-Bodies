@@ -153,6 +153,19 @@ fn begin_shower_outfit_guard(slot: CharacterSlot) {
     }
 }
 
+/// A mod that puts its own remembered look on after a load (Load Where Saved) does so within this time.
+const AFTER_LOAD_MS: u64 = 30_000;
+
+/// Whether the clothes of the save went because another mod put a look without any on, remembered while a preview had
+/// them off. The save itself has the outfit, and nobody is in a shower that soon.
+fn is_undressed_by_load(bare: bool, in_shower: bool, since_load: Option<u64>, was_dressed: bool) -> bool {
+    bare && !in_shower && was_dressed && since_load.is_some_and(|ms| ms < AFTER_LOAD_MS)
+}
+
+fn was_dressed(slot: CharacterSlot) -> bool {
+    SHOWER_OUTFIT_GUARD.lock().is_ok_and(|g| g.slot == Some(slot) && !g.last_clothed.is_empty())
+}
+
 fn arm_post_shower_outfit_restore(slot: CharacterSlot, now_ms: u64) {
     if let Ok(mut g) = SHOWER_OUTFIT_GUARD.lock() {
         if g.slot == Some(slot) && !g.pre_shower.is_empty() {
@@ -255,6 +268,13 @@ fn take_post_shower_outfit_restore_steps(
         }
         g.pre_shower.clone()
     };
+    // The game's own default clothes are no saved outfit. One of those was chosen, and stays.
+    let is_as_before = build_shower_outfit_restore_steps_inner(&pre, cur_worn, |_| true).is_empty();
+    if !is_as_before && wardrobe_studio::wears_saved_outfit(slot, cur_worn) {
+        tracing::info!("vi_body [shower]: {} put another saved outfit on, it stays", slot.display_name());
+        reset_shower_outfit_guard(false);
+        return Vec::new();
+    }
     let steps = build_shower_outfit_restore_steps_inner(
         &pre,
         cur_worn,
@@ -1278,7 +1298,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         // activity such as taking a Shower (NOT our Wardrobe "Naked" outfit).
                         // Stay 100% hands-off while showering so the game's shower script cleanly
                         // washes off makeup AND preserves the player's exact pre-shower outfit!
-                        let in_shower_now = is_player
+                        let bare_now = is_player
                             && !in_wardrobe
                             && !wardrobe_exiting
                             && !wardrobe_naked::is_committed_naked()
@@ -1286,11 +1306,23 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             && !cur_worn.is_empty()
                             && !underwear::bare_by_choice(slot, &cur_worn)
                             && !wardrobe_naked::has_any_garment_piece(&cur_worn);
+                        let undressed_by_load = is_undressed_by_load(
+                            bare_now, next.in_native_shower, underwear::since_load(now), was_dressed(slot));
+                        let in_shower_now = bare_now && !undressed_by_load;
+                        if undressed_by_load && !has_active_shower_outfit_restore(slot, now) {
+                            tracing::info!("vi_body [saved look]: another mod took the clothes off after the load, the saved outfit goes on again");
+                            begin_shower_outfit_guard(slot);
+                            arm_post_shower_outfit_restore(slot, now);
+                        }
                         let just_entered_shower = in_shower_now && !next.in_native_shower;
                         let just_exited_shower = !in_shower_now && next.in_native_shower;
                         next.in_native_shower = in_shower_now;
                         if just_entered_shower {
                             begin_shower_outfit_guard(slot);
+                        } else if just_exited_shower && tan::is_outside() {
+                            // Nobody showers outdoors: the clothes were off for another reason, and these were chosen.
+                            tracing::info!("vi_body [shower]: dressed outdoors, that was no shower");
+                            reset_shower_outfit_guard(false);
                         } else if just_exited_shower {
                             arm_post_shower_outfit_restore(slot, now);
                         } else if is_player && underwear::just_loaded(now) {
@@ -1699,7 +1731,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         && !obody_naked::is_stripped(row.ped)
                         && !mix_worn.is_empty()
                         && !underwear::bare_by_choice(slot, &mix_worn)
-                        && !wardrobe_naked::has_any_garment_piece(&mix_worn);
+                        && !wardrobe_naked::has_any_garment_piece(&mix_worn)
+                        && !is_undressed_by_load(true, next.in_native_shower, underwear::since_load(now), was_dressed(slot));
                     if mix_in_shower && !next.in_native_shower {
                         begin_shower_outfit_guard(slot);
                         next.in_native_shower = true;
@@ -2061,6 +2094,16 @@ mod tests {
         assert!(is_wardrobe_exit_settling(false, true, false, false, 1000, 3000, 3599));
         // Releases cleanly once SHOP_MENU closed, preview ped despawned, >=1500ms & >=600ms elapsed.
         assert!(!is_wardrobe_exit_settling(false, true, false, false, 2000, 2900, 3500));
+    }
+
+    #[test]
+    fn a_look_without_clothes_put_on_after_a_load_is_no_shower() {
+        assert!(is_undressed_by_load(true, false, Some(14_000), true));
+        assert!(!is_undressed_by_load(true, false, Some(14_000), false), "saved without clothes");
+        assert!(!is_undressed_by_load(true, false, Some(60_000), true), "a shower");
+        assert!(!is_undressed_by_load(true, false, None, true));
+        assert!(!is_undressed_by_load(false, false, Some(14_000), true));
+        assert!(!is_undressed_by_load(true, true, Some(14_000), true), "in the shower already");
     }
 
     #[test]

@@ -1101,6 +1101,10 @@ pub(crate) fn set_in_our_refresh(v: bool) {
 static IN_WARDROBE: AtomicBool = AtomicBool::new(false);
 static ON_BODY_TAB: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn wears_saved_outfit(lead: CharacterSlot, worn: &[wardrobe_naked::WornPiece]) -> bool {
+    outfit_menu::wears_saved(lead, worn)
+}
+
 pub(crate) fn in_wardrobe() -> bool {
     IN_WARDROBE.load(Ordering::Acquire)
 }

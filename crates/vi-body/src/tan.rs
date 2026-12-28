@@ -193,6 +193,11 @@ pub(crate) fn set_sample(s: SunSample) {
     *SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
 }
 
+/// Whether the played lead is outdoors. False while the sun is not read.
+pub(crate) fn is_outside() -> bool {
+    wants_sample() && SAMPLE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|s| s.outside)
+}
+
 struct Live {
     root: PathBuf,
     cfg: Config,

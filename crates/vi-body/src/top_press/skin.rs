@@ -1185,6 +1185,15 @@ mod tests {
             let made = made.sized(size);
             let ours = sits::sits(&made, &Ways::new(&now, &rest, &sits::brought(at)), &skin).expect(name);
             let took = start.elapsed().as_secs_f32() * 1e3;
+            // TOP_PRESS_LIFTED: folder of the points as ogc-cloth has them (tools/og.sh), written out as they sit on her.
+            if let Some(dir) = var("TOP_PRESS_LIFTED") {
+                let Ok(b) = std::fs::read(format!("{dir}/{name}")) else { continue };
+                let points = b.chunks_exact(12).map(|p| std::array::from_fn(|k| f32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))).collect::<Vec<V>>();
+                assert_eq!(points.len(), made.points.len(), "{name}");
+                let sat = sits::sits(&Mesh { points, ..made.clone() }, &Ways::new(&now, &rest, &sits::brought(at)), &skin).expect(name).points;
+                std::fs::write(format!("{}/{name}", var("TOP_PRESS_OUT").unwrap()), sat.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                continue;
+            }
             let theirs = garment(&std::fs::read(format!("{sat}/{name}")).unwrap());
             assert_eq!(ours.points.len(), theirs.points.len(), "{name}");
             if let Some(to) = var("TOP_PRESS_OUT") {
@@ -1282,6 +1291,11 @@ mod tests {
             // TOP_PRESS_SITS: the same garments as they lie on her in a pose (tools/pull.py).
             if let Ok(dir) = std::env::var("TOP_PRESS_SITS") {
                 made = made.sits(garment(&std::fs::read(format!("{dir}/{}", top.rsplit('/').next().unwrap())).unwrap()).points);
+            }
+            // TOP_PRESS_ENDS: where ogc-cloth has them, from the test above.
+            if let Ok(dir) = std::env::var("TOP_PRESS_ENDS") {
+                let b = std::fs::read(format!("{dir}/{}", top.rsplit('/').next().unwrap())).unwrap();
+                made.lifted = b.chunks_exact(12).map(|p| std::array::from_fn(|k| f32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))).collect();
             }
             let Some(cloth) = shape::look(&made).1 else { println!("{top}: not over the breasts"); continue };
             let cloth = [cloth];

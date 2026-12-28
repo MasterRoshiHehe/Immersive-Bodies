@@ -209,6 +209,20 @@ fn is_dressed(worn: &Look, want: &Look, games_own: &impl Fn(u32) -> bool) -> boo
     want.missing_in(worn).is_empty() && worn.0.iter().all(|p| want.has(p.item) || games_own(p.item))
 }
 
+/// Whether what is worn is this outfit, whatever hat or glasses go with it.
+fn is_outfit(worn: &[clothes::WornPiece], want: &Look) -> bool {
+    let all_on = want.0.iter().all(|p| worn.iter().any(|w| w.item == p.item));
+    let is_other = |w: &clothes::WornPiece| clothes::is_garment_slot(w.slot) && !want.has(w.item) && !is_games_own(w.item);
+    all_on && clothes::has_any_garment_piece(worn) && !want.0.is_empty() && !worn.iter().any(is_other)
+}
+
+/// Whether the lead wears one of the saved outfits: from the trunk, the wheel or the wardrobe.
+pub(super) fn wears_saved(lead: CharacterSlot, worn: &[clothes::WornPiece]) -> bool {
+    let all = data::saved(lead).unwrap_or_default();
+    let of_rows = all.iter().filter(|s| ROW_SLOTS.iter().any(|(r, ..)| *r == s.slot));
+    data::outfit_rows(&all).into_iter().chain(of_rows).filter_map(|s| s.look.as_ref()).any(|l| is_outfit(worn, l))
+}
+
 /// `stays`: what may be worn beside the wanted look.
 fn dress_steps(worn: &Look, want: &Look, stays: &impl Fn(u32) -> bool) -> Vec<Step> {
     let off = worn.0.iter().filter(|p| !want.has(p.item) && !stays(p.item)).map(|p| Step { item: p.item, variant: p.variant, add: false });
@@ -376,6 +390,8 @@ pub(super) struct Menu {
     told_game: bool,
     /// The game's page is no longer below the menu, or is the player's again.
     page_left: bool,
+    /// Opened from the race menu, with no wardrobe.
+    away: bool,
     finished: bool,
     silent: u32,
 }
@@ -459,8 +475,12 @@ fn same_kind(list: &Catalogue, a: u32, b: u32) -> bool {
 }
 
 impl Menu {
-    pub(super) fn open(in_wardrobe: bool, now: u64) -> Result<Self, &'static str> {
-        if !in_wardrobe {
+    /// `away`: from the race menu, with no wardrobe. There is no page below and no stand-in: the player shows everything.
+    pub(super) fn open(in_wardrobe: bool, away: bool, now: u64) -> Result<Self, &'static str> {
+        if away && (in_wardrobe || active_shop_catalog() != 0) {
+            return Err("Leave the wardrobe or shop first.");
+        }
+        if !away && !in_wardrobe {
             return Err("Open the wardrobe first.");
         }
         if !state::is_enabled() {
@@ -483,7 +503,8 @@ impl Menu {
         let owned = data::owned();
         let saved = data::saved(lead).unwrap_or_default();
         tracing::info!(
-            "vi_body [outfits]: opened for {}, {} clothes and outfits in {} categories, {} outfits known, {:?} owned items, {} slots, stand-in {:?}",
+            "vi_body [outfits]: opened{} for {}, {} clothes and outfits in {} categories, {} outfits known, {:?} owned items, {} slots, stand-in {:?}",
+            if away { " away from the wardrobe" } else { "" },
             lead.display_name(),
             list.order.len(),
             list.categories.len(),
@@ -492,9 +513,12 @@ impl Menu {
             saved.len(),
             clothes::wardrobe_preview_ped(),
         );
-        trunk::cover(true);
+        if !away {
+            trunk::cover(true);
+        }
         let look = data::look_of(&worn);
-        let menu = Self::new(lead, ped, handle, list, kits, names, owned, saved, look, now);
+        let mut menu = Self::new(lead, ped, handle, list, kits, names, owned, saved, look, now);
+        (menu.away, menu.page_left) = (away, away);
         // To see from a log whether the names are found.
         let some: Vec<_> = menu.stock.iter().flatten().step_by(97).take(12).map(|&i| format!("{i:08x} {}", menu.title(i))).collect();
         tracing::info!("vi_body [outfits]: {} to choose from, like {}", menu.stock.iter().map(Vec::len).sum::<usize>(), some.join(" | "));
@@ -563,6 +587,7 @@ impl Menu {
             leaving: None,
             told_game: false,
             page_left: false,
+            away: false,
             finished: false,
             silent: 0,
         };
@@ -758,6 +783,9 @@ impl Menu {
         self.tell_underwear(look.clone().unwrap_or_else(|| self.own_part()));
         self.trial = look;
         self.stand_in.start_over();
+        if self.away {
+            self.player.start_over();
+        }
     }
 
     /// What the row, or the line `n` of its list, looks like when it is worn.
@@ -1141,6 +1169,7 @@ impl Menu {
                 self.change("Back to How It Was".to_owned(), now, |w| *w = start);
                 None
             }
+            Act::Game if self.away => Some("There is no wardrobe here.".to_owned()),
             Act::Game => {
                 self.leave(Leaving::ToPage, now);
                 None
@@ -1200,6 +1229,8 @@ impl Menu {
             self.start_job(Job::Name { slot, label, number }, now);
         } else if what == "delete" {
             self.start_job(Job::Clear { slot }, now);
+        } else if what == "trunk" && self.away {
+            return Some("The trunk can only be filled at a wardrobe.".to_owned());
         } else if what == "trunk" {
             let rows: Vec<_> = data::outfit_rows(&self.saved).into_iter().filter(|s| s.look.is_some()).collect();
             let row = rows.iter().position(|s| s.slot == slot)?;
@@ -1323,7 +1354,12 @@ impl Menu {
             return None;
         }
         if self.leaving.is_none() {
-            if !in_wardrobe {
+            let is_over = if self.away {
+                in_wardrobe || active_shop_catalog() != 0 || self.silent > SILENT_TICKS
+            } else {
+                !in_wardrobe
+            };
+            if is_over {
                 self.leave(Leaving::PageGone, now);
             } else if self.silent > SILENT_TICKS {
                 self.leave(Leaving::ToPage, now);
@@ -1369,9 +1405,19 @@ impl Menu {
     }
 
     fn tick_dress(&mut self, now: u64) -> Option<String> {
+        let hurry = self.save.is_some() || self.is_leaving();
+        if self.away && hurry {
+            self.try_on(None); // what is only looked at is on the player
+        }
         let mut refused = None;
         let (hidden, seen, tried) = (self.hidden, &self.seen, &self.tried);
         let goes = |i: u32| hidden || tried.contains(&i) || seen.iter().any(|p| p.item == i);
+        if self.away {
+            let is_trial = self.trial.is_some();
+            let look = self.trial.as_ref().unwrap_or(&self.want);
+            refused = self.player.tick(self.ped, look, &goes, now).filter(|_| !is_trial);
+            return self.accept(&refused?, now);
+        }
         // The page dresses its stand-in itself while the trunk is filled.
         let stand_in = clothes::wardrobe_preview_ped();
         if let Some(ped) = stand_in.filter(|_| self.trunk.is_none()) {
@@ -1379,7 +1425,6 @@ impl Menu {
             // What cannot be shown on trial is no news: the player hears of it when it is chosen.
             refused = self.stand_in.tick(ped, look, &goes, now).filter(|_| self.trial.is_none());
         }
-        let hurry = self.save.is_some() || self.is_leaving();
         if hurry || now.saturating_sub(self.changed_at) >= REST_MS {
             let worn = self.player.tick(self.ped, &self.want, &goes, now);
             if stand_in.is_none() || self.is_leaving() {
@@ -1448,7 +1493,7 @@ impl Menu {
         if !late && (self.trunk.is_some() || self.save.is_some() || self.job.is_some()) {
             return;
         }
-        if how == Leaving::WithPage && in_wardrobe {
+        if how == Leaving::WithPage && in_wardrobe && !self.away {
             trunk::close_page(now);
         }
         self.page_left = true;
@@ -1537,6 +1582,7 @@ impl Menu {
             return;
         }
         put("lead", self.who());
+        put("away", if self.away { "1" } else { "" });
         put("undo", self.undo.last().map_or("", |(n, _)| n));
         put("redo", self.redo.last().map_or("", |(n, _)| n));
         put("tabs", &self.tabs().iter().map(|t| t.replace('|', " ")).collect::<Vec<_>>().join("|"));
@@ -1789,7 +1835,9 @@ impl Menu {
         out.push(Line::new(Row::Act(Act::ShowAll), tab, "Clothes", "Show All Clothing", all.to_owned(), 't', ""));
         let hidden = if self.hidden { "ON" } else { "OFF" };
         out.push(Line::new(Row::Act(Act::HideUnderwear), tab, "Clothes", "Hide Underwear", hidden.to_owned(), 't', ""));
-        out.push(Line::new(Row::Act(Act::Game), tab, "The Game's Wardrobe", "Open the Game's Wardrobe", String::new(), 'a', ""));
+        if !self.away {
+            out.push(Line::new(Row::Act(Act::Game), tab, "The Game's Wardrobe", "Open the Game's Wardrobe", String::new(), 'a', ""));
+        }
     }
 
     fn outfit_row(&self, s: &Saved, heading: &str) -> Line {
@@ -1977,7 +2025,7 @@ impl Menu {
 
     /// Whom the menu's own camera looks at.
     pub(super) fn shown_ped(&self) -> usize {
-        clothes::wardrobe_preview_ped().unwrap_or(self.ped)
+        clothes::wardrobe_preview_ped().filter(|_| !self.away).unwrap_or(self.ped)
     }
 
     /// For the animations of `racemenu.asi`: who is shown, if that is not the player. Asked once per stand-in.
@@ -2303,6 +2351,42 @@ mod tests {
         do_it(m, "act\th000000c8\t");
         assert_eq!(m.open_page(), None, "this one is only known from the file");
         assert!(m.undo.is_empty(), "clothes only");
+    }
+
+    #[test]
+    fn a_saved_outfit_is_known_by_its_clothes() {
+        let piece = |item, slot| clothes::WornPiece { item, variant: 7, slot };
+        let (top, shoes, hat) = (piece(200, 0xB717_4333), piece(201, 0xD7C6_BADD), piece(202, 0x1234));
+        let want = look(&[200, 201]);
+        assert!(is_outfit(&[top, shoes, hat], &want));
+        assert!(!is_outfit(&[top], &want), "a piece is missing");
+        assert!(!is_outfit(&[top, shoes, piece(203, 0x1D4C_528A)], &want), "trousers of another outfit");
+        assert!(!is_outfit(&[], &Look::default()) && !is_outfit(&[top], &Look::default()));
+    }
+
+    #[test]
+    fn away_from_the_wardrobe_nothing_needs_its_page() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        let last = m.tabs().len() - 1;
+        do_it(m, &format!("tab\t{last}"));
+        assert!(state(m).contains("Open the Game's Wardrobe") && state(m).contains("\naway\t\n"));
+        (m.away, m.page_left) = (true, true);
+        assert!(!state(m).contains("Open the Game's Wardrobe") && state(m).contains("\naway\t1\n"));
+        assert_eq!(do_it(m, "act\txgame\t").as_deref(), Some("There is no wardrobe here."));
+        assert!(!m.is_leaving());
+        let slot = m.saved.iter().find(|s| s.look.is_some() && SAVED_SLOTS.iter().any(|(o, _)| *o == s.slot)).unwrap().slot;
+        assert!(do_it(m, &format!("act\to{slot:08x}\ttrunk")).unwrap().contains("only be filled at a wardrobe"));
+        assert!(m.trunk.is_none());
+        // What is looked at goes on the player, so the player starts over when that ends.
+        m.player.dressed = true;
+        m.try_on(Some(look(&[101])));
+        assert!(!m.player.dressed);
+        m.player.dressed = true;
+        m.close(false, 1_000);
+        assert!(m.trial.is_none() && !m.player.dressed, "the look on trial has to come off first");
+        assert_eq!(m.shown_ped(), m.ped);
     }
 
     #[test]
