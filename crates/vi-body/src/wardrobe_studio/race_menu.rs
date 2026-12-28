@@ -831,6 +831,10 @@ struct Wire {
     out: [(u32, String); 3],
     notice: (u32, String),
     menu: Option<Menu>,
+    /// The outfit menu. It goes over the same lines, and only one of the two is open.
+    outfit: Option<Box<outfit_menu::Menu>>,
+    /// Whether the outfit menu can open now, as last sent.
+    wardrobe: bool,
     next_read: u64,
 }
 
@@ -847,13 +851,15 @@ pub(crate) fn is_open() -> bool {
 
 /// Script thread, every tick. `true`: the menu is open and the wardrobe has nothing to do.
 pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
-    let (commands, mut menu, mut notice, next_read) = {
+    let (commands, mut menu, mut outfit, mut notice, next_read) = {
         let mut guard = wire();
         let Some(w) = guard.as_mut() else { return false };
-        if w.menu.is_none() && w.commands.is_empty() {
+        let wardrobe = outfit_menu::can_open(now, in_wardrobe);
+        if w.menu.is_none() && w.outfit.is_none() && w.commands.is_empty() && w.wardrobe == wardrobe {
             return false;
         }
-        (std::mem::take(&mut w.commands), w.menu.take(), w.notice.clone(), w.next_read)
+        w.wardrobe = wardrobe;
+        (std::mem::take(&mut w.commands), w.menu.take(), w.outfit.take(), w.notice.clone(), w.next_read)
     };
     let busy = !commands.is_empty();
     let mut list = None;
@@ -880,7 +886,23 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
         let mut part = line.split('\t');
         let verb = part.next().unwrap_or_default();
         let (a, b, c) = (part.next().unwrap_or(""), part.next().unwrap_or(""), part.next().unwrap_or(""));
+        if let Some(o) = &mut outfit {
+            match verb {
+                "open" => {}
+                "close" => o.close(a == "discard", now),
+                _ => {
+                    if let Some(text) = o.run(verb, a, b, &mut list, now) {
+                        say(text);
+                    }
+                }
+            }
+            continue;
+        }
         match (verb, &mut menu) {
+            ("open", None) if a == "outfit" => match outfit_menu::Menu::open(in_wardrobe, now) {
+                Ok(m) => outfit = Some(Box::new(m)),
+                Err(why) => say(why.to_owned()),
+            },
             ("open", None) => match Menu::open(in_wardrobe, now) {
                 Ok(m) => menu = Some(m),
                 Err(why) => say(why.to_owned()),
@@ -898,17 +920,32 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             _ => {}
         }
     }
+    if let Some(o) = &mut outfit {
+        if let Some(text) = o.tick(in_wardrobe, busy, now) {
+            notice = (notice.0 + 1, text);
+        }
+        if o.is_finished() {
+            outfit = None;
+        }
+    }
+    // The race menu has the whole mod to itself. Below the outfit menu the wardrobe goes on.
     let open = menu.is_some();
     if let Some(said) = menu.as_ref().and_then(|m| m.live(now)) {
         notice = (notice.0 + 1, said);
     }
-    OPEN.store(open, Ordering::Release);
-    let text = (busy || !open || now >= next_read).then(|| write_state(menu.as_ref(), &notice));
-    let look = menu.as_ref().and_then(Menu::write_look);
+    OPEN.store(open || outfit.is_some(), Ordering::Release);
+    let none = !open && outfit.is_none();
+    let wardrobe = none && outfit_menu::can_open(now, in_wardrobe);
+    let text = (busy || none || now >= next_read).then(|| write_state(menu.as_ref(), outfit.as_deref(), wardrobe, &notice));
+    let look = match &outfit {
+        Some(o) => write_look(o.shown_ped()),
+        None => menu.as_ref().and_then(Menu::write_look),
+    };
 
     let mut guard = wire();
     let w = guard.get_or_insert_default();
     w.menu = menu;
+    w.outfit = outfit;
     w.notice = notice;
     // A list that was asked for is always sent, also when it is the same again.
     for (out, (new, always)) in w.out.iter_mut().zip([(&text, false), (&list, true), (&look, false)]) {
@@ -1535,7 +1572,7 @@ fn names(s: &Shot) -> (String, String) {
 }
 
 /// Keeps tabs and line ends out of the fields.
-fn clean(s: &str) -> String {
+pub(super) fn clean(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ").trim().to_owned()
 }
 
@@ -1670,13 +1707,21 @@ fn write_look(ped: usize) -> Option<String> {
 }
 
 /// The state as text: lines `key<tab>value`, then a line per row that starts with `r`.
-fn write_state(menu: Option<&Menu>, notice: &(u32, String)) -> String {
+fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe: bool, notice: &(u32, String)) -> String {
     let mut out = String::new();
     let mut put = |key: &str, value: &str| {
         let _ = writeln!(out, "{key}\t{}", clean(value));
     };
-    put("open", if menu.is_some() { "1" } else { "0" });
+    let outfit_open = outfit.is_some_and(|o| !o.is_leaving());
+    put("open", if menu.is_some() || outfit_open { "1" } else { "0" });
     put("notice", &format!("{} {}", notice.0, notice.1));
+    if wardrobe {
+        put("wardrobe", "1");
+    }
+    if let Some(o) = outfit {
+        o.write_state(&mut out);
+        return out;
+    }
     let Some(m) = menu else { return out };
     let Some(is) = Shot::take(m.slot) else { return out };
     let (body, face) = names(&is);
@@ -1965,7 +2010,7 @@ mod tests {
                 row.unwrap_or_else(|| panic!("no {name}: {:?}", rows(slot).iter().map(|&(r, _)| label(r, slot, &d).0).collect::<Vec<_>>())).id()
             };
             let line = |m: &Menu, name: &str| {
-                let text = write_state(Some(m), &(0, String::new()));
+                let text = write_state(Some(m), None, false, &(0, String::new()));
                 let row = text.lines().find(|l| l.split('\t').nth(4) == Some(name)).map(str::to_owned);
                 row.unwrap_or_else(|| panic!("no {name} in\n{text}"))
             };
@@ -1984,7 +2029,7 @@ mod tests {
             assert_eq!(m.run("redo", "", "", "", &mut list, 7_000).as_deref(), Some("Done again: Tanlines"));
             assert!(line(&m, "Tanlines").contains("\tn\tc\t0.50000"));
             m.run("find", "jaw", "", "", &mut list, 8_000);
-            let found = write_state(Some(&m), &(0, String::new()));
+            let found = write_state(Some(&m), None, false, &(0, String::new()));
             assert_eq!(found.lines().filter(|l| l.starts_with("r\t")).count(), 4, "{found}");
             m.run("reset", &jaw, "", "", &mut list, 9_000);
             assert!(line(&m, "Jaw Width").contains("\tn\t\t0.00000\t"));
@@ -2000,7 +2045,7 @@ mod tests {
             // Trying choices on for their pictures leaves no trace.
             let (before, undo) = (Shot::take(slot), m.undo.len());
             let trying = |m: &Menu| {
-                let text = write_state(Some(m), &(0, String::new()));
+                let text = write_state(Some(m), None, false, &(0, String::new()));
                 text.lines().find_map(|l| l.strip_prefix("trying\t")).map(str::to_owned)
             };
             assert_eq!(trying(&m), None);
@@ -2187,7 +2232,7 @@ mod tests {
                 write(format!("{who}-people.txt"), &people);
                 for t in 0..TABS.len() {
                     m.run("tab", &t.to_string(), "", "", &mut list, 9_300);
-                    write(format!("{who}-{t}.txt"), &write_state(Some(&m), &(0, String::new())));
+                    write(format!("{who}-{t}.txt"), &write_state(Some(&m), None, false, &(0, String::new())));
                 }
             }
         }

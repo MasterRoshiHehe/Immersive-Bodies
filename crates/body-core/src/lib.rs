@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 mod cbbe_calib_table;
 pub mod cbbe_import;
 pub mod face_shape;
+pub mod outfits;
 
 /// Target characters supporting per-character auto-load presets (OBody-style).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -4075,12 +4076,18 @@ pub struct HiddenUnderwear {
     /// `picked` in older files also holds pieces the wardrobe only tried on.
     #[serde(rename = "chosen")]
     pub picked: Vec<u32>,
-    /// Bras that came along with a piece of clothing, each with that piece. No pick while that piece is worn.
+    /// Bras and the game's undies that it put on along with one piece of clothing, each with that piece: the game's
+    /// whenever that piece is worn. Learned from single changes only; older files (key `came`) learned it from whole
+    /// outfits too, so those are left behind.
+    #[serde(rename = "came_with")]
     pub came: Vec<[u32; 2]>,
     /// Tops the wardrobe put on by itself, each with the open jacket or shirt it came with.
     pub fill: Vec<[u32; 2]>,
     /// The player's own bottom layer, worn wherever the game would put its underwear or nothing.
     pub layer: Vec<UnderwearPiece>,
+    /// The pieces of the look from the outfit menu that is worn now. Known anew each time.
+    #[serde(skip)]
+    pub own: Option<Vec<u32>>,
     /// Underwear the player picked, each with the other clothes it was worn with. It is the player's again whenever
     /// exactly those clothes come back with it: a saved outfit, a wardrobe row.
     pub outfits: Vec<PickedWith>,

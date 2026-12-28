@@ -1,0 +1,1713 @@
+//! The outfit menu: takes the place of the wardrobe's own page. Clothes are layered freely, kind by kind, and saved into
+//! the game's own outfit slots.
+//!
+//! `racemenu.luau` draws it like the race menu, over the same lines of text ([`super::race_menu`]). The game's page stays
+//! open below: its stand-in shows the clothes, its camera frames them, and the trunk is reached through it
+//! ([`super::outfit_trunk`]). `outfit_menu.luau` opens the menu and calls the game's functions that write into the save;
+//! it is asked with a `job` line in the state and answers with `done`.
+//!
+//! What the player wants to wear is one list, [`Menu::want`]. Stand-in and player are dressed until they wear it. A piece
+//! that the game does not leave on is given up, and the player is told.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use body_core::outfits::{self, Look, OUTFIT_LABEL, OutfitBook, Piece};
+
+use super::outfit_data::{self as data, CAT_MASKS, Catalogue, Names, ROW_SLOTS, SAVED_SLOTS, Saved};
+use super::outfit_trunk::{self as trunk, End, Run};
+use super::race_menu::clean;
+use super::*;
+use crate::hair_makeup::{item_def_slot_pub, item_def_variants, lookup_shop_meta_label, resolve_valid_variant_pub};
+use crate::underwear;
+use crate::wardrobe_naked::{self as clothes, Step};
+
+const SILENT_TICKS: u32 = 900;
+const MOST_UNDO: usize = 60;
+/// Browsing goes through many pieces. The player follows once it rests.
+const REST_MS: u64 = 500;
+/// The game works on a request for a moment, and a piece has to be loaded first.
+const AGAIN_MS: u64 = 1_500;
+const SOON_MS: u64 = 200;
+const TRIES: u8 = 3;
+const SAVE_MS: u64 = 6_000;
+const JOB_MS: u64 = 4_000;
+const SAVED_MS: u64 = 1_000;
+const CLOSE_MS: u64 = 5_000;
+const MOST_FOUND: usize = 80;
+const NAMES_AHEAD: usize = 100;
+const BARE_TRIES: u8 = 3;
+
+/// The hood that Spider-Gwen's suit brings itself.
+const OWN_HOOD: u32 = 0x65A5_57A0;
+
+static BOOK: Mutex<Option<OutfitBook>> = Mutex::new(None);
+
+fn book_path() -> Option<PathBuf> {
+    state::body_root().map(|r| r.join("outfits.json"))
+}
+
+fn with_book<T>(f: impl FnOnce(&mut OutfitBook) -> T) -> T {
+    let mut b = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    f(b.get_or_insert_default())
+}
+
+/// Writes the book, and tells the rest of the mod which looks are the player's own work.
+fn keep_book() {
+    let book = with_book(|b| b.clone());
+    for lead in [CharacterSlot::Lucia, CharacterSlot::Jason] {
+        underwear::set_own_looks(lead, book.of(lead).clone());
+    }
+    if let Some(Err(e)) = book_path().map(|p| book.save(&p)) {
+        tracing::warn!("vi_body [outfits]: not saved: {e}");
+    }
+}
+
+/// Script thread, every tick, with or without the menu: the typed names for the game's own lists, and the mask that
+/// belongs to an outfit.
+pub(super) fn tick_always(now: u64, in_wardrobe: bool) {
+    static MASK: Mutex<MaskKeeper> = Mutex::new(MaskKeeper { next: 0, since: None, tries: 0 });
+    let fresh = BOOK.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+    if fresh {
+        let Some(path) = book_path() else { return };
+        let book = OutfitBook::load(&path);
+        for (label, name) in book.all_names() {
+            set_typed_label(label, name);
+        }
+        for lead in [CharacterSlot::Lucia, CharacterSlot::Jason] {
+            underwear::set_own_looks(lead, book.of(lead).clone());
+        }
+        tracing::info!("vi_body [outfits]: {} names, {} and {} outfits known", book.names.len(), book.lucia.saved.len(), book.jason.saved.len());
+        *BOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(book);
+    }
+    let busy = in_wardrobe || active_shop_catalog() != 0 || super::race_menu::is_open() || clothes::is_naked_shown();
+    if let Ok(mut m) = MASK.try_lock() {
+        m.tick(busy, now);
+    }
+}
+
+/// Puts an outfit's own mask on when another one comes from the wheel.
+struct MaskKeeper {
+    next: u64,
+    /// The wrong mask and since when.
+    since: Option<(u32, u64)>,
+    tries: u8,
+}
+
+impl MaskKeeper {
+    fn tick(&mut self, busy: bool, now: u64) {
+        if busy {
+            self.since = None;
+            return;
+        }
+        if now < self.next || !state::is_enabled() {
+            return;
+        }
+        self.next = now + 250;
+        let Some(ped) = rva::local_player_ped() else { return };
+        let Some(lead) = rva::identify_ped(ped).filter(|s| matches!(s, CharacterSlot::Lucia | CharacterSlot::Jason)) else { return };
+        if with_book(|b| b.of(lead).saved.values().all(|s| s.mask.is_none())) {
+            return;
+        }
+        let worn = clothes::worn_pieces(ped);
+        let Some(steps) = with_book(|b| mask_steps(b.of(lead), &worn)) else {
+            (self.since, self.tries) = (None, 0);
+            return;
+        };
+        let wrong = steps[0].item;
+        let (item, since) = *self.since.get_or_insert((wrong, now));
+        if item != wrong {
+            self.since = Some((wrong, now));
+        } else if now.saturating_sub(since) >= 500 {
+            // Half a second of rest first, then again after two, and after four tries it is the game's say for a while.
+            self.tries += 1;
+            self.next = now + if self.tries % 4 == 0 { 10_000 } else { 2_000 };
+            let sent = clothes::apply_pieces_locked(ped, &steps);
+            tracing::info!("vi_body [outfits]: mask {wrong:08x} becomes {:08x}, {sent:?}", steps[1].item);
+        }
+    }
+}
+
+/// The change from the mask worn now to the one of this outfit, if there is one and it is not on.
+fn mask_steps(lead: &outfits::LeadOutfits, worn: &[clothes::WornPiece]) -> Option<[Step; 2]> {
+    let on = worn.iter().find(|p| p.item != 0 && clothes::is_mask_slot(p.slot))?;
+    if worn.iter().any(|p| p.item == OWN_HOOD) {
+        return None;
+    }
+    let loose: HashSet<u32> = worn.iter().filter(|p| is_loose(p.item, p.slot)).map(|p| p.item).collect();
+    let is_loose = |i: u32| loose.contains(&i) || item_def_slot_pub(i).is_some_and(|s| is_loose(i, s));
+    let mask = lead.mask_for(&data::look_of(worn), is_loose)?;
+    (mask.item != on.item).then_some([
+        Step { item: on.item, variant: on.variant, add: false },
+        Step { item: mask.item, variant: clothes::swatch(mask.variant), add: true },
+    ])
+}
+
+/// What does not tell two outfits apart: masks, and what the game puts below clothes by itself.
+fn is_loose(item: u32, slot: u32) -> bool {
+    clothes::is_mask_slot(slot) || underwear::is_base_layer(item, slot)
+}
+
+fn is_games_own(item: u32) -> bool {
+    item_def_slot_pub(item).is_some_and(|s| underwear::is_base_layer(item, s))
+}
+
+/// Whether someone who has `worn` on is dressed as wanted. Underwear that the game adds does not count.
+fn is_dressed(worn: &Look, want: &Look, games_own: &impl Fn(u32) -> bool) -> bool {
+    want.missing_in(worn).is_empty() && worn.0.iter().all(|p| want.has(p.item) || games_own(p.item))
+}
+
+/// `stays`: what may be worn beside the wanted look.
+fn dress_steps(worn: &Look, want: &Look, stays: &impl Fn(u32) -> bool) -> Vec<Step> {
+    let off = worn.0.iter().filter(|p| !want.has(p.item) && !stays(p.item)).map(|p| Step { item: p.item, variant: p.variant, add: false });
+    let on = want.missing_in(worn).into_iter().map(|p| Step { item: p.item, variant: clothes::swatch(p.variant), add: true });
+    off.chain(on).collect()
+}
+
+/// One ped on its way to the wanted look.
+#[derive(Default)]
+struct Dresser {
+    ped: usize,
+    sent: u64,
+    tries: u8,
+    /// The same for underwear that has to go although the rest is right.
+    bare_tries: u8,
+    dressed: bool,
+    given_up: bool,
+}
+
+impl Dresser {
+    fn start_over(&mut self) {
+        (self.tries, self.bare_tries, self.dressed, self.given_up) = (0, 0, false, false);
+    }
+
+    /// `Some` with what is on, once the game has shown that it will not be as wanted.
+    /// `goes`: underwear that has to go when it is not wanted. The game may insist on it, which is no failure.
+    fn tick(&mut self, ped: usize, want: &Look, goes: &impl Fn(u32) -> bool, now: u64) -> Option<Look> {
+        if self.ped != ped {
+            *self = Self { ped, ..Default::default() };
+        }
+        let worn = clothes::worn_pieces(ped);
+        if worn.is_empty() {
+            return None;
+        }
+        let worn = data::look_of(&worn);
+        let stays = |i: u32| is_games_own(i) && !goes(i);
+        if is_dressed(&worn, want, &is_games_own) {
+            self.tries = 0;
+            let steps = dress_steps(&worn, want, &stays);
+            self.dressed = steps.is_empty() || self.bare_tries >= BARE_TRIES;
+            let wait = if self.bare_tries == 0 { SOON_MS } else { AGAIN_MS };
+            if !self.dressed && now.saturating_sub(self.sent) >= wait {
+                (self.sent, self.bare_tries) = (now, self.bare_tries + 1);
+                let sent = clothes::apply_pieces_locked(ped, &steps);
+                let list: Vec<_> = steps.iter().map(|s| format!("{:08x}", s.item)).collect();
+                tracing::info!("vi_body [outfits]: underwear off ped={ped:#x} [{}] {sent:?}", list.join(", "));
+            }
+            return None;
+        }
+        self.dressed = false;
+        let wait = if self.tries == 0 { SOON_MS } else { AGAIN_MS };
+        if self.given_up || now.saturating_sub(self.sent) < wait {
+            return None;
+        }
+        if self.tries >= TRIES {
+            self.given_up = true;
+            return Some(worn);
+        }
+        let steps = dress_steps(&worn, want, &stays);
+        let sent = clothes::apply_pieces_locked(ped, &steps);
+        (self.sent, self.tries) = (now, self.tries + 1);
+        if self.tries > 1 || sent.is_err() {
+            let list: Vec<_> = steps.iter().map(|s| format!("{}{:08x}", if s.add { '+' } else { '-' }, s.item)).collect();
+            tracing::info!("vi_body [outfits]: try {} on ped={ped:#x} [{}] {sent:?}", self.tries, list.join(", "));
+        }
+        None
+    }
+}
+
+/// Something for `outfit_menu.luau` to do with the game's save.
+#[derive(Clone, Debug, PartialEq)]
+enum Job {
+    /// What the player wears goes into the slot, under this name.
+    Save { slot: u32, label: u32, number: u32 },
+    Name { slot: u32, label: u32, number: u32 },
+    Clear { slot: u32 },
+    /// This saved outfit is the one that is worn.
+    Active { slot: u32 },
+    /// What the player wears is no saved outfit.
+    Current,
+}
+
+impl Job {
+    fn line(&self) -> String {
+        match self {
+            Self::Save { slot, label, number } => format!("save {slot:08x} {label:08x} {number}"),
+            Self::Name { slot, label, number } => format!("name {slot:08x} {label:08x} {number}"),
+            Self::Clear { slot } => format!("clear {slot:08x}"),
+            Self::Active { slot } => format!("active {slot:08x}"),
+            Self::Current => "current".to_owned(),
+        }
+    }
+}
+
+/// How the menu is left.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Leaving {
+    /// The game's page closes with it.
+    WithPage,
+    /// The player goes on in the game's page.
+    ToPage,
+    /// The page is gone already.
+    PageGone,
+}
+
+pub(super) struct Menu {
+    lead: CharacterSlot,
+    ped: usize,
+    handle: u32,
+    tab: usize,
+    search: String,
+    list: Catalogue,
+    names: Option<Names>,
+    /// What the lead can choose from, by category, in the wardrobe's order. The last one is what no category has.
+    stock: Vec<Vec<u32>>,
+    owned: HashSet<u32>,
+    /// What the search found last, and for which words. Every piece there is takes a while to go through.
+    hits: RefCell<Option<(String, Vec<(usize, u32)>)>>,
+    /// How many names of the stock have been looked up ahead of a search.
+    named: usize,
+    titles: RefCell<HashMap<u32, String>>,
+    saved: Vec<Saved>,
+    saved_at: u64,
+    start: Look,
+    want: Look,
+    /// Everything worn since the menu opened, so that it can go on again.
+    seen: Vec<Piece>,
+    /// Hide Underwear.
+    hidden: bool,
+    /// Underwear in the look that the game put there. It is no part of an outfit, and goes when underwear is hidden.
+    games: HashSet<u32>,
+    /// What of it went last, to put back.
+    under: Vec<Piece>,
+    undo: Vec<(String, Look)>,
+    redo: Vec<(String, Look)>,
+    changed_at: u64,
+    stand_in: Dresser,
+    player: Dresser,
+    /// The saved outfit that the look was taken from or saved to.
+    from: Option<u32>,
+    save: Option<(Job, u64)>,
+    job: Option<(u32, Job, u64)>,
+    trunk: Option<Run>,
+    in_trunk: HashMap<u32, bool>,
+    leaving: Option<(Leaving, u64)>,
+    told_game: bool,
+    /// The game's page is no longer below the menu, or is the player's again.
+    page_left: bool,
+    finished: bool,
+    silent: u32,
+}
+
+/// The number of the last job; a later menu goes on from it.
+static JOBS: AtomicU32 = AtomicU32::new(0);
+/// The player went on in the game's page. It is not covered again before it has closed.
+static LEFT_TO_GAME: AtomicBool = AtomicBool::new(false);
+
+/// The wardrobe's page has been up for a moment and shows clothes, so the menu can go over it.
+pub(super) fn can_open(now: u64, in_wardrobe: bool) -> bool {
+    if !in_wardrobe {
+        LEFT_TO_GAME.store(false, Ordering::Release);
+        return false;
+    }
+    let ready = SESSION.try_lock().is_ok_and(|s| {
+        !s.on_body_tab && s.wardrobe_opened_ms != 0 && (400..60_000).contains(&now.saturating_sub(s.wardrobe_opened_ms))
+    });
+    ready
+        && !LEFT_TO_GAME.load(Ordering::Acquire)
+        && is_wardrobe_catalog(LAST_CATALOG.load(Ordering::Acquire))
+        && trunk::can_send()
+        && resolve_live_shop_root(0).is_some_and(|(_, r, _)| is_valid_ptr(r))
+}
+
+const FIXED_TABS: [&str; 2] = ["Outfits", "Wearing"];
+
+/// The categories that hold pieces for different places: a ring does not take the place of a necklace.
+fn is_mixed(list: &Catalogue, category: usize) -> bool {
+    list.tabs.get(list.categories[category].tab).is_some_and(|t| t.0 == NODE_ACCESSORIES)
+}
+
+/// Whether two pieces are of the same kind, so that one goes when the other comes.
+fn same_kind(list: &Catalogue, a: u32, b: u32) -> bool {
+    match (list.category_of(a), list.category_of(b)) {
+        (Some(x), Some(y)) if x == y => !is_mixed(list, x) || item_def_slot_pub(a) == item_def_slot_pub(b),
+        (Some(_), Some(_)) => false,
+        // Clothes that no wardrobe lists, an add-on suit for one, are told apart by their place on the body.
+        _ => item_def_slot_pub(a).is_some_and(|s| item_def_slot_pub(b) == Some(s)),
+    }
+}
+
+impl Menu {
+    pub(super) fn open(in_wardrobe: bool, now: u64) -> Result<Self, &'static str> {
+        if !in_wardrobe {
+            return Err("Open the wardrobe first.");
+        }
+        if !state::is_enabled() {
+            return Err("VI Body is switched off in the mod settings.");
+        }
+        let ped = rva::local_player_ped().filter(|&p| !rva::is_ped_dead_or_dying(p));
+        let lead = ped.and_then(rva::identify_ped).filter(|s| matches!(s, CharacterSlot::Lucia | CharacterSlot::Jason));
+        let (Some(ped), Some(lead)) = (ped, lead) else {
+            return Err("Only for Lucia and Jason, once the game has loaded.");
+        };
+        let handle = crate::obody_target::target_local_player().map_or(0, |t| t.handle);
+        let worn = clothes::worn_pieces(ped);
+        if worn.is_empty() {
+            return Err("What is worn could not be read. Try again.");
+        }
+        let list = Catalogue::read(lead.is_male()).unwrap_or_default();
+        let owned = data::owned();
+        let saved = data::saved(lead).unwrap_or_default();
+        tracing::info!(
+            "vi_body [outfits]: opened for {}, {} clothes in {} categories, {:?} owned items, {} slots, stand-in {:?}",
+            lead.display_name(),
+            list.order.len(),
+            list.categories.len(),
+            owned.as_ref().map(HashSet::len),
+            saved.len(),
+            clothes::wardrobe_preview_ped(),
+        );
+        trunk::cover(true);
+        let look = data::look_of(&worn);
+        let menu = Self::new(lead, ped, handle, list, Names::open(), owned, saved, look, now);
+        // To see from a log whether the names are found.
+        let some: Vec<_> = menu.stock.iter().flatten().step_by(97).take(12).map(|&i| format!("{i:08x} {}", menu.title(i))).collect();
+        tracing::info!("vi_body [outfits]: {} to choose from, like {}", menu.stock.iter().map(Vec::len).sum::<usize>(), some.join(" | "));
+        Ok(menu)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        lead: CharacterSlot,
+        ped: usize,
+        handle: u32,
+        list: Catalogue,
+        names: Option<Names>,
+        owned: Option<HashSet<u32>>,
+        saved: Vec<Saved>,
+        look: Look,
+        now: u64,
+    ) -> Self {
+        // Without the game's list the saved outfits still tell of some of it.
+        let owned = owned.unwrap_or_else(|| saved.iter().filter_map(|s| s.look.as_ref()).flat_map(Look::items).collect());
+        let (hidden, look_items) = (underwear::is_hidden(lead), look.items());
+        let mut menu = Self {
+            lead,
+            ped,
+            handle,
+            tab: 0,
+            search: String::new(),
+            list,
+            names,
+            stock: Vec::new(),
+            owned,
+            hits: RefCell::default(),
+            named: 0,
+            titles: RefCell::default(),
+            saved,
+            saved_at: now,
+            start: look.clone(),
+            seen: look.0.clone(),
+            want: look,
+            hidden,
+            games: if hidden { HashSet::new() } else { look_items.into_iter().filter(|&i| is_games_own(i)).collect() },
+            under: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            changed_at: now,
+            stand_in: Dresser::default(),
+            player: Dresser::default(),
+            from: None,
+            save: None,
+            job: None,
+            trunk: None,
+            in_trunk: HashMap::new(),
+            leaving: None,
+            told_game: false,
+            page_left: false,
+            finished: false,
+            silent: 0,
+        };
+        menu.fill_stock();
+        menu
+    }
+
+    /// What there is to choose from: what the lead owns and what was worn since the menu opened, or everything.
+    fn fill_stock(&mut self) {
+        let all = with_book(|b| b.show_all);
+        let mut have = self.owned.clone();
+        have.extend(self.start.items());
+        have.extend(self.seen.iter().map(|p| p.item));
+        have.extend(with_book(|b| b.of(self.lead).saved.values().filter_map(|s| s.mask.map(|m| m.item)).collect::<Vec<_>>()));
+        let mut stock = vec![Vec::new(); self.list.categories.len() + 1];
+        for &item in self.list.order.iter().filter(|i| all || have.contains(i)) {
+            if let Some(c) = self.list.category_of(item) {
+                stock[c].push(item);
+            }
+        }
+        let mut rest: Vec<_> =
+            have.into_iter().filter(|i| self.list.category_of(*i).is_none() && data::is_clothes_item(*i)).collect();
+        rest.sort_unstable();
+        *stock.last_mut().expect("one more than there are categories") = rest;
+        self.stock = stock;
+        self.hits.take();
+        self.named = 0;
+    }
+
+    pub(super) fn is_leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    fn who(&self) -> &'static str {
+        self.lead.display_name()
+    }
+
+    fn title(&self, item: u32) -> String {
+        if let Some(t) = self.titles.borrow().get(&item) {
+            return t.clone();
+        }
+        let found = self
+            .names
+            .as_ref()
+            .and_then(|n| n.name(item, &data::text))
+            .or_else(|| lookup_shop_meta_label(item))
+            .or_else(|| data::text(item));
+        let title = found.unwrap_or_else(|| {
+            let kind = self.list.category_of(item);
+            let place = kind.and_then(|c| self.stock[c].iter().position(|&i| i == item));
+            match (kind, place) {
+                (Some(c), Some(n)) => format!("{} {}", self.list.categories[c].name, n + 1),
+                _ => format!("Piece {:04X}", item >> 16),
+            }
+        });
+        self.titles.borrow_mut().insert(item, title.clone());
+        title
+    }
+
+    fn outfit(&self, slot: u32) -> Option<&Saved> {
+        self.saved.iter().find(|s| s.slot == slot)
+    }
+
+    fn outfit_title(&self, slot: u32) -> String {
+        if let Some((_, name)) = ROW_SLOTS.iter().find(|(s, _)| *s == slot) {
+            return (*name).to_owned();
+        }
+        self.outfit(slot).map_or_else(|| "Outfit".to_owned(), data::outfit_name)
+    }
+
+    /// Looks up a few names every tick, so that a search through everything does not make the game wait.
+    fn name_ahead(&mut self) {
+        let next: Vec<_> = self.stock.iter().flatten().copied().skip(self.named).take(NAMES_AHEAD).collect();
+        self.named += next.len();
+        for item in next {
+            let _ = self.title(item);
+        }
+    }
+
+    /// Changes the look so that it can be undone.
+    fn change(&mut self, name: String, now: u64, f: impl FnOnce(&mut Look)) {
+        let before = self.want.clone();
+        f(&mut self.want);
+        if self.want == before {
+            return;
+        }
+        if self.undo.len() >= MOST_UNDO {
+            self.undo.remove(0);
+        }
+        self.undo.push((name, before));
+        self.redo.clear();
+        self.changed(now);
+    }
+
+    fn changed(&mut self, now: u64) {
+        if self.hidden {
+            self.want.0.retain(|p| !self.games.contains(&p.item));
+        }
+        let mut is_new = false;
+        for p in &self.want.0 {
+            match self.seen.iter_mut().find(|s| s.item == p.item) {
+                Some(s) => *s = *p,
+                None => {
+                    self.seen.push(*p);
+                    is_new |= !self.stock.iter().any(|s| s.contains(&p.item));
+                }
+            }
+        }
+        // A saved outfit can hold what is not owned. While it is worn it has its place in the lists.
+        if is_new {
+            self.fill_stock();
+        }
+        self.changed_at = now;
+        self.stand_in.start_over();
+        self.player.start_over();
+        // Until it is saved or the menu closes: what is worn now is the player's own work.
+        let mut looks = with_book(|b| b.of(self.lead).clone());
+        looks.last = Some(self.own_part());
+        underwear::set_own_looks(self.lead, looks);
+    }
+
+    /// The look without the game's underwear.
+    fn own_part(&self) -> Look {
+        self.want.without(|i| self.games.contains(&i))
+    }
+
+    /// The switch was turned: the game's underwear leaves the look, or comes back to it.
+    fn hide_underwear(&mut self, hidden: bool, now: u64) {
+        self.hidden = hidden;
+        if hidden {
+            self.under = self.want.0.iter().filter(|p| self.games.contains(&p.item)).copied().collect();
+        } else {
+            let mut back = std::mem::take(&mut self.under);
+            if back.is_empty() {
+                back = underwear::taken_off(self.lead).iter().map(|p| Piece { item: p.item, variant: p.variant }).collect();
+            }
+            for p in back {
+                let slot = item_def_slot_pub(p.item);
+                if !self.want.0.iter().any(|w| w.item == p.item || (slot.is_some() && item_def_slot_pub(w.item) == slot)) {
+                    self.games.insert(p.item);
+                    self.want.0.insert(0, p);
+                }
+            }
+        }
+        self.changed(now);
+    }
+
+    /// Tells the game's underwear in a saved outfit from what the player put into it.
+    fn sort_underwear(&mut self, slot: u32, look: &Look) {
+        let own = with_book(|b| b.of(self.lead).of_slot(slot).map(|s| s.look.clone())).filter(|l| !l.0.is_empty());
+        let all = look.items();
+        for item in all.iter().copied().filter(|&i| is_games_own(i)) {
+            let is_games = match &own {
+                Some(l) => !l.has(item),
+                None => !self.hidden || underwear::is_known_forced(self.lead, item, &all),
+            };
+            if is_games {
+                self.games.insert(item);
+            } else {
+                self.games.remove(&item);
+            }
+        }
+    }
+
+    fn put_on(&mut self, item: u32, now: u64) {
+        let known = self.seen.iter().find(|p| p.item == item).map(|p| p.variant);
+        let variant = known.or_else(|| resolve_valid_variant_pub(item, 0)).unwrap_or(clothes::BASE_VARIANT);
+        let keep_both = with_book(|b| b.same_kind);
+        let gone: HashSet<u32> = self.want.0.iter().map(|p| p.item).filter(|&i| !keep_both && same_kind(&self.list, i, item)).collect();
+        let name = self.title(item);
+        self.games.remove(&item);
+        self.change(name, now, |w| w.put_on(Piece { item, variant }, |i| gone.contains(&i)));
+    }
+
+    /// The pieces of a category that are worn, the last one put on first.
+    fn worn_of(&self, category: usize) -> Vec<u32> {
+        let of = |i: u32| self.list.category_of(i).unwrap_or(self.list.categories.len());
+        self.want.0.iter().rev().map(|p| p.item).filter(|&i| of(i) == category).collect()
+    }
+
+    fn pick(&mut self, category: usize, to: usize, now: u64) -> Option<()> {
+        if to == 0 {
+            let gone = self.worn_of(category);
+            let name = self.category_name(category);
+            self.change(name, now, |w| gone.iter().for_each(|&i| w.take_off(i)));
+            return Some(());
+        }
+        let item = *self.stock.get(category)?.get(to - 1)?;
+        self.put_on(item, now);
+        Some(())
+    }
+
+    fn category_name(&self, category: usize) -> String {
+        self.list.categories.get(category).map_or_else(|| "Other Clothes".to_owned(), |c| c.name.clone())
+    }
+
+    fn tabs(&self) -> Vec<String> {
+        let mut all: Vec<_> = FIXED_TABS.iter().map(|t| (*t).to_owned()).collect();
+        all.extend(self.list.tabs.iter().map(|t| t.1.clone()));
+        if self.stock.last().is_some_and(|s| !s.is_empty()) {
+            all.push("Other".to_owned());
+        }
+        all
+    }
+
+    /// The masks to choose from for an outfit.
+    fn masks(&self) -> Vec<u32> {
+        self.stock.iter().flatten().copied().filter(|&i| self.list.is_mask(i)).collect()
+    }
+
+    /// Runs one command. The answer is a line for the player.
+    pub(super) fn run(&mut self, verb: &str, a: &str, b: &str, list: &mut Option<String>, now: u64) -> Option<String> {
+        match verb {
+            "active" => {
+                let slot = u32::from_str_radix(a, 16).ok()?;
+                let is_it = self.outfit(slot).and_then(|s| s.look.as_ref()).is_some_and(|l| is_dressed(l, &self.start, &is_games_own));
+                if self.from.is_none() && is_it {
+                    self.from = Some(slot);
+                }
+                return None;
+            }
+            "done" => return self.job_done(a, b, now),
+            _ if self.is_leaving() => return None,
+            _ => {}
+        }
+        let row = Row::from_id(a);
+        match (verb, row) {
+            ("tab", _) => {
+                self.tab = a.parse::<usize>().unwrap_or(0).min(self.tabs().len() - 1);
+                self.search.clear();
+            }
+            ("find", _) => self.search = a.trim().to_lowercase(),
+            ("undo", _) => {
+                let (name, look) = self.undo.pop()?;
+                self.redo.push((name.clone(), std::mem::replace(&mut self.want, look)));
+                self.changed(now);
+                return Some(format!("Undone: {name}"));
+            }
+            ("redo", _) => {
+                let (name, look) = self.redo.pop()?;
+                self.undo.push((name.clone(), std::mem::replace(&mut self.want, look)));
+                self.changed(now);
+                return Some(format!("Done again: {name}"));
+            }
+            ("list", Some(row)) => *list = Some(self.write_list(row)),
+            ("pick", Some(Row::Category(c))) => self.pick(c, b.parse().ok()?, now)?,
+            ("pick", Some(Row::Mask(slot))) => return self.choose_mask(slot, b.parse().ok()?),
+            ("step", Some(Row::Category(c))) => {
+                let n = self.stock.get(c)?.len() + 1;
+                let at = self.worn_of(c).first().and_then(|w| self.stock[c].iter().position(|i| i == w)).map_or(0, |i| i + 1);
+                let to = if b.starts_with('-') { at + n - 1 } else { at + 1 } % n;
+                self.pick(c, to, now)?;
+            }
+            ("reset", Some(Row::Category(c))) => self.pick(c, 0, now)?,
+            ("step" | "act", Some(Row::Wear(item))) => {
+                if self.want.has(item) {
+                    self.change(self.title(item), now, |w| w.take_off(item));
+                } else {
+                    self.put_on(item, now);
+                }
+            }
+            ("reset", Some(Row::Wear(item))) => self.change(self.title(item), now, |w| w.take_off(item)),
+            ("step", Some(Row::Style(item))) => {
+                let styles = item_def_variants(item);
+                let is = self.want.0.iter().find(|p| p.item == item)?.variant;
+                let at = styles.iter().position(|v| clothes::swatch(*v) == clothes::swatch(is)).unwrap_or(0);
+                let to = (at + if b.starts_with('-') { styles.len() - 1 } else { 1 }) % styles.len().max(1);
+                let variant = *styles.get(to)?;
+                self.change(format!("Style of {}", self.title(item)), now, |w| w.put_on(Piece { item, variant }, |_| false));
+            }
+            ("step", Some(Row::Act(Act::SameKind))) => {
+                with_book(|b| b.same_kind = !b.same_kind);
+                keep_book();
+            }
+            ("step", Some(Row::Act(Act::ShowAll))) => {
+                let all = with_book(|b| {
+                    b.show_all = !b.show_all;
+                    b.show_all
+                });
+                keep_book();
+                // A piece without a name is called by its place in the list.
+                self.titles.take();
+                self.fill_stock();
+                self.tab = self.tab.min(self.tabs().len() - 1);
+                tracing::info!("vi_body [outfits]: all clothing {all}, {} to choose from", self.stock.iter().map(Vec::len).sum::<usize>());
+            }
+            ("step", Some(Row::Act(Act::HideUnderwear))) => {
+                underwear::toggle(self.lead);
+                self.hide_underwear(!self.hidden, now);
+            }
+            ("act", Some(Row::Act(act))) => return self.act(act, b.trim(), now),
+            ("act", Some(Row::Outfit(slot))) => return self.act_on(slot, b.trim(), now),
+            _ => {}
+        }
+        None
+    }
+
+    fn act(&mut self, act: Act, name: &str, now: u64) -> Option<String> {
+        match act {
+            Act::New => {
+                if self.is_busy() {
+                    return Some("One moment, the last one is not done yet.".to_owned());
+                }
+                let free = data::outfit_rows(&self.saved).into_iter().find(|s| s.look.is_none()).map(|s| s.slot);
+                let Some(slot) = free else {
+                    return Some("Every slot is full. Save over an outfit, or delete one.".to_owned());
+                };
+                let label = self.label_for(name)?;
+                let number = self.free_number(label, slot);
+                self.save = Some((Job::Save { slot, label, number }, now));
+                None
+            }
+            Act::Bare => {
+                self.change("Take Everything Off".to_owned(), now, |w| w.0.clear());
+                None
+            }
+            Act::Back => {
+                let start = self.start.clone();
+                self.change("Back to How It Was".to_owned(), now, |w| *w = start);
+                None
+            }
+            Act::Game => {
+                self.leave(Leaving::ToPage, now);
+                None
+            }
+            Act::SameKind | Act::ShowAll | Act::HideUnderwear => None,
+        }
+    }
+
+    /// The label of a name. Without one it is the game's own "Outfit" with a number.
+    fn label_for(&self, name: &str) -> Option<u32> {
+        if outfits::tidy_name(name).is_empty() {
+            return Some(OUTFIT_LABEL);
+        }
+        let label = with_book(|b| b.label_for(name)).unwrap_or(OUTFIT_LABEL);
+        if let Some(text) = with_book(|b| b.name_of(label).map(str::to_owned)) {
+            set_typed_label(label, &text);
+        }
+        keep_book();
+        Some(label)
+    }
+
+    fn free_number(&self, label: u32, slot: u32) -> u32 {
+        let taken: Vec<_> =
+            self.saved.iter().filter(|s| s.slot != slot && s.look.is_some()).map(|s| (s.label, s.number)).collect();
+        outfits::free_number(&taken, label)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.save.is_some() || self.job.is_some() || self.trunk.is_some()
+    }
+
+    fn act_on(&mut self, slot: u32, what: &str, now: u64) -> Option<String> {
+        let one = self.outfit(slot)?.clone();
+        let is_row = ROW_SLOTS.iter().any(|(s, _)| *s == slot);
+        let title = self.outfit_title(slot);
+        if what == "wear" {
+            let look = one.look?;
+            self.sort_underwear(slot, &look);
+            self.change(title, now, |w| *w = look);
+            self.from = Some(slot);
+            return None;
+        }
+        if self.is_busy() {
+            return Some("One moment, the last one is not done yet.".to_owned());
+        }
+        if what == "save" {
+            self.save = Some((Job::Save { slot, label: one.label, number: one.number }, now));
+        } else if is_row {
+            return None;
+        } else if let Some(name) = what.strip_prefix("name:") {
+            let label = self.label_for(name)?;
+            let number = self.free_number(label, slot);
+            self.start_job(Job::Name { slot, label, number }, now);
+        } else if what == "delete" {
+            self.start_job(Job::Clear { slot }, now);
+        } else if what == "trunk" {
+            let rows: Vec<_> = data::outfit_rows(&self.saved).into_iter().filter(|s| s.look.is_some()).collect();
+            let row = rows.iter().position(|s| s.slot == slot)?;
+            let item = SAVED_SLOTS.iter().find(|(s, _)| *s == slot).map(|(_, i)| *i);
+            self.trunk = Some(Run::new(slot, one.look?, row, item, now));
+        }
+        None
+    }
+
+    fn choose_mask(&mut self, slot: u32, to: usize) -> Option<String> {
+        let look = self.outfit(slot)?.look.clone()?;
+        let mask = if to == 0 { None } else { Some(*self.masks().get(to - 1)?) };
+        let title = self.outfit_title(slot);
+        let lead = self.lead;
+        let all = look.items();
+        let look = look.without(|i| is_games_own(i) && underwear::is_known_forced(lead, i, &all));
+        with_book(|b| {
+            let s = b.of_mut(lead).of_slot_mut(slot);
+            if s.look.0.is_empty() || !is_dressed(&look, &s.look, &is_games_own) {
+                s.look = look;
+            }
+            s.mask = mask.map(|item| Piece { item, variant: resolve_valid_variant_pub(item, 0).unwrap_or(0) });
+        });
+        keep_book();
+        Some(match mask {
+            Some(m) => format!("{title} goes with {}. Put any mask on, and it is this one.", self.title(m)),
+            None => format!("{title} goes with whichever mask you put on."),
+        })
+    }
+
+    fn start_job(&mut self, job: Job, now: u64) {
+        let id = JOBS.fetch_add(1, Ordering::AcqRel) + 1;
+        tracing::info!("vi_body [outfits]: job {id}: {}", job.line());
+        self.job = Some((id, job, now));
+    }
+
+    /// The script's answer: `<id>` and `1` or `0 why`.
+    fn job_done(&mut self, id: &str, answer: &str, now: u64) -> Option<String> {
+        let (_, job, _) = self.job.take_if(|(n, ..)| id.parse() == Ok(*n))?;
+        tracing::info!("vi_body [outfits]: {} answered {answer}", job.line());
+        self.saved_at = 0;
+        let lead = self.lead;
+        if !answer.starts_with('1') {
+            let why = answer.trim_start_matches('0').trim();
+            return (!self.is_leaving()).then(|| format!("That did not work: {}", if why.is_empty() { "the game refused" } else { why }));
+        }
+        match job {
+            Job::Save { slot, label, number } => {
+                let (look, own) = (self.want.clone(), self.own_part());
+                with_book(|b| b.of_mut(lead).of_slot_mut(slot).look = own);
+                keep_book();
+                self.from = Some(slot);
+                self.told_game = true;
+                self.start = look.clone();
+                if let Some(s) = self.saved.iter_mut().find(|s| s.slot == slot) {
+                    (s.label, s.number, s.look) = (label, number, Some(look));
+                }
+                Some(format!("Saved: {}.", self.outfit_title(slot)))
+            }
+            Job::Name { slot, label, number } => {
+                if let Some(s) = self.saved.iter_mut().find(|s| s.slot == slot) {
+                    (s.label, s.number) = (label, number);
+                }
+                Some(format!("It is {} now.", self.outfit_title(slot)))
+            }
+            Job::Clear { slot } => {
+                let title = self.outfit_title(slot);
+                with_book(|b| b.of_mut(lead).forget(slot));
+                keep_book();
+                if let Some(s) = self.saved.iter_mut().find(|s| s.slot == slot) {
+                    s.look = None;
+                }
+                self.in_trunk.remove(&slot);
+                self.from = self.from.filter(|f| *f != slot);
+                Some(format!("Deleted: {title}."))
+            }
+            Job::Active { .. } | Job::Current => {
+                let _ = now;
+                self.told_game = true;
+                None
+            }
+        }
+    }
+
+    fn leave(&mut self, how: Leaving, now: u64) {
+        if self.leaving.is_none() {
+            tracing::info!("vi_body [outfits]: leaving {how:?}, wearing {:08x?}", self.want.items());
+            self.leaving = Some((how, now));
+            if how == Leaving::ToPage {
+                LEFT_TO_GAME.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// The player closes the menu. `discard`: with what was worn before.
+    pub(super) fn close(&mut self, discard: bool, now: u64) {
+        if discard && !self.is_leaving() {
+            self.save = None;
+            self.want = self.start.clone();
+            self.changed(now);
+        }
+        self.leave(Leaving::WithPage, now);
+    }
+
+    /// Every tick. The answer is something to tell the player.
+    pub(super) fn tick(&mut self, in_wardrobe: bool, heard: bool, now: u64) -> Option<String> {
+        self.silent = if heard { 0 } else { self.silent + 1 };
+        if !self.page_left {
+            trunk::cover(true);
+        }
+        let gone = rva::local_player_ped() != Some(self.ped) || !rva::is_ped_handle_live(self.ped, self.handle);
+        if gone || rva::is_ped_dead_or_dying(self.ped) {
+            tracing::info!("vi_body [outfits]: closed, the character changed or is down");
+            self.finish();
+            return None;
+        }
+        if self.leaving.is_none() {
+            if !in_wardrobe {
+                self.leave(Leaving::PageGone, now);
+            } else if self.silent > SILENT_TICKS {
+                self.leave(Leaving::ToPage, now);
+            }
+        }
+        if now.saturating_sub(self.saved_at) >= SAVED_MS && self.job.is_none() {
+            self.saved_at = now;
+            if let Some(s) = data::saved(self.lead) {
+                self.saved = s;
+            }
+        }
+        self.name_ahead();
+        let mut said = self.tick_trunk(now);
+        said = self.tick_dress(now).or(said);
+        said = self.tick_save(now).or(said);
+        self.tick_leave(in_wardrobe, now);
+        said
+    }
+
+    fn tick_trunk(&mut self, now: u64) -> Option<String> {
+        let mut run = self.trunk.take()?;
+        let stand_in = clothes::wardrobe_preview_ped();
+        let page = trunk::Live(|look: &Look| {
+            stand_in.is_some_and(|p| is_dressed(&data::look_of(&clothes::worn_pieces(p)), look, &is_games_own))
+        });
+        let Some(end) = run.tick(&page, now) else {
+            self.trunk = Some(run);
+            return None;
+        };
+        tracing::info!("vi_body [trunk]: {:08x} ended: {end:?}", run.slot);
+        self.stand_in.start_over();
+        let title = self.outfit_title(run.slot);
+        Some(match end {
+            End::Done(Some(is_in)) => {
+                self.in_trunk.insert(run.slot, is_in);
+                if is_in { format!("{title} is in the trunk.") } else { format!("{title} is no longer in the trunk.") }
+            }
+            End::Done(None) => {
+                format!("The trunk button was pressed for {title}. The game did not say whether it went in or out.")
+            }
+            End::Failed(why) => format!("Nothing changed in the trunk: {why}."),
+        })
+    }
+
+    fn tick_dress(&mut self, now: u64) -> Option<String> {
+        let mut refused = None;
+        let (hidden, seen) = (self.hidden, &self.seen);
+        let goes = |i: u32| hidden || seen.iter().any(|p| p.item == i);
+        // The page dresses its stand-in itself while the trunk is filled.
+        let stand_in = clothes::wardrobe_preview_ped();
+        if let Some(ped) = stand_in.filter(|_| self.trunk.is_none()) {
+            refused = self.stand_in.tick(ped, &self.want, &goes, now);
+        }
+        let hurry = self.save.is_some() || self.is_leaving();
+        if hurry || now.saturating_sub(self.changed_at) >= REST_MS {
+            let worn = self.player.tick(self.ped, &self.want, &goes, now);
+            if stand_in.is_none() || self.is_leaving() {
+                refused = refused.or(worn);
+            }
+        }
+        self.accept(&refused?, now)
+    }
+
+    /// Takes the game's word for what goes together.
+    fn accept(&mut self, worn: &Look, now: u64) -> Option<String> {
+        let lost = self.want.missing_in(worn);
+        let kept: Vec<_> = worn.0.iter().filter(|p| !self.want.has(p.item) && !is_games_own(p.item)).copied().collect();
+        let names = |list: &[Piece]| list.iter().map(|p| self.title(p.item)).collect::<Vec<_>>().join(", ");
+        let mut said = Vec::new();
+        let wrong_style: Vec<_> = lost.iter().filter(|p| worn.has(p.item)).copied().collect();
+        let off: Vec<_> = lost.iter().filter(|p| !worn.has(p.item)).copied().collect();
+        if !off.is_empty() {
+            said.push(format!("The game does not put {} on with the rest.", names(&off)));
+        }
+        if !wrong_style.is_empty() {
+            said.push(format!("This style of {} does not show.", names(&wrong_style)));
+        }
+        if !kept.is_empty() {
+            said.push(format!("The game keeps {} on.", names(&kept)));
+        }
+        tracing::warn!("vi_body [outfits]: the game wears {:08x?} for {:08x?}", worn.items(), self.want.items());
+        for p in &lost {
+            match worn.0.iter().find(|w| w.item == p.item) {
+                Some(w) => self.want.put_on(*w, |_| false),
+                None => self.want.take_off(p.item),
+            }
+        }
+        self.want.0.extend(kept);
+        self.changed(now);
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    fn tick_save(&mut self, now: u64) -> Option<String> {
+        if let Some((_, _, since)) = self.job
+            && now.saturating_sub(since) > JOB_MS
+        {
+            self.job = None;
+            return (!self.is_leaving()).then(|| "The game was not asked: is outfit_menu.luau in the scripts folder?".to_owned());
+        }
+        let (_, since) = self.save.as_ref()?;
+        if self.player.dressed {
+            let (job, _) = self.save.take()?;
+            self.start_job(job, now);
+        } else if now.saturating_sub(*since) > SAVE_MS {
+            self.save = None;
+            return Some("Not saved: the game did not put everything on.".to_owned());
+        }
+        None
+    }
+
+    fn tick_leave(&mut self, in_wardrobe: bool, now: u64) {
+        let Some((how, since)) = self.leaving else { return };
+        let late = now.saturating_sub(since) > CLOSE_MS + SAVE_MS;
+        if !late && (self.trunk.is_some() || self.save.is_some() || self.job.is_some()) {
+            return;
+        }
+        if how == Leaving::WithPage && in_wardrobe {
+            trunk::close_page(now);
+        }
+        self.page_left = true;
+        trunk::cover(false);
+        if !late && !self.player.dressed && !self.player.given_up {
+            return;
+        }
+        let is_changed = !self.want.is_same(&self.start);
+        if is_changed && !late && !self.told_game {
+            self.told_game = true;
+            let (lead, look) = (self.lead, self.own_part());
+            let off: Vec<_> = self.seen.iter().map(|p| p.item).filter(|i| !self.want.has(*i) && !self.games.contains(i)).collect();
+            underwear::give_up(lead, &off);
+            with_book(|b| b.of_mut(lead).last = Some(look));
+            keep_book();
+            let is_it = |s: &&Saved| s.look.as_ref().is_some_and(|l| is_dressed(l, &self.want, &is_games_own));
+            let from = self.from.and_then(|f| self.outfit(f)).filter(is_it);
+            let slot = from.or_else(|| data::outfit_rows(&self.saved).into_iter().find(is_it)).map(|s| s.slot);
+            self.start_job(slot.map_or(Job::Current, |slot| Job::Active { slot }), now);
+            return;
+        }
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        trunk::cover(false);
+        self.finished = true;
+        // Only what went into the book stays the player's own look.
+        underwear::set_own_looks(self.lead, with_book(|b| b.of(self.lead).clone()));
+    }
+
+    fn write_list(&self, row: Row) -> String {
+        let mut out = String::new();
+        let mut put = |at: usize, key: String, kinds: &[String], first: &str, items: &[u32], kind: &dyn Fn(u32) -> u16| {
+            let _ = writeln!(out, "{}\t{at}\t{key}\t{}", row.id(), kinds.iter().map(|k| clean(k).replace('|', " ")).collect::<Vec<_>>().join("|"));
+            let _ = writeln!(out, "0\t{first}");
+            for (n, &item) in items.iter().enumerate() {
+                let _ = writeln!(out, "{}\t{}\t{}\t{item:08x}", n + 1, clean(&self.title(item)), kind(item));
+            }
+        };
+        match row {
+            Row::Category(c) => {
+                let Some(items) = self.stock.get(c) else { return String::new() };
+                let at = self.worn_of(c).first().and_then(|w| items.iter().position(|i| i == w)).map_or(0, |i| i + 1);
+                let of = self.list.categories.get(c);
+                let kinds = of.map_or(&[][..], |c| &c.kinds);
+                let key = format!("{}.Clothes{:08X}", self.who(), of.map_or(0, |c| c.node));
+                put(at, key, kinds, "Nothing", items, &|i| self.list.place.get(&i).map_or(0, |p| p.1));
+            }
+            Row::Mask(slot) => {
+                let masks = self.masks();
+                let is = with_book(|b| b.of(self.lead).of_slot(slot).and_then(|s| s.mask));
+                let at = is.and_then(|m| masks.iter().position(|i| *i == m.item)).map_or(0, |i| i + 1);
+                put(at, format!("{}.Clothes{:08X}", self.who(), CAT_MASKS), &[], "Whichever I Put On", &masks, &|_| 0);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The lines of the state after `open` and `notice`.
+    pub(super) fn write_state(&self, out: &mut String) {
+        let mut put = |key: &str, value: &str| {
+            let _ = writeln!(out, "{key}\t{}", clean(value));
+        };
+        put("mode", "outfit");
+        if let Some((id, job, _)) = &self.job {
+            put("job", &format!("{id} {}", job.line()));
+        }
+        if self.is_leaving() {
+            return;
+        }
+        put("lead", self.who());
+        put("undo", self.undo.last().map_or("", |(n, _)| n));
+        put("redo", self.redo.last().map_or("", |(n, _)| n));
+        put("tabs", &self.tabs().iter().map(|t| t.replace('|', " ")).collect::<Vec<_>>().join("|"));
+        put("tab", &self.tab.to_string());
+        put("find", &self.search);
+        put("changed", if self.want.is_same(&self.start) { "0" } else { "1" });
+        let busy = if self.trunk.is_some() {
+            "Asking the wardrobe about the trunk"
+        } else if self.save.is_some() || self.job.is_some() {
+            "Saving"
+        } else {
+            ""
+        };
+        put("busy", busy);
+        for r in self.rows() {
+            let _ = writeln!(
+                out,
+                "r\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                r.row.id(),
+                r.tab,
+                clean(&r.heading),
+                clean(&r.name),
+                clean(&r.value),
+                r.kind,
+                r.flags
+            );
+        }
+    }
+
+    fn rows(&self) -> Vec<Line> {
+        let mut out = Vec::new();
+        if !self.search.is_empty() {
+            self.found(&mut out);
+            return out;
+        }
+        match self.tab {
+            0 => self.outfit_rows(&mut out),
+            1 => self.worn_rows(&mut out),
+            t => {
+                let categories = self.list.categories.iter().enumerate().filter(|(_, c)| c.tab + FIXED_TABS.len() == t);
+                let mut all: Vec<_> = categories.map(|(i, _)| i).collect();
+                if t == self.list.tabs.len() + FIXED_TABS.len() {
+                    all.push(self.list.categories.len());
+                }
+                let heading = self.tabs().get(t).cloned().unwrap_or_default();
+                out.extend(all.into_iter().filter(|&c| !self.stock[c].is_empty()).map(|c| self.category_row(c, t, &heading)));
+            }
+        }
+        out
+    }
+
+    fn category_row(&self, c: usize, tab: usize, heading: &str) -> Line {
+        let worn = self.worn_of(c);
+        let value = match worn.as_slice() {
+            [] => "Nothing".to_owned(),
+            [one] => self.title(*one),
+            [one, more @ ..] => format!("{} and {} more", self.title(*one), more.len()),
+        };
+        let was: Vec<_> = self.start.items().into_iter().filter(|i| self.list.category_of(*i).unwrap_or(self.list.categories.len()) == c).collect();
+        let changed = worn.len() != was.len() || worn.iter().any(|i| !was.contains(i));
+        Line::new(Row::Category(c), tab, heading, self.category_name(c), value, 'o', if changed { "c" } else { "" })
+    }
+
+    fn wear_row(&self, item: u32, tab: usize, heading: &str) -> Line {
+        let on = self.want.has(item);
+        let flags = if on != self.start.has(item) { "c" } else { "" };
+        Line::new(Row::Wear(item), tab, heading, self.title(item), if on { "ON" } else { "OFF" }.to_owned(), 't', flags)
+    }
+
+    fn worn_rows(&self, out: &mut Vec<Line>) {
+        // In the wardrobe's order, so that a row does not move while it is switched.
+        let order: HashMap<u32, usize> = self.stock.iter().flatten().copied().zip(0..).collect();
+        let mut all: Vec<u32> = self.seen.iter().map(|p| p.item).collect();
+        all.sort_by_key(|i| (order.get(i).copied().unwrap_or(usize::MAX), *i));
+        for item in all {
+            out.push(self.wear_row(item, 1, "Pieces"));
+            if let Some(p) = self.want.0.iter().find(|p| p.item == item) {
+                let styles = item_def_variants(item);
+                if styles.len() > 1 {
+                    let at = styles.iter().position(|v| clothes::swatch(*v) == clothes::swatch(p.variant)).unwrap_or(0);
+                    let value = format!("{} of {}", at + 1, styles.len());
+                    out.push(Line::new(Row::Style(item), 1, "Pieces", format!("Style of {}", self.title(item)), value, 's', ""));
+                }
+            }
+        }
+        let both = with_book(|b| b.same_kind);
+        out.push(Line::new(Row::Act(Act::SameKind), 1, "Layers", "Same Kind Twice", if both { "ON" } else { "OFF" }.to_owned(), 't', ""));
+        out.push(Line::new(Row::Act(Act::Bare), 1, "Layers", "Take Everything Off", String::new(), 'a', ""));
+        out.push(Line::new(Row::Act(Act::Back), 1, "Layers", "Back to How It Was", String::new(), 'a', ""));
+    }
+
+    fn outfit_row(&self, s: &Saved, heading: &str) -> Line {
+        let mut value = Vec::new();
+        let mut flags = String::new();
+        match &s.look {
+            None => value.push("Empty".to_owned()),
+            Some(l) => {
+                if is_dressed(l, &self.want, &is_games_own) && is_dressed(&self.want, l, &is_games_own) {
+                    flags.push('w');
+                    value.push("Worn".to_owned());
+                } else {
+                    value.push(match l.0.len() {
+                        1 => "1 piece".to_owned(),
+                        n => format!("{n} pieces"),
+                    });
+                }
+            }
+        }
+        if self.in_trunk.get(&s.slot) == Some(&true) {
+            flags.push('t');
+            value.push("in the trunk".to_owned());
+        }
+        if with_book(|b| b.of(self.lead).of_slot(s.slot).is_some_and(|o| o.mask.is_some())) {
+            flags.push('m');
+            value.push("own mask".to_owned());
+        }
+        if s.look.is_none() {
+            flags.push('e');
+        }
+        if ROW_SLOTS.iter().any(|(r, _)| *r == s.slot) {
+            flags.push('r');
+        }
+        Line::new(Row::Outfit(s.slot), 0, heading, self.outfit_title(s.slot), value.join(", "), 'f', &flags)
+    }
+
+    fn outfit_rows(&self, out: &mut Vec<Line>) {
+        const SAVED: &str = "Saved Outfits";
+        out.push(Line::new(Row::Act(Act::New), 0, SAVED, "Save as New Outfit", String::new(), 'a', "g"));
+        let rows = data::outfit_rows(&self.saved);
+        out.extend(rows.iter().filter(|s| s.look.is_some()).map(|s| self.outfit_row(s, SAVED)));
+        let of = |slot: u32| self.outfit(slot);
+        out.extend(ROW_SLOTS.iter().filter_map(|(slot, _)| of(*slot)).map(|s| self.outfit_row(s, "Wardrobe Rows")));
+        let all = if with_book(|b| b.show_all) { "ON" } else { "OFF" };
+        out.push(Line::new(Row::Act(Act::ShowAll), 0, "Clothes", "Show All Clothing", all.to_owned(), 't', ""));
+        let hidden = if self.hidden { "ON" } else { "OFF" };
+        out.push(Line::new(Row::Act(Act::HideUnderwear), 0, "Clothes", "Hide Underwear", hidden.to_owned(), 't', ""));
+        out.push(Line::new(Row::Act(Act::Game), 0, "The Game's Wardrobe", "Open the Game's Wardrobe", String::new(), 'a', ""));
+    }
+
+    /// What the search finds: saved outfits, categories, and every piece by its name.
+    fn found(&self, out: &mut Vec<Line>) {
+        let fits = |text: String| {
+            let text = text.to_lowercase();
+            self.search.split_whitespace().all(|w| text.contains(w))
+        };
+        let mut kept = self.hits.borrow_mut();
+        if kept.as_ref().is_none_or(|(words, _)| *words != self.search) {
+            let all = self.stock.iter().enumerate().flat_map(|(c, items)| items.iter().map(move |&i| (c, i)));
+            let found = all.filter(|&(c, i)| fits(format!("{} {}", self.category_name(c), self.title(i)))).take(MOST_FOUND).collect();
+            *kept = Some((self.search.clone(), found));
+        }
+        let hits = kept.as_ref().map_or(&[][..], |(_, h)| h);
+        let mut fixed = Vec::new();
+        self.outfit_rows(&mut fixed);
+        self.worn_rows(&mut fixed);
+        out.extend(fixed.into_iter().filter(|l| !matches!(l.row, Row::Wear(_) | Row::Style(_))).filter(|l| fits(format!("{} {}", l.heading, l.name))));
+        for (c, items) in self.stock.iter().enumerate() {
+            let (tab, name) = match self.list.categories.get(c) {
+                Some(k) => (k.tab + FIXED_TABS.len(), k.name.clone()),
+                None => (self.list.tabs.len() + FIXED_TABS.len(), "Other Clothes".to_owned()),
+            };
+            if !items.is_empty() && fits(name.clone()) {
+                out.push(self.category_row(c, tab, &name));
+            }
+            for &item in hits.iter().filter(|(of, _)| *of == c).map(|(_, i)| i) {
+                if out.len() >= MOST_FOUND {
+                    return;
+                }
+                out.push(self.wear_row(item, tab, &name));
+            }
+        }
+    }
+
+    /// Whom the menu's own camera looks at.
+    pub(super) fn shown_ped(&self) -> usize {
+        clothes::wardrobe_preview_ped().unwrap_or(self.ped)
+    }
+}
+
+/// A row of the menu as it is sent.
+struct Line {
+    row: Row,
+    tab: usize,
+    heading: String,
+    name: String,
+    value: String,
+    kind: char,
+    flags: String,
+}
+
+impl Line {
+    fn new(row: Row, tab: usize, heading: &str, name: impl Into<String>, value: String, kind: char, flags: &str) -> Self {
+        Self { row, tab, heading: heading.to_owned(), name: name.into(), value, kind, flags: flags.to_owned() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    New,
+    Bare,
+    Back,
+    Game,
+    SameKind,
+    ShowAll,
+    HideUnderwear,
+}
+
+impl Act {
+    const ALL: [(Self, &str); 7] = [
+        (Self::New, "new"),
+        (Self::Bare, "bare"),
+        (Self::Back, "back"),
+        (Self::Game, "game"),
+        (Self::SameKind, "both"),
+        (Self::ShowAll, "all"),
+        (Self::HideUnderwear, "underwear"),
+    ];
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Row {
+    /// By its place in the catalogue; the one after the last is for what has none.
+    Category(usize),
+    Wear(u32),
+    Style(u32),
+    Outfit(u32),
+    /// The mask of the outfit in this slot. No row of its own, only a list.
+    Mask(u32),
+    Act(Act),
+}
+
+impl Row {
+    fn id(self) -> String {
+        match self {
+            Self::Category(c) => format!("c{c}"),
+            Self::Wear(i) => format!("w{i:08x}"),
+            Self::Style(i) => format!("v{i:08x}"),
+            Self::Outfit(s) => format!("o{s:08x}"),
+            Self::Mask(s) => format!("m{s:08x}"),
+            Self::Act(a) => format!("x{}", Act::ALL.iter().find(|(b, _)| *b == a).map_or("", |(_, n)| n)),
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        let (kind, rest) = id.split_at_checked(1)?;
+        let hex = || u32::from_str_radix(rest, 16).ok();
+        Some(match kind {
+            "c" => Self::Category(rest.parse().ok()?),
+            "w" => Self::Wear(hex()?),
+            "v" => Self::Style(hex()?),
+            "o" => Self::Outfit(hex()?),
+            "m" => Self::Mask(hex()?),
+            "x" => Self::Act(Act::ALL.iter().find(|(_, n)| *n == rest)?.0),
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::outfit_data::tests::{Heap, wardrobe};
+    use super::*;
+
+    const SLOT: u32 = 0xE251_A9C6;
+    const FREE: u32 = 0xFD37_5F91;
+    const SWIM: u32 = 0x44A7_2B72;
+
+    fn look(items: &[u32]) -> Look {
+        Look(items.iter().map(|&item| Piece { item, variant: 0 }).collect())
+    }
+
+    fn saved() -> Vec<Saved> {
+        let one = |slot, look| Saved { slot, label: OUTFIT_LABEL, number: 0, look };
+        vec![one(FREE, None), one(SLOT, Some(look(&[104, 201]))), one(SWIM, Some(look(&[200])))]
+    }
+
+    /// Lucia in the shirt 200 and the jacket 101, with some of the catalogue's clothes.
+    fn menu(h: &mut Heap) -> Menu {
+        let owned = HashSet::from([101, 104, 105, 200, 201, 300]);
+        Menu::new(CharacterSlot::Lucia, 1, 1, wardrobe(h), None, Some(owned), saved(), look(&[200, 101]), 0)
+    }
+
+    fn do_it(m: &mut Menu, line: &str) -> Option<String> {
+        let mut part = line.split('\t');
+        let mut next = || part.next().unwrap_or("");
+        let (verb, a, b) = (next(), next(), next());
+        m.run(verb, a, b, &mut None, 1_000)
+    }
+
+    fn list(m: &mut Menu, id: &str) -> String {
+        let mut out = None;
+        m.run("list", id, "", &mut out, 0);
+        out.unwrap()
+    }
+
+    fn state(m: &Menu) -> String {
+        let mut out = String::new();
+        m.write_state(&mut out);
+        out
+    }
+
+    fn line(m: &Menu, id: &str) -> String {
+        state(m).lines().find(|l| l.starts_with(&format!("r\t{id}\t"))).unwrap_or("").to_owned()
+    }
+
+    // The book is one for all, and so are the tests that change it.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        let g = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        with_book(|b| *b = OutfitBook::default());
+        g
+    }
+
+    #[test]
+    fn rows_have_ids_that_come_back() {
+        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Outfit(SLOT), Row::Mask(SLOT), Row::Act(Act::New)] {
+            assert_eq!(Row::from_id(&row.id()), Some(row));
+        }
+        assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot")), (None, None, None, None));
+    }
+
+    #[test]
+    fn kinds_are_layered_and_one_kind_takes_over() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        // Jackets: Nothing, 101, 104, 105.
+        assert_eq!(list(m, "c0"), "c0\t1\tLucia.Clothes9EC1A181\tDenim|Leather\n0\tNothing\n1\tJackets 1\t1\t00000065\n2\tJackets 2\t2\t00000068\n3\tJackets 3\t1\t00000069\n");
+        do_it(m, "pick\tc0\t2");
+        assert_eq!(m.want.items(), [200, 104], "the shirt stays below");
+        do_it(m, "step\txboth\t1");
+        do_it(m, "pick\tc0\t3");
+        assert_eq!(m.want.items(), [200, 104, 105], "two jackets");
+        do_it(m, "tab\t2");
+        assert_eq!(line(m, "c0"), "r\tc0\t2\tTops\tJackets\tJackets 3 and 1 more\to\tc");
+        do_it(m, "pick\tc0\t0");
+        assert_eq!(m.want.items(), [200]);
+        for (want, _) in [(vec![200, 104, 105], 0), (vec![200, 104], 1), (vec![200, 101], 2)] {
+            do_it(m, "undo");
+            assert_eq!(m.want.items(), want);
+        }
+        assert_eq!(do_it(m, "undo"), None);
+        assert_eq!(do_it(m, "redo").as_deref(), Some("Done again: Jackets 2"));
+        assert_eq!(m.want.items(), [200, 104]);
+    }
+
+    #[test]
+    fn only_owned_clothes_are_listed_until_everything_is_asked_for() {
+        let _g = alone();
+        let mut h = Heap::default();
+        // 100, 102, 103 and 201 are in the wardrobe's list only. 201 is in a saved outfit too.
+        let owned = HashSet::from([101, 104, 105, 200, 300]);
+        let m = &mut Menu::new(CharacterSlot::Lucia, 1, 1, wardrobe(&mut h), None, Some(owned), saved(), look(&[200, 101]), 0);
+        let own = vec![vec![101, 104, 105], vec![200], vec![300], vec![]];
+        assert_eq!(m.stock, own);
+        do_it(m, "find\tt-shirts 2");
+        assert!(!state(m).contains("\nr\t"));
+        do_it(m, "tab\t0");
+        assert_eq!(line(m, "xall"), "r\txall\t0\tClothes\tShow All Clothing\tOFF\tt\t");
+
+        do_it(m, "step\txall\t1");
+        assert!(line(m, "xall").contains("\tON\t"));
+        assert_eq!(m.stock, [vec![100, 101, 102, 103, 104, 105], vec![200, 201], vec![300], vec![]]);
+        assert_eq!(list(m, "c0").lines().count(), 8);
+        do_it(m, "find\tt-shirts 2");
+        assert_eq!(state(m).lines().filter(|l| l.starts_with("r\t")).count(), 1);
+        do_it(m, "pick\tc0\t1");
+        assert_eq!(m.want.items(), [200, 100]);
+
+        // Off again: the search forgets it, and what is worn keeps its place.
+        do_it(m, "step\txall\t1");
+        assert!(!state(m).contains("\nr\t"));
+        do_it(m, "tab\t0");
+        assert_eq!(m.stock, [vec![100, 101, 104, 105], vec![200], vec![300], vec![]]);
+        assert!(list(m, "c0").starts_with("c0\t1\t"));
+
+        // A saved outfit with a piece that is not owned.
+        do_it(m, "act\toe251a9c6\twear");
+        assert_eq!(m.stock[1], [200, 201]);
+        for _ in 0..3 {
+            m.name_ahead();
+        }
+        assert_eq!(m.named, 7);
+    }
+
+    #[test]
+    fn hidden_underwear_leaves_the_look_and_comes_back() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        assert_eq!(line(m, "xunderwear"), "r\txunderwear\t0\tClothes\tHide Underwear\tOFF\tt\t");
+        // 200 stands for a bra that the game put on.
+        m.games.insert(200);
+        assert_eq!(m.own_part().items(), [101], "no part of the outfit");
+        m.hide_underwear(true, 0);
+        assert!(line(m, "xunderwear").contains("\tON\t"));
+        assert_eq!(m.want.items(), [101]);
+        do_it(m, "act\txback\t");
+        assert_eq!(m.want.items(), [101], "no way back brings it");
+        m.hide_underwear(false, 0);
+        assert_eq!((m.want.items(), m.own_part().items()), (vec![200, 101], vec![101]));
+
+        // Put on by hand it is the player's, and stays.
+        m.hide_underwear(true, 0);
+        do_it(m, "step\tw000000c8\t1");
+        assert_eq!(m.own_part().items(), [101, 200]);
+        m.hide_underwear(false, 0);
+        m.hide_underwear(true, 0);
+        assert_eq!(m.want.items(), [101, 200]);
+    }
+
+    #[test]
+    fn without_the_games_list_only_worn_and_saved_clothes_are_listed() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = Menu::new(CharacterSlot::Lucia, 1, 1, wardrobe(&mut h), None, None, saved(), look(&[200, 101]), 0);
+        assert_eq!(m.stock, [vec![101, 104], vec![200, 201], vec![], vec![]]);
+    }
+
+    #[test]
+    fn stepping_goes_round() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        let mut went = Vec::new();
+        for _ in 0..4 {
+            do_it(m, "step\tc0\t1\t1");
+            went.push(m.worn_of(0));
+        }
+        assert_eq!(went, [vec![104], vec![105], vec![], vec![101]]);
+        do_it(m, "step\tc0\t-1\t1");
+        assert!(m.worn_of(0).is_empty());
+    }
+
+    #[test]
+    fn pieces_go_off_and_on_again() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        do_it(m, "tab\t1");
+        do_it(m, "step\tw000000c8\t1\t1");
+        assert_eq!(m.want.items(), [101]);
+        assert_eq!(line(m, "w000000c8"), "r\tw000000c8\t1\tPieces\tT-Shirts 1\tOFF\tt\tc");
+        do_it(m, "step\tw000000c8\t1\t1");
+        assert!(m.want.is_same(&m.start));
+        do_it(m, "act\txbare\t");
+        assert!(m.want.0.is_empty());
+        do_it(m, "act\txback\t");
+        assert!(m.want.is_same(&m.start));
+    }
+
+    #[test]
+    fn the_search_finds_pieces() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        do_it(m, "find\tShirts 2");
+        assert_eq!(state(m).lines().filter(|l| l.starts_with("r\t")).collect::<Vec<_>>(), ["r\tw000000c9\t2\tT-Shirts\tT-Shirts 2\tOFF\tt\t"]);
+        do_it(m, "find\tnew");
+        assert!(line(m, "xnew").contains("Save as New Outfit"));
+        do_it(m, "tab\t0");
+        assert!(m.search.is_empty());
+    }
+
+    #[test]
+    fn outfits_are_worn_saved_named_and_deleted() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        assert_eq!(line(m, "oe251a9c6"), "r\toe251a9c6\t0\tSaved Outfits\tOutfit 1\t2 pieces\tf\t");
+        assert_eq!(line(m, "ofd375f91"), "", "nothing in it");
+        assert!(line(m, "o44a72b72").contains("Wardrobe Rows\tSwimwear\t1 piece\tf\tr"));
+        do_it(m, "act\toe251a9c6\twear");
+        assert_eq!(m.want.items(), [104, 201]);
+        assert!(line(m, "oe251a9c6").ends_with("\tWorn\tf\tw"));
+
+        // A new one waits for the player to wear it, then goes to the free slot under the typed name.
+        do_it(m, "pick\tc1\t1");
+        assert_eq!(do_it(m, "act\txnew\tBeach Day"), None);
+        assert!(m.job.is_none() && m.save.is_some());
+        assert!(state(m).contains("busy\tSaving\n"));
+        assert!(do_it(m, "act\toe251a9c6\tdelete").unwrap().starts_with("One moment"));
+        m.player.dressed = true;
+        assert_eq!(m.tick_save(1_100), None);
+        let (id, job, _) = m.job.clone().unwrap();
+        assert_eq!(job, Job::Save { slot: FREE, label: outfits::NAME_LABELS, number: 0 });
+        assert!(state(m).contains(&format!("job\t{id} save fd375f91 bebea000 0\n")));
+        assert_eq!(do_it(m, &format!("done\t{}\t1", id + 1)), None, "not this one");
+        assert_eq!(do_it(m, &format!("done\t{id}\t1")).as_deref(), Some("Saved: Beach Day."));
+        assert!(line(m, "ofd375f91").contains("Beach Day\tWorn"));
+        assert_eq!(with_book(|b| b.lucia.of_slot(FREE).unwrap().look.items()), m.want.items());
+        assert_eq!(lookup_game_text(outfits::NAME_LABELS).as_deref(), Some("Beach Day"));
+        assert!(do_it(m, "act\txnew\t").unwrap().starts_with("Every slot is full"));
+
+        // The same name again gets a number.
+        do_it(m, "act\toe251a9c6\tname:Beach Day");
+        let (id, job, _) = m.job.clone().unwrap();
+        assert_eq!(job, Job::Name { slot: SLOT, label: outfits::NAME_LABELS, number: 1 });
+        assert_eq!(do_it(m, &format!("done\t{id}\t1")).as_deref(), Some("It is Beach Day 2 now."));
+
+        do_it(m, "act\tofd375f91\tdelete");
+        let id = m.job.as_ref().unwrap().0;
+        assert_eq!(do_it(m, &format!("done\t{id}\t0\tno room")).as_deref(), Some("That did not work: the game refused"));
+        do_it(m, "act\tofd375f91\tdelete");
+        let id = m.job.as_ref().unwrap().0;
+        assert_eq!(do_it(m, &format!("done\t{id}\t1")).as_deref(), Some("Deleted: Beach Day."));
+        assert_eq!((line(m, "ofd375f91"), with_book(|b| b.lucia.saved.len())), (String::new(), 0));
+
+        // The wardrobe's own rows are only worn and saved over.
+        for what in ["delete", "trunk", "name:X"] {
+            do_it(m, &format!("act\to44a72b72\t{what}"));
+            assert!(m.job.is_none() && m.trunk.is_none());
+        }
+        // No answer from the script.
+        do_it(m, "act\toe251a9c6\tdelete");
+        assert!(m.tick_save(1_000 + JOB_MS + 1).unwrap().contains("outfit_menu.luau"));
+    }
+
+    #[test]
+    fn a_mask_belongs_to_an_outfit() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        assert!(list(m, "me251a9c6").starts_with("me251a9c6\t0\tLucia.Clothes50F178C2\t\n0\tWhichever I Put On\n1\tMasks 1\t"));
+        assert!(do_it(m, "pick\tme251a9c6\t1").unwrap().starts_with("Outfit 1 goes with Masks 1."));
+        assert!(line(m, "oe251a9c6").ends_with("\t2 pieces, own mask\tf\tm"));
+        assert!(list(m, "me251a9c6").starts_with("me251a9c6\t1\t"));
+
+        let worn = |items: &[(u32, u32)]| {
+            items.iter().map(|&(item, slot)| clothes::WornPiece { item, variant: 1, slot }).collect::<Vec<_>>()
+        };
+        let (top, mask) = (clothes::FULL_NAKED_STRIP[0], clothes::MASK_SLOTS[0]);
+        let steps = |items: &[(u32, u32)]| {
+            with_book(|b| mask_steps(&b.lucia, &worn(items))).map(|s| s.map(|s| (s.item, s.add)))
+        };
+        assert_eq!(steps(&[(104, top), (201, top), (77, mask)]), Some([(77, false), (300, true)]));
+        assert_eq!(steps(&[(104, top), (201, top), (300, mask)]), None, "it is on");
+        assert_eq!(steps(&[(104, top), (201, top)]), None, "no mask is worn");
+        assert_eq!(steps(&[(104, top), (77, mask)]), None, "another outfit");
+        assert_eq!(steps(&[(104, top), (201, top), (OWN_HOOD, 1), (77, mask)]), None);
+        do_it(m, "pick\tme251a9c6\t0");
+        assert_eq!(steps(&[(104, top), (201, top), (77, mask)]), None);
+    }
+
+    #[test]
+    fn the_game_has_the_last_word() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        do_it(m, "pick\tc0\t2");
+        let said = m.accept(&look(&[104, 105]), 0).unwrap();
+        assert_eq!(said, "The game does not put T-Shirts 1 on with the rest. The game keeps Jackets 3 on.");
+        assert_eq!(m.want.items(), [104, 105]);
+    }
+
+    #[test]
+    fn steps_take_off_first_and_leave_the_rest_alone() {
+        let steps = dress_steps(&look(&[1, 2, 7]), &look(&[2, 3]), &|i| i == 7);
+        assert_eq!(steps.iter().map(|s| (s.item, s.add)).collect::<Vec<_>>(), [(1, false), (3, true)]);
+        let own = |i: u32| i == 9;
+        assert!(is_dressed(&look(&[2, 1, 9]), &look(&[1, 2]), &own));
+        assert!(!is_dressed(&look(&[1, 2, 8]), &look(&[1, 2]), &own));
+        assert!(!is_dressed(&look(&[1]), &look(&[1, 2]), &own));
+    }
+
+    /// With RACEMENU_SAMPLES set to a folder, what the menu would be sent is written there, for the tests of its pages.
+    #[test]
+    fn samples_for_the_pages() {
+        let _g = alone();
+        let Ok(dir) = std::env::var("RACEMENU_SAMPLES") else { return };
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        do_it(m, "pick\tme251a9c6\t1");
+        do_it(m, "pick\tc0\t2");
+        let write = |name: String, text: String| std::fs::write(std::path::Path::new(&dir).join(name), text).unwrap();
+        for t in 0..m.tabs().len() {
+            do_it(m, &format!("tab\t{t}"));
+            write(format!("outfit-{t}.txt"), format!("open\t1\nnotice\t0 \n{}", state(m)));
+        }
+        write("outfit-list.txt".to_owned(), list(m, "c0"));
+        write("outfit-masks.txt".to_owned(), list(m, "me251a9c6"));
+        do_it(m, "find\tjackets");
+        write("outfit-find.txt".to_owned(), format!("open\t1\nnotice\t0 \n{}", state(m)));
+    }
+}

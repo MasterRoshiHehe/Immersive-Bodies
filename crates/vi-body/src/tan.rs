@@ -349,13 +349,15 @@ fn reselect(l: &mut Live, now: u64, force: bool) {
     let mut lo = [0.0; 8];
     up.copy_from_slice(&l.saved.levels[..8]);
     lo.copy_from_slice(&l.saved.levels[8..]);
-    let zone = |levels: &[f32; 8], layers, area, w, cur: Shown| -> Shown {
-        tan_select::pick(levels, layers, area, w, cur.map(|c| c.0))
-            .map(|(i, s)| (i, tan_select::percent(s, l.cfg.max_strength)))
-            .filter(|&(_, p)| p > 0)
+    let (pu, pl) = tan_select::pick_pair(
+        (&up, UPPER_LAYERS, &UPPER_AREA, &UPPER_WEIGHT),
+        (&lo, LOWER_LAYERS, &LOWER_AREA, &LOWER_WEIGHT),
+        (l.saved.shown_up.map(|c| c.0), l.saved.shown_lo.map(|c| c.0)),
+    );
+    let pct = |z: Option<(usize, f32)>| -> Shown {
+        z.map(|(i, s)| (i, tan_select::percent(s, l.cfg.max_strength))).filter(|&(_, p)| p > 0)
     };
-    let want_up = zone(&up, UPPER_LAYERS, &UPPER_AREA, &UPPER_WEIGHT, l.saved.shown_up);
-    let want_lo = zone(&lo, LOWER_LAYERS, &LOWER_AREA, &LOWER_WEIGHT, l.saved.shown_lo);
+    let (want_up, want_lo) = (pct(pu), pct(pl));
     let changed = tan_select::worth_refresh(l.saved.shown_up, want_up) || tan_select::worth_refresh(l.saved.shown_lo, want_lo);
     let gap_ok = now.saturating_sub(l.last_publish_ms) >= l.cfg.min_refresh_s * 1000 || l.last_publish_ms == 0;
     if force || (changed && gap_ok) {
@@ -424,10 +426,13 @@ mod tests {
         let (mut up, mut lo) = ([0.0; 8], [0.0; 8]);
         up.copy_from_slice(&l[..8]);
         lo.copy_from_slice(&l[8..]);
-        let z = |v: &[f32; 8], layers, area, w| {
-            tan_select::pick(v, layers, area, w, None).map(|(i, s)| (i, tan_select::percent(s, 1.0)))
-        };
-        (z(&up, UPPER_LAYERS, &UPPER_AREA, &UPPER_WEIGHT), z(&lo, LOWER_LAYERS, &LOWER_AREA, &LOWER_WEIGHT), l)
+        let (pu, pl) = tan_select::pick_pair(
+            (&up, UPPER_LAYERS, &UPPER_AREA, &UPPER_WEIGHT),
+            (&lo, LOWER_LAYERS, &LOWER_AREA, &LOWER_WEIGHT),
+            (None, None),
+        );
+        let z = |p: Option<(usize, f32)>| p.map(|(i, s)| (i, tan_select::percent(s, 1.0))).filter(|&(_, p)| p > 0);
+        (z(pu), z(pl), l)
     }
 
     #[test]

@@ -206,6 +206,13 @@ pub(crate) const FULL_NAKED_STRIP: &[u32] = &[
     0x5FC2_9285, // Neckwear (ties/bowties)
 ];
 
+/// Novelty masks, and ski masks with bandanas and gaiters.
+pub(crate) const MASK_SLOTS: [u32; 2] = [0x7505_EF42, 0xBF71_8B3A];
+
+pub(crate) fn is_mask_slot(slot: u32) -> bool {
+    MASK_SLOTS.contains(&slot)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WornPiece {
     pub(crate) item: u32,

@@ -43,6 +43,9 @@ use crate::state;
 use crate::wardrobe_cam::{self, ZoomZone};
 use crate::wardrobe_naked;
 
+mod outfit_data;
+mod outfit_menu;
+mod outfit_trunk;
 pub(crate) mod race_menu;
 
 // Verified the Xbox title (1.0.2.1) Wardrobe / SHOP_MENU RVAs & prologues (proven live in `wardrobe.rs` & `undress.rs`).
@@ -952,6 +955,35 @@ pub(crate) fn set_local_label(hash: u32, text: &str) {
     LOCAL_TEXT_READY[slot].store(true, Ordering::Release);
 }
 
+/// The names that the player typed for outfits, see `body_core::outfits`.
+static TYPED_LABELS: OnceLock<usize> = OnceLock::new();
+const TYPED_LEN: usize = 100;
+
+fn typed_labels() -> *mut [u8; TYPED_LEN] {
+    *TYPED_LABELS.get_or_init(|| {
+        let all = vec![[0u8; TYPED_LEN]; body_core::outfits::MOST_NAMES as usize].into_boxed_slice();
+        Box::leak(all).as_mut_ptr() as usize
+    }) as *mut [u8; TYPED_LEN]
+}
+
+fn typed_label(hash: u32) -> Option<*mut [u8; TYPED_LEN]> {
+    let at = hash.checked_sub(body_core::outfits::NAME_LABELS).filter(|&n| n < body_core::outfits::MOST_NAMES)?;
+    Some(unsafe { typed_labels().add(at as usize) })
+}
+
+/// Gives the game the text for a typed name. A label never gets another text, so the game may keep the pointer.
+fn set_typed_label(hash: u32, text: &str) {
+    let Some(to) = typed_label(hash) else { return };
+    let _g = LOCAL_TEXT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut end = text.len().min(TYPED_LEN - 1);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut all = [0u8; TYPED_LEN];
+    all[..end].copy_from_slice(&text.as_bytes()[..end]);
+    unsafe { to.write(all) };
+}
+
 static LOGGED_TEXT_ROW0: AtomicBool = AtomicBool::new(false);
 static LOGGED_TEXT_PINGPONG: AtomicBool = AtomicBool::new(false);
 
@@ -967,6 +999,10 @@ pub(crate) fn has_text_ctx() -> bool {
 pub(crate) fn lookup_game_text(hash: u32) -> Option<String> {
     if hash == 0 {
         return None;
+    }
+    if let Some(at) = typed_label(hash) {
+        let text = unsafe { CStr::from_ptr(at as *const c_char) }.to_string_lossy().into_owned();
+        return (!text.is_empty()).then_some(text);
     }
     let b = base();
     if b == 0 || unsafe { rd::<u32>(b + RVA_TEXT_DEFAULT_HANDLE) }.unwrap_or(0) == 0 {
@@ -1014,6 +1050,10 @@ unsafe extern "system" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u3
             return unsafe { local_text_base().add(slot) as *const c_char };
         }
     }
+    if let Some(at) = typed_label(hash).filter(|&at| unsafe { (*at)[0] } != 0) {
+        return at as *const c_char;
+    }
+    outfit_trunk::note_text(hash);
     let orig = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
     if orig != 0 {
         let f: unsafe extern "system" fn(*mut c_void, u32, u32) -> *const c_char =
@@ -5781,6 +5821,7 @@ pub fn tick(now_ms: u64) {
             });
         char_mix::tick_prefetch(prefetch_slot, focused_mix_ch, now_ms);
     }
+    outfit_menu::tick_always(now_ms, in_wardrobe);
     if race_menu::tick(now_ms, in_wardrobe) {
         return;
     }
@@ -7663,6 +7704,10 @@ unsafe extern "win64" fn hook_ui_push_event(mgr: usize, channel: u32, ev_ptr: *c
             return; // Swallow ALL Wardrobe events while typing a custom preset name!
         }
         if let Some(ev) = unsafe { rd::<[u32; 6]>(ev_ptr as usize) } {
+            // The outfit menu lies over the page. What it wants from the page goes past this hook.
+            if outfit_trunk::is_covered() && outfit_trunk::is_players(ev[0]) {
+                return;
+            }
             let now = crate::now_ms();
             if (ev[0] == EV_ITEM_SELECTED && is_exit_only(ev[2]))
                 || (matches!(ev[0], EV_SCREEN_HOTKEY | EV_HOTKEY_ACTION)

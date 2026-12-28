@@ -19,6 +19,7 @@ use std::sync::Mutex;
 
 use body_core::{BodyDetails, BodySkinShade, CharacterSlot};
 
+use crate::wardrobe_naked::MASK_SLOTS;
 use crate::body_details;
 use crate::rva::{self, base, is_valid_ptr, rd};
 use crate::state;
@@ -131,8 +132,6 @@ const EXCLUDED_FLAG_VALUES: &[u32] = &[
 
 // Verified grooming, makeup, lip, brow, lash & nail slot hashes (`db_all.pkl` + `names.json`).
 const SLOT_HAIR: u32 = 0x864B_03AE;
-/// Novelty masks, and ski masks with bandanas and gaiters.
-const MASK_SLOTS: [u32; 2] = [0x7505_EF42, 0xBF71_8B3A];
 const SLOT_HAIRCOLOR: u32 = 0x83BC_550A;
 const SLOT_BEARD: u32 = 0x44D2_709F;
 const SLOT_BEARDCOLOR: u32 = 0x435C_1AA9;
@@ -2775,7 +2774,7 @@ fn variant_valid(item: u32, variant: u32) -> bool {
 
 /// Reads all valid variant hashes directly from `ItemDef + 0x0C/+0x10` (stride `0xB8`), walking
 /// `ItemDef + 0x04` (`parent_item`) up to depth 5 exactly like `RVA_VARIANT_VALID` (`0x143E47940`).
-fn item_def_variants(mut item: u32) -> Vec<u32> {
+pub(crate) fn item_def_variants(mut item: u32) -> Vec<u32> {
     let mut out = Vec::new();
     for _ in 0..6 {
         let Some(def) = item_def_ptr(item) else {
