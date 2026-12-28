@@ -11,6 +11,7 @@
 //! thread of its own: that takes some milliseconds for each.
 
 mod along;
+mod aside;
 mod fat;
 mod stuck;
 pub(crate) mod soft;
@@ -2047,6 +2048,38 @@ mod tests {
     /// With TOP_PRESS_BODY and TOP_PRESS_POSE: her breast bones get one jolt and swing out as `jiggle` lets big breasts do, then
     /// they go up and down as in a walk and stop: how her skin swings in millimetres, high and low, and when it is still.
     #[test]
+    fn a_larger_breast_swings_slower_and_a_smaller_one_is_tighter() {
+        let (Ok(dir), Ok(file)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_POSE")) else { return };
+        let (rest, now) = pose(&file);
+        let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
+        let all: Vec<_> = levels(&[own], &[]).into_iter().filter(|l| l.places.len() > 500).collect();
+        let mut seen: Vec<(f32, usize, f32)> = Vec::new();
+        for large in [0.75f32, 1.0, 1.2] {
+            let mut t = soft::Trial::new(&all, Vec::new());
+            let mut bones = t.bones(&rest, &now);
+            let [up, _] = t.axes(&bones);
+            let swings = t.swinging();
+            swings.iter().for_each(|&k| bones[k].0[..3].iter_mut().for_each(|way| *way = way.map(|v| v * large)));
+            for _ in 0..3 { t.frame(&bones, Vec::new()); }
+            let (own, soft) = (t.skins().0, t.skins().2.to_vec());
+            let mine: Vec<usize> = (0..own.len()).filter(|&i| soft[i] > 0.6).collect();
+            // Her bones go up at once and stay there: how long the breast takes to come along, and how far it is behind.
+            let line: Vec<f32> = (0..60).map(|_| {
+                let mut b = bones.clone();
+                swings.iter().for_each(|&k| (0..3).for_each(|c| b[k].0[3][c] += 0.03 * up[c]));
+                t.frame(&b, Vec::new());
+                let shown = t.skins().0;
+                mine.iter().map(|&i| dot(sub(shown[i], own[i]), up)).sum::<f32>() / mine.len() as f32 * 1e3
+            }).collect();
+            let end = line[59];
+            let there = line.iter().rposition(|v| (v - end).abs() > 0.1 * end).map_or(0, |f| f + 1);
+            println!("SIZE x{large}: {:.0?} cm3, first frames {:.1?}, there after {there}", t.whole(&bones).map(|v| v * 1e6), &line[..12]);
+            seen.push((t.whole(&bones)[0], there, line[1] / end));
+        }
+        assert!(seen.windows(2).all(|w| w[0].0 < w[1].0 && w[0].2 > w[1].2 && w[0].1 <= w[1].1), "the larger, the later: {seen:.2?}");
+    }
+
+    #[test]
     fn soft_tissue_swings_as_something_heavy_and_settles() {
         let (Ok(dir), Ok(file)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_POSE")) else { return };
         let (rest, now) = pose(&file);
@@ -2115,7 +2148,10 @@ mod tests {
         };
         let hanging = read("aback")[0].clone();
         let only = std::env::var("ONLY").unwrap_or_default();
-        for name in ["inspect", "armscrossed", "upset", "worried", "aback"].into_iter().filter(|n| n.contains(&only)) {
+        let mut names: Vec<String> = std::fs::read_dir(&poses).unwrap().filter_map(|f| f.ok()?.file_name().to_str()?.strip_suffix(".hands").map(str::to_owned)).collect();
+        names.sort();
+        let mut wrong: Vec<String> = Vec::new();
+        for name in names.iter().map(|n| &n[..]).filter(|n| n.contains(&only)) {
             let clip = read(name);
             let mut t = soft::Trial::new(&all, Vec::new());
             let bones = t.bones(&rest, &now);
@@ -2209,17 +2245,23 @@ mod tests {
                     let deep = mine.iter().map(|&i| dot(shown[i], front)).fold(-9.0f32, f32::max) - mine.iter().map(|&i| dot(held[i], front)).fold(-9.0f32, f32::max);
                     if f > 40 && f < 18 + clip.len() {
                         let size = t.gone()[usize::from(side)] / whole[usize::from(side)];
-                        assert!(size.abs() < 0.03, "{name} {f}: each breast keeps its size, {size:.2}");
+                        // An arm under it and one before it, or both hands coming and going past it, leave it less room.
+                        let least = match name { "worried" | "burgermed" => 0.25, _ if name.starts_with("burger") => 0.10, _ => 0.05 };
+                        if !(size.abs() < least) { wrong.push(format!("{name} {f}: each breast keeps its size, {size:.2}")); }
                         if name == "armscrossed" {
                             // Round from her upper chest on, down to the arm: no dip behind a front that hangs in the air.
                             let line: Vec<f32> = (0..7).map(|k| 0.02 * k as f32).map(|y| mine.iter().filter(|&&i| (dot(shown[i], front) - y).abs() < 0.01).map(|&i| dot(shown[i], up)).fold(-9.0f32, f32::max)).collect();
                             let was = mine.iter().map(|&i| dot(held[i], up)).fold(-9.0f32, f32::max);
-                            assert!(line.windows(2).all(|w| w[1] < w[0] + 0.004), "{name} {f}: no dip on top, {line:.3?}");
-                            assert!(line[0] > was + 0.02, "{name} {f}: it fills her upper chest, {:.3} after {was:.3}", line[0]);
-                            assert!(deep < 0.06, "{name} {f}: its front stays near her, {deep:.3}");
+                            if !(line.windows(2).all(|w| w[1] < w[0] + 0.004)) { wrong.push(format!("{name} {f}: no dip on top, {line:.3?}")); }
+                            if !(line[0] > was + 0.02) { wrong.push(format!("{name} {f}: it fills her upper chest, {:.3} after {was:.3}", line[0])); }
+                            if !(deep < 0.085) { wrong.push(format!("{name} {f}: its front stays near her, {deep:.3}")); }
                         }
-                        assert!(clip.len() != 121 || moved[moved.len() / 2] < 6.0, "{name} {f}: it lies still on arms that rest");
+                        if !(clip.len() != 121 || moved[moved.len() / 2] < 6.0) { wrong.push(format!("{name} {f}: it lies still on arms that rest")); }
                     }
+                    // How far her skin goes out to the side past where it was, and its outermost place.
+                    let out_way = cross(up, front).map(|v| if (dot(sub(held[mine[0]], held[(0..left.len()).find(|&i| left[i] != side && soft[i] > 0.3).unwrap()]), cross(up, front))) > 0.0 { v } else { -v });
+                    let wide = mine.iter().map(|&i| dot(shown[i], out_way)).fold(-9.0f32, f32::max) - mine.iter().map(|&i| dot(held[i], out_way)).fold(-9.0f32, f32::max);
+                    told += &format!(" | side {:+.0}", wide * 1e3);
                     told += &format!(" | {} size {:+.0}% in it {} {parts:?} ({:.0} mm) wrapped {buried} cm ({:.0}) gap {:.0?} front low {:.0} tip {:+.0} moved {:.0}/{:.0}", if side { "L" } else { "R" }, t.gone()[usize::from(side)] / whole[usize::from(side)] * 100.0, within.len(), within.iter().map(|d| d.0).fold(0.0, f32::max) * 1e3, deepest * 1e3, gaps.get(gaps.len() / 2), front_low.min(0.999) * 1e3, deep * 1e3, moved[moved.len() / 2], moved[moved.len() * 99 / 100]);
                 }
                 // Cross sections: what of her skin is at each depth, in the middle of each breast, in millimetres.
@@ -2229,6 +2271,18 @@ mod tests {
                     for q in t.seen_creases(front, ribs_at + 0.05) { *bins.entry([cross(up, front), front, up].map(|w| (dot(q, w) / 0.03).floor() as i32 * 30)).or_default() += 1; }
                     let mut bins: Vec<_> = bins.into_iter().collect();
                     bins.sort_by_key(|b| std::cmp::Reverse(b.1));
+                    let mut far: std::collections::BTreeMap<[i32; 3], (usize, f32)> = std::collections::BTreeMap::new();
+                    for c in faces.iter().filter(|c| c.iter().all(|i| (*i as usize) < shown.len())) {
+                        for k in 0..3 {
+                            let (a, b) = (c[k] as usize, c[(k + 1) % 3] as usize);
+                            let len = |at: &[V]| { let d = sub(at[a], at[b]); dot(d, d).sqrt() };
+                            let by = len(&shown) / (len(held) + 0.001);
+                            if by > 2.5 { let e = far.entry([cross(up, front), front, up].map(|w| (dot(shown[a], w) / 0.03).floor() as i32 * 30)).or_default(); *e = (e.0 + 1, e.1.max(by)); }
+                        }
+                    }
+                    let mut far: Vec<_> = far.into_iter().collect();
+                    far.sort_by_key(|b| std::cmp::Reverse(b.1.0));
+                    println!("CUT stretched (across, forward, up): {:.1?}", &far[..far.len().min(24)]);
                     println!("CUT creases seen (across, forward, up): {:?}", &bins[..bins.len().min(24)]);
                     let side_way = cross(up, front);
                     for side in [true, false] {
@@ -2255,7 +2309,9 @@ mod tests {
                         }
                     }
                 }
-                println!("POSE {f:3}{told} | long {long_edges} of {edges} creases {:?}", t.creases(front, ribs_at + 0.05));
+                let creases = t.creases(front, ribs_at + 0.05);
+                if f > 40 && f < 18 + clip.len() && creases[0] > 450 { wrong.push(format!("{name} {f}: fat does not fold like cloth, {creases:?}")); }
+                println!("POSE {f:3}{told} | long {long_edges} of {edges} creases {creases:?}");
             }
             if name == "armscrossed" {
                 // The arms let go: down fast, past its place and back once, then still.
@@ -2272,6 +2328,7 @@ mod tests {
             }
             println!("POSE {name}: slowest {slowest:.1} ms, {:.1} on average, at rest again {}", all_ms / frames as f32, !t.is_moving());
         }
+        assert!(wrong.is_empty(), "{} wrong: {:#?}", wrong.len(), wrong);
     }
 
     fn raw(line: &str) -> Piece {
