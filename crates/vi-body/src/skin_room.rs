@@ -7,6 +7,7 @@
 use body_core::{BodyPreset, GarmentRefitConfig};
 
 use crate::chest_fit;
+use crate::top_press::Press;
 
 /// Size of the breasts under a top, once `chest_fit` shapes that top.
 const BREASTS: f32 = 0.92;
@@ -36,6 +37,8 @@ pub struct Room {
     /// How much the clothes hold the breasts up against their hang, 0..1 (`breast_support`).
     pub support: f32,
     pub motion: Motion,
+    /// What the worn top does to the place of the breasts (`top_press`).
+    pub press: Press,
 }
 
 /// What a worn top sets for the breasts' own motion, in place of physics.json.
@@ -50,7 +53,7 @@ pub struct Motion {
 
 const HERS: Motion = Motion { bounce: None, softness: None, settling: None, sag: None };
 
-pub const NONE: Room = Room { breasts: 1.0, butt: 1.0, layered: false, support: 0.0, motion: HERS };
+pub const NONE: Room = Room { breasts: 1.0, butt: 1.0, layered: false, support: 0.0, motion: HERS, press: Press { way: [[0.0; 3]; 2] } };
 
 impl Room {
     /// Sag, and how much of it the clothes hold up.

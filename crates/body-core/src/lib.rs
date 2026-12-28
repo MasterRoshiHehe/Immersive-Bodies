@@ -3909,6 +3909,8 @@ pub struct BodyPhysicsConfig {
     /// whole): Breast Height lowered by up to 1.25 (not below -0.5) and the breast bone turned toward the ground by up
     /// to 15 degrees. Clothes hold part of it up (`breast_support.json`).
     pub sag: f32,
+    /// How much worn tops shape the breasts: 0 off, 1 as they are, 2 twice as tight.
+    pub top_press: f32,
 }
 
 impl Default for BodyPhysicsConfig {
@@ -3927,6 +3929,7 @@ impl Default for BodyPhysicsConfig {
             hand_push_mm: 45.0,
             hand_grip: 0.35,
             sag: 0.5,
+            top_press: 1.0,
         }
     }
 }
@@ -3959,6 +3962,7 @@ impl BodyPhysicsConfig {
             hand_push_mm: fix(self.hand_push_mm, 0.0, 80.0, d.hand_push_mm),
             hand_grip: fix(self.hand_grip, 0.0, 1.0, d.hand_grip),
             sag: fix(self.sag, Self::SAG_RANGE.0, Self::SAG_RANGE.1, d.sag),
+            top_press: fix(self.top_press, 0.0, 2.0, d.top_press),
         }
     }
 }

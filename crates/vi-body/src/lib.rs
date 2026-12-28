@@ -57,6 +57,7 @@ mod sun_exposure;
 mod tan;
 mod tan_data;
 mod tan_select;
+mod top_press;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -928,6 +929,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         }
 
         let mut ambient_logged = 0u32;
+        let people: Vec<usize> = live_peds.iter().map(|row| row.ped).collect();
         for row in &live_peds {
             let key = (row.ped, row.handle);
             live_keys.push(key);
@@ -970,6 +972,9 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 let (sag, support) = room.sag(jiggle::config().sag);
                 reshape = sag_shape::set(row.ped, sag_shape::hold(sag, support));
                 reshape |= breast_support::is_new_for(row.ped, &fit);
+                let tight = jiggle::config().top_press * breast_support::tightness(&worn);
+                let tight = if wardrobe_studio::race_menu::is_editing_body() { 0.0 } else { tight };
+                room.press = top_press::tick(row.ped, now, tight, breast_support::size(desired.as_ref()), &people);
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 

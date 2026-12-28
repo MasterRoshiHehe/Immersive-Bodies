@@ -3,8 +3,9 @@
 //!
 //! `mods/body_studio/breast_support.json` `{"items": {"0xITEM[:0xVARIANT]": ...}}` is written by the outfit menu ([`set`],
 //! [`clear`]) and read here every 0.5 s. An entry is a number, the support alone (`0.0..2.0`), or
-//! `{"support": 0.5, "set": 3, "gcbreasts": 1.2, "sag": 0.4}` with any of [`SLIDERS`]. A piece without a support gets a
-//! default by its kind ([`default_support`]). What she wears holds as much as its firmest piece.
+//! `{"support": 0.5, "tightness": 1.0, "set": 3, "gcbreasts": 1.2, "sag": 0.4}` with any of [`SLIDERS`]. A piece without a
+//! support or tightness gets a default by its kind ([`default_support`], [`default_tightness`]). What she wears holds as
+//! much as its firmest piece and presses as much as its tightest.
 //!
 //! A slider that is set takes the place of the one of her body while the piece is worn; the others stay hers. With two
 //! such pieces on, the one that was changed last (`set`, a count) wins, so that a change always shows.
@@ -55,6 +56,28 @@ pub(crate) fn default_support(slot: u32, item: u32) -> f32 {
     }
 }
 
+/// How tight a piece sits when the file has no `tightness` for it (0 presses nothing, 2 is far too small). How close its
+/// cloth lies to the skin counts on top of this (`top_press`).
+pub(crate) fn default_tightness(slot: u32, item: u32) -> f32 {
+    if item == GAME_BRA || FIRM_SLOTS.contains(&slot) {
+        1.0
+    } else if CLOSED.contains(&slot) {
+        0.7
+    } else if OPEN.contains(&slot) {
+        0.4
+    } else {
+        0.0
+    }
+}
+
+/// About how big the breasts are with these sliders, 1 = the game's own (measured on the bones: 1.8 at Breasts 2.19).
+pub(crate) fn size(body: Option<&BodyPreset>) -> f32 {
+    let Some(body) = body else { return 1.0 };
+    let bone = body.bones.breast_bone_scale;
+    let bone = if bone.is_finite() && bone > 0.0 { bone } else { 1.0 };
+    ((1.0 + 0.37 * body.get_morph("gcbreasts")) * bone).clamp(0.5, 4.0)
+}
+
 /// The breast sliders of the body menu, by the names they have in the file.
 pub const SLIDERS: [&str; 12] = [
     "gcbreasts",
@@ -87,7 +110,7 @@ pub(crate) struct Entry {
     set: u32,
     /// The preset it was taken from or saved as.
     preset: Option<String>,
-    /// What this version does not know.
+    /// `tightness` (`top_press`), which the menu has no slider for, and what this version does not know.
     more: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -466,6 +489,16 @@ pub(crate) fn support(worn: &[WornPiece]) -> f32 {
     with_rt(|rt| worn.iter().filter(|p| p.item != 0).map(|p| support_in(&rt.items, p)).fold(0.0, f32::max))
 }
 
+/// The tightest of what she wears.
+pub(crate) fn tightness(worn: &[WornPiece]) -> f32 {
+    with_rt(|rt| tightness_in(&rt.items, worn))
+}
+
+fn tightness_in(items: &Items, worn: &[WornPiece]) -> f32 {
+    let of = |p: &WornPiece| entry_in(items, p).and_then(|e| e.more.get("tightness")?.as_f64()).map(|x| (x as f32).clamp(0.0, 2.0)).unwrap_or_else(|| default_tightness(p.slot, p.item));
+    worn.iter().filter(|p| p.item != 0).map(of).fold(0.0, f32::max)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -522,6 +555,22 @@ pub(crate) mod tests {
         assert_eq!((support_of(&tee(0xF002, 5)), set_in(&tee(0xF002, 5))), (Some(0.5), 1), "as its kind holds");
         clear(0xF002);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_top_is_as_tight_as_the_file_or_its_kind_says() {
+        let items = parse(r#"{"items": {"0xE010": {"tightness": 1.4}, "0xE011": {"tightness": 9, "sag": 0.2}}}"#).unwrap();
+        assert_eq!(parse(&write(&items)).unwrap(), items);
+        let tightness = |worn: &[WornPiece]| tightness_in(&items, worn);
+        let (tee, jacket, bra, shoes) = (0xB717_4333, 0x70D4_BE6A, 0xA997_270C, 0xD7C6_BADD);
+        assert_eq!(tightness(&[w(0xE010, 1, tee)]), 1.4);
+        assert_eq!(tightness(&[w(0xE011, 1, tee)]), 2.0);
+        assert_eq!(tightness(&[w(0xE012, 1, jacket), w(0xE013, 1, tee), w(0xE014, 1, shoes)]), 0.7, "the tightest counts");
+        assert_eq!((tightness(&[w(0xE012, 1, bra)]), tightness(&[w(0xE014, 1, shoes)]), tightness(&[])), (1.0, 0.0, 0.0));
+        let mut big = BodyPreset::stock("Big", BodyGender::Female);
+        assert_eq!((size(None), size(Some(&big))), (1.0, 1.0));
+        big.set_morph("gcbreasts", 2.188);
+        assert!((size(Some(&big)) - 1.81).abs() < 0.01);
     }
 
     #[test]

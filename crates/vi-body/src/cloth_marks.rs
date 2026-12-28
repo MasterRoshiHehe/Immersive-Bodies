@@ -51,7 +51,7 @@ struct Mesh {
     bones: usize,
 }
 
-fn pointer(at: usize) -> Option<usize> {
+pub(crate) fn pointer(at: usize) -> Option<usize> {
     read_safe::<usize>(at).filter(|&p| plain(p))
 }
 
@@ -100,7 +100,7 @@ fn marked(two: &[u64]) -> bool {
 }
 
 /// The words that name what a person wears.
-fn pieces(ped: usize) -> Vec<usize> {
+pub(crate) fn pieces(ped: usize) -> Vec<usize> {
     let list = || {
         let look = pointer(pointer(ped + rva::ENT_DRAW_HANDLER_OFF)? + rva::DRAW_HANDLER_VAR_COMP_OFF)?;
         let count = read_safe::<u32>(look + 0x28).filter(|&n| n > 0 && n <= MAX_PIECES)?;
