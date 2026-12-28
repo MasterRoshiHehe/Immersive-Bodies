@@ -102,9 +102,6 @@ const STEP: f32 = 0.006;
 /// The places found on an edge are at least about the first apart, and those within the second are one line.
 const RIMS_APART: f32 = 0.0015;
 const EDGE_STEP: f32 = 0.008;
-/// An edge is somewhere else when one in so many of its places is this far off.
-const ENDS_OFF: f32 = 0.006;
-const ENDS_SHARE: usize = 6;
 /// Cloth no wider than twice the first is a string, and from twice the second on it holds a breast.
 const STRING: f32 = 0.007;
 const WIDE: f32 = 0.014;
@@ -533,26 +530,21 @@ pub fn cells_at(worn: &[Cloth], places: &[(V, V)]) -> Vec<Cell> {
     places.iter().map(|&(p, n)| worn.iter().map(|c| c.cell(p, n)).fold(FREE, both)).collect()
 }
 
-/// `true` when two readings are of one outfit: ogc-cloth moves the points of the clothes she wears by a millimetre or
-/// two, and nothing should follow that.
-pub fn alike(a: &Cells, b: &Cells) -> bool {
-    let (mut flips, mut off) = (0, 0);
-    for (a, b) in a.iter().flatten().zip(b.iter().flatten()) {
-        match (a.height, b.height) {
-            (Some(x), Some(y)) => off += usize::from((x - y).abs() > 0.003),
-            (None, None) => {}
-            _ => flips += 1,
-        }
-    }
-    flips + off <= N / 8
+/// `true` when two readings are of one outfit as it was made, hardly moved by the way she stands.
+pub fn alike(a: &[Cloth], b: &[Cloth]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        let off = skin().filter(|(_, _, p)| match (a.grid.lowest(p.0, p.1), b.grid.lowest(p.0, p.1)) {
+            (Some(x), Some(y)) => (x.height - y.height).abs() > 0.003,
+            (None, None) => false,
+            _ => true,
+        }).count();
+        off <= N / 8
+    })
 }
 
-/// `true` when these garments end where they did: ogc-cloth moves an edge a little with every pose.
-pub fn ends_alike(a: &[Cloth], b: &[Cloth]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
-        let far = b.rims.iter().filter(|r| r.wide > 0.5 && a.nearest(r.at, |_| 0.0).is_none_or(|n| n.0 > ENDS_OFF)).count();
-        far * ENDS_SHARE <= b.rims.len()
-    })
+/// Has ogc-cloth moved any of these?
+pub fn is_lifted(worn: &[Cloth]) -> bool {
+    worn.iter().any(|c| c.lifted.is_some())
 }
 
 /// How deep a tight top presses at the game's own size, and how much more for each time that size on top (metres shown).

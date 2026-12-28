@@ -235,6 +235,12 @@ impl Now {
         Some(Now(out))
     }
 
+    /// Breasts of this size, so far from where they hang.
+    #[cfg(test)]
+    pub fn like(size: f32, off: f32) -> Now {
+        Now(BREASTS.iter().filter_map(|b| Some((*b, Place::new([0.0, 0.0, 0.0, 1.0], [off, 0.1, 0.0], [size; 3])?))).collect())
+    }
+
     /// The middle of several looks: the breasts swing.
     pub fn middle(all: &[Now]) -> Option<Now> {
         let last = all.last()?;
@@ -257,7 +263,10 @@ impl Now {
     /// Are her breasts of the same size in both, wherever her arms pull them?
     pub fn same_size(&self, o: &Now) -> bool {
         BREASTS.iter().all(|b| match (self.0.get(b), o.0.get(b)) {
-            (Some(a), Some(b)) => (0..3).all(|k| (dot(a.0[k], a.0[k]).sqrt() - dot(b.0[k], b.0[k]).sqrt()).abs() < 0.05),
+            (Some(a), Some(b)) => (0..3).all(|k| {
+                let (a, b) = (dot(a.0[k], a.0[k]).sqrt(), dot(b.0[k], b.0[k]).sqrt());
+                (a - b).abs() < 0.05 * a.max(1.0)
+            }),
             _ => false,
         })
     }

@@ -20,7 +20,7 @@ const TOP: f32 = 0.415;
 /// The edge goes down no further than this, and with cloth above it by no more than this share of what is left up there:
 /// straps would be drawn out.
 const MOST: f32 = 0.055;
-const DRAWN: f32 = 0.32;
+const DRAWN: f32 = 0.65;
 /// How far it goes up at the biggest size.
 const UP: f32 = 0.022;
 /// Sizes: as made, the smallest and the biggest.

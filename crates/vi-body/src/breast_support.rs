@@ -38,9 +38,9 @@ const PRESETS_FILE: &str = "breast_presets.json";
 const POLL_MS: u64 = 500;
 
 /// Bras, the plain top the game puts below clothes, swimsuits.
-const FIRM_SLOTS: [u32; 3] = [0xA997_270C, 0x3459_6CE1, 0x1FA3_2872];
+pub(crate) const FIRM_SLOTS: [u32; 3] = [0xA997_270C, 0x3459_6CE1, 0x1FA3_2872];
 /// The bra below nearly all of Lucia's outfits (no slot of its own in some looks).
-const GAME_BRA: u32 = 0x4940_0CA6;
+pub(crate) const GAME_BRA: u32 = 0x4940_0CA6;
 /// T-shirts, tank tops, sweatshirts, sweaters, and one-pieces (dresses, bodysuits, jumpsuits...).
 const CLOSED: [u32; 11] = [
     0xB717_4333, 0x3F50_F104, 0x690F_FEE0, 0x1F46_FAEE, 0xE067_789F, 0xA292_6F9B, 0xAC82_AD6B, 0x8024_7D56, 0xA90A_E93C,

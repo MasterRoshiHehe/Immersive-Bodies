@@ -6,7 +6,7 @@
 //! without these marks, such as the sleeves of the same jacket, follow their bones. So while a jacket is worn over a top
 //! the marks are taken out of the mesh in the game's memory, and they are put back when it is not. That goes for the
 //! played person only: while the wardrobe shows a stand-in, the game's own words stay in, unless ogc-cloth is there to
-//! keep her cleared front off the top.
+//! keep her cleared front off the top. With ogc-cloth a jacket straight over a bra or bikini top is cleared as well.
 //!
 //! How the game lays out a drawable is from vicerpf's docs/FORMAT.md (MIT) and JUNKYARD's part.py (GPL-3), how a person
 //! leads to the pieces from Modmee (GPL-3). `face_mesh` has the rules for writing to a mesh; they are the same here.
@@ -268,6 +268,11 @@ pub fn aim(player: Option<usize>, people: Vec<(usize, bool)>) {
     *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = (player, people);
 }
 
+/// ogc-cloth is loaded, which moves the points of a cleared front.
+pub fn cloth_mod() -> bool {
+    crate::game_script::is_loaded(b"ogc-cloth.asi\0")
+}
+
 pub fn status() -> Status {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Status::Idle, |s| s.status)
 }
@@ -286,7 +291,7 @@ pub fn tick(now: u64) {
         return;
     }
     let s = guard.get_or_insert_default();
-    s.cloth_mod = crate::game_script::is_loaded(b"ogc-cloth.asi\0");
+    s.cloth_mod = cloth_mod();
     s.step(now, base, &target, face_mesh::switch_busy(base));
 }
 

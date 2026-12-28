@@ -6,6 +6,7 @@
 
 use body_core::{BodyPreset, GarmentRefitConfig};
 
+use crate::breast_support::{FIRM_SLOTS, GAME_BRA};
 use crate::chest_fit;
 use crate::top_press::Press;
 
@@ -21,6 +22,8 @@ const TOPS: [u32; 11] = [
     0xB717_4333, 0x3F50_F104, 0x690F_FEE0, 0x1F46_FAEE, 0x1B3E_549C, 0x70D4_BE6A, 0xB82D_0DBA, 0xAC64_1C9A, 0xE06D_30CE,
     0x485E_E834, 0x96B7_9275,
 ];
+/// Hoodies, jackets, body warmers, coats, vests.
+const OPEN_FRONTS: [u32; 5] = [0x70D4_BE6A, 0xB82D_0DBA, 0xAC64_1C9A, 0xE06D_30CE, 0x485E_E834];
 /// Pants, shorts, skirts.
 const BOTTOMS: [u32; 3] = [0x1D4C_528A, 0x9173_11A8, 0xA0E3_AB7F];
 /// Dresses, full body clothes, jumpsuits, overalls, rompers, bodysuits.
@@ -89,9 +92,34 @@ pub fn for_clothes(slots: &[u32], preset: Option<&BodyPreset>, refit: &GarmentRe
     }
 }
 
+/// An open piece straight over a bra, bikini top or swimsuit. That is not `layered`: the bones and the breasts keep the
+/// shape for one layer. But the front must hang on the bones for ogc-cloth to keep it off what is below.
+/// `worn` is slot and item of each piece; the bra the game itself puts below everything does not count.
+pub fn open_over_bra(worn: &[(u32, u32)], preset: Option<&BodyPreset>, refit: &GarmentRefitConfig) -> bool {
+    refit.enabled
+        && refit.skin_room
+        && refit.jacket_room
+        && preset.is_some_and(|p| chest_fit::share(false, p, refit) > 0.0)
+        && worn.iter().any(|w| OPEN_FRONTS.contains(&w.0))
+        && worn.iter().any(|w| FIRM_SLOTS.contains(&w.0) && w.1 != GAME_BRA)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jacket_over_a_bikini_hangs_on_the_bones_without_being_two_layers() {
+        let (on, big) = (GarmentRefitConfig::default(), body(2.2));
+        let (bikini, jacket, hoodie, tee) = ((0xA997_270C, 1), (0xB82D_0DBA, 2), (0x70D4_BE6A, 3), (0xB717_4333, 4));
+        let at = |worn: &[(u32, u32)]| open_over_bra(worn, Some(&big), &on);
+        assert!(at(&[bikini, jacket]) && at(&[hoodie, bikini]) && at(&[(0x1FA3_2872, 5), jacket]));
+        assert!(!at(&[jacket]) && !at(&[bikini]) && !at(&[bikini, tee]) && !at(&[(0xA997_270C, GAME_BRA), jacket]));
+        assert!(!for_clothes(&[bikini.0, jacket.0], Some(&big), &on).layered);
+        assert!(!open_over_bra(&[bikini, jacket], Some(&body(1.0)), &on) && !open_over_bra(&[bikini, jacket], None, &on));
+        let off = GarmentRefitConfig { jacket_room: false, ..on };
+        assert!(!open_over_bra(&[bikini, jacket], Some(&big), &off));
+    }
 
     fn body(breasts: f32) -> BodyPreset {
         let mut p = BodyPreset::stock("x", body_core::BodyGender::Female);

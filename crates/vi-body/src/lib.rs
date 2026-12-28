@@ -998,7 +998,9 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     open_chest::open_up(&worn);
                 }
                 let mut room = skin_room::for_clothes(&slots, desired.as_ref(), &refit);
-                in_jackets.push((row.ped, room.layered));
+                let pairs: Vec<(u32, u32)> = worn.iter().filter(|p| p.item != 0).map(|p| (p.slot, p.item)).collect();
+                let over_bra = cloth_marks::cloth_mod() && skin_room::open_over_bra(&pairs, desired.as_ref(), &refit);
+                in_jackets.push((row.ped, room.layered || over_bra));
                 // The shape for two layers is only right where both hang on the bones.
                 if room.layered && !cloth_marks::on_bones(row.ped) {
                     refit.jacket_room = false;

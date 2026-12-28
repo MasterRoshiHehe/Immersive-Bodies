@@ -204,13 +204,17 @@ struct Found {
     sitting: usize,
     /// The drawables of the tops, each with the size it was shown in. `None` where ogc-cloth cannot show another one.
     shown: Vec<(usize, Option<f32>)>,
+    /// How many points and faces each of them has: another top can come to lie at the same address.
+    meshes: Vec<(usize, usize)>,
+    /// How often this outfit was read, with breasts of this size.
+    times: usize,
     took_ms: f32,
 }
 
 /// `body`: her bones now and as made. `before`: what was found the last time. `hers`: she and her stand-in.
 fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, hers: &[usize], people: &[usize]) -> Found {
     let start = std::time::Instant::now();
-    let (mut out, mut tops, mut lies) = (Found::default(), Vec::new(), Vec::new());
+    let (mut out, mut tops, mut lies) = (Found { times: 1, ..Found::default() }, Vec::new(), Vec::new());
     let (mut own, along) = (skin::known(), skin::known_along());
     let points: Vec<usize> = own.iter().map(|l| l.points).collect();
     own.extend(skin::levels(pieces, &points));
@@ -244,6 +248,7 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
                 let sits = sits().and_then(|m| shape::look(&m).1);
                 out.sitting += usize::from(sits.is_some());
                 out.shown.push((at, size));
+                out.meshes.push((made.points.len(), made.faces.len()));
                 lies.extend(body.as_ref().and_then(|(now, rest)| Some((sits::posed(&made, &Ways::new(now, rest, &sits::brought(at)))?, made.faces.clone()))));
                 tops.push(sits.or_else(|| if lifted.is_empty() { None } else { shape::look(&whole()).1 }).unwrap_or(cloth));
             }
@@ -253,17 +258,18 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
     out.cells = shape::together(&tops.iter().map(|c| c.cells).collect::<Vec<_>>());
     out.cloth = Arc::new(tops);
     let mut stays: Option<Vec<skin::OnHer>> = None;
-    if let Some(b) = before.filter(|b| b.tops == out.tops && b.unread == 0 && b.shown == out.shown) {
-        // The same outfit again: the first reading stays, also in another pose. Else her skin would be made anew, and
-        // ogc-cloth would start over, for every way she stands.
+    if let Some(b) = before.filter(|b| b.tops == out.tops && b.unread == 0 && b.shown == out.shown && b.meshes == out.meshes) {
+        // The same outfit again: what was found stays, also in another pose. Else her skin would be made anew, and
+        // ogc-cloth would start over, for every way she stands. Only at first can it be wrong, while the meshes load, and
+        // the edges are taken once from where ogc-cloth has lifted them to.
         let same_size = match (&b.now, &body) { (Some(a), Some((b, _))) => a.same_size(b), (None, None) => true, _ => false };
-        if let (Some(old), Some(new)) = (&b.cells, &out.cells)
-            && same_size
-            && shape::alike(old, new)
-            && shape::ends_alike(&b.cloth, &out.cloth)
-        {
-            (out.cells, out.cloth) = (b.cells, b.cloth.clone());
-            stays = own.iter().map(|l| b.own.iter().find(|o| o.0.points == l.points).cloned()).collect();
+        if b.cells.is_some() && out.cells.is_some() && same_size {
+            out.times = b.times + 1;
+            let lifted = shape::is_lifted(&b.cloth);
+            if b.is_sure() || (shape::alike(&b.cloth, &out.cloth) && (lifted || !shape::is_lifted(&out.cloth))) {
+                (out.cells, out.cloth) = (b.cells, b.cloth.clone());
+                stays = own.iter().map(|l| b.own.iter().find(|o| o.0.points == l.points).cloned()).collect();
+            }
         }
     }
     out.patch = Arc::new(shape::cells_at(&out.cloth, shape::patch()));
@@ -275,6 +281,17 @@ fn find(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found>, he
 }
 
 impl Found {
+    /// Read often enough that only another outfit, or breasts of another size, can change it.
+    fn is_sure(&self) -> bool {
+        self.cells.is_some() && self.times >= if shape::is_lifted(&self.cloth) { 2 } else { PLAY_MS.len() }
+    }
+
+    /// Does this have to be read again for a body like that? Once it is sure, only for breasts of another size: when she
+    /// walks or lifts an arm they are elsewhere all the time.
+    fn is_of_another(&self, look: &Now) -> bool {
+        self.now.as_ref().is_some_and(|now| if self.is_sure() { !now.same_size(look) } else { !now.same_body(look) })
+    }
+
     /// How tight the tops are in the size they are shown in: nothing as made, [`MOST_TIGHT`] in the smallest. `None` where
     /// they can only be shown as made.
     fn tight(&self) -> Option<f32> {
@@ -382,7 +399,7 @@ impl Watch {
         if self.looks.last().is_some_and(|l| !l.same_body(&look)) {
             self.looks.clear();
         }
-        if self.found.as_ref().and_then(|f| f.now.as_ref()).is_some_and(|f| !f.same_body(&look)) {
+        if self.found.as_ref().is_some_and(|f| f.is_of_another(&look)) {
             self.other += 1;
         } else {
             self.other = 0;
@@ -804,9 +821,38 @@ mod tests {
         let lifted = read(Some(&made));
         assert!(edge(&lifted).height.is_none() && edge(&lifted).edge < edge(&made).edge - 0.003, "{:?} {:?}", edge(&made), edge(&lifted));
         assert!((edge(&lifted).rim - edge(&made).rim).abs() < 0.002, "the skin goes no higher for it");
-        // From then on it stays, for the two would follow each other.
-        lift(0.014);
-        assert!(Arc::ptr_eq(&read(Some(&lifted)).cloth, &lifted.cloth));
+        // From then on it stays wherever ogc-cloth has the cloth: it has it elsewhere in every pose.
+        for by in [0.014, 0.030, 0.0] {
+            lift(by);
+            assert!(Arc::ptr_eq(&read(Some(&lifted)).cloth, &lifted.cloth), "{by}");
+        }
+    }
+
+    #[test]
+    fn once_it_is_sure_only_breasts_of_another_size_are_read_again() {
+        let mut m = Memory::default();
+        let (skin, top) = (m.drawable(&shell(0.0, f32::MAX)), m.drawable(&shell(0.003, middle())));
+        let her = m.person();
+        m.wear(her, &[skin, top]);
+        let mut found: Option<Found> = None;
+        for _ in 0..PLAY_MS.len() {
+            assert!(!found.as_ref().is_some_and(Found::is_sure));
+            found = Some(find(&pieces(her), None, found.as_ref(), &[her], &[her]));
+        }
+        let mut found = found.unwrap();
+        assert!(found.is_sure());
+        for size in [1.0, 2.3] {
+            found.now = Some(Now::like(size, 0.0));
+            // An arm up, a step, and the 2 % the game itself changes them by.
+            assert!(!found.is_of_another(&Now::like(size, 0.03)) && !found.is_of_another(&Now::like(size * 1.02, -0.03)));
+            assert!(found.is_of_another(&Now::like(size * 1.08, 0.0)), "{size}");
+        }
+        found.times = 1;
+        assert!(found.is_of_another(&Now::like(2.3, 0.03)), "not sure yet");
+        // Another top at the same address is no longer the same outfit.
+        (found.now, found.times) = (None, 9);
+        found.meshes[0].0 += 1;
+        assert_eq!(find(&pieces(her), None, Some(&found), &[her], &[her]).times, 1);
     }
 
     /// Run with `--ignored --nocapture`: what a frame, a scan and a change of clothes cost.
