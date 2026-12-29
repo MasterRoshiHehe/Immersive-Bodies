@@ -2776,6 +2776,24 @@ impl BodyPreset {
         }
     }
 
+    /// Takes over the shape of one muscle group only.
+    pub fn take_muscles_from(&mut self, src: &BodyPreset, group: MuscleGroup) {
+        for id in group.morphs() {
+            self.set_morph(id, src.get_morph(id));
+        }
+        let (b, s) = (&mut self.bones, &src.bones);
+        match group {
+            MuscleGroup::Legs => {
+                b.butt_bone_scale = s.butt_bone_scale;
+                b.thigh_bone_scale = s.thigh_bone_scale;
+                b.calf_bone_scale = s.calf_bone_scale;
+            }
+            MuscleGroup::Chest => b.breast_bone_scale = s.breast_bone_scale,
+            MuscleGroup::Waist => b.waist_bone_scale = s.waist_bone_scale,
+            MuscleGroup::Arms | MuscleGroup::Back => {}
+        }
+    }
+
     /// Takes over the shape of the breasts only, without the chest muscle below them.
     pub fn take_breasts_from(&mut self, src: &BodyPreset) {
         for id in
@@ -4119,6 +4137,67 @@ pub struct WorkoutProgress {
     /// How far the weight went past the game's heaviest: 0 is its level 4, 1 is level 10.
     #[serde(skip_serializing_if = "is_zero")]
     pub overweight: f32,
+    /// With gym training each muscle group goes its own way, and `muscle` is their average. `None`: never used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<MuscleGroups>,
+}
+
+/// The muscles one exercise can train. The order is part of `workout_progress.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuscleGroup {
+    Legs,
+    Chest,
+    Arms,
+    Back,
+    Waist,
+}
+
+impl MuscleGroup {
+    pub const ALL: [Self; 5] = [Self::Legs, Self::Chest, Self::Arms, Self::Back, Self::Waist];
+
+    /// The sliders that follow this group. Every other slider follows the average.
+    pub const fn morphs(self) -> &'static [&'static str] {
+        match self {
+            Self::Legs => &[
+                "gcbutt", "gcweightbutt", "gcmusclebutt", "gchipwidth", "gchipheight", "gcweighthip", "gcmusclehip",
+                "gcweightthigh", "gcmusclethigh", "gcweightcalf", "gcmusclecalf",
+            ],
+            Self::Chest => &[
+                "gcbreasts", "gcbreastheight", "gcbreastspacing", "gccleavage", "gcplasticbreasts", "gcchestheight",
+                "gcweightchest", "gcmusclechest", "gcweightshoulder", "gcmuscleshoulder",
+            ],
+            Self::Arms => &[
+                "gcweightupperarm", "gcmuscleupperarm", "gcmusclebiceps", "gcmuscletriceps", "gcweightforearm",
+                "gcmuscleforearm",
+            ],
+            Self::Back => &["gcweightback", "gcmuscleback", "gcweightneck", "gcmuscleneck"],
+            Self::Waist => &["gcweightmuffin", "gcweightbelly", "gcmusclebelly", "gcmusclemuffin"],
+        }
+    }
+}
+
+/// `0.0..=1.0` for each of `MuscleGroup::ALL`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MuscleGroups {
+    /// Off: the body follows the strength level as a whole, and the rest is kept for later.
+    pub on: bool,
+    /// What the body shows now, on its way to `trained`.
+    pub shown: [f32; 5],
+    pub trained: [f32; 5],
+    /// Days since the group was trained.
+    pub idle: [f32; 5],
+}
+
+impl MuscleGroups {
+    pub fn average(v: &[f32; 5]) -> f32 {
+        v.iter().sum::<f32>() / v.len() as f32
+    }
+
+    fn sanitized(self) -> Self {
+        let fix = |v: [f32; 5], most: f32| v.map(|x| if x.is_finite() { x.clamp(0.0, most) } else { 0.0 });
+        Self { on: self.on, shown: fix(self.shown, 1.0), trained: fix(self.trained, 1.0), idle: fix(self.idle, 1_000.0) }
+    }
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -4206,6 +4285,20 @@ pub struct WorkoutSave {
     pub banked_days: f32,
     /// The body at earlier times of the game's clock, oldest first, for when an older save is loaded.
     pub history: Vec<(i64, WorkoutProgress)>,
+    /// What was already taken over from the gym training script.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gym: Option<GymSeen>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GymSeen {
+    /// The script's running totals.
+    pub totals: [f32; 5],
+    /// The strength level (`0.0..=1.0`) last seen in the game.
+    pub level: f32,
+    /// An exercise came in since that level last went up.
+    pub reported: bool,
 }
 
 impl WorkoutSave {
@@ -4223,7 +4316,12 @@ impl WorkoutSave {
 impl WorkoutProgress {
     pub fn sanitized(self) -> Self {
         let fix = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-        Self { muscle: fix(self.muscle), fat: fix(self.fat), overweight: fix(self.overweight) }
+        Self {
+            muscle: fix(self.muscle),
+            fat: fix(self.fat),
+            overweight: fix(self.overweight),
+            groups: self.groups.map(MuscleGroups::sanitized),
+        }
     }
 }
 
@@ -5021,10 +5119,11 @@ mod tests {
         let after = store.fingerprint();
         assert_ne!(after, before);
         let p = WorkoutSave {
-            now: WorkoutProgress { muscle: 0.4, fat: 0.1, overweight: 0.0 },
+            now: WorkoutProgress { muscle: 0.4, fat: 0.1, ..Default::default() },
             clock: 1_700_000_000,
             banked_days: 0.5,
             history: vec![(1_699_000_000, WorkoutProgress { muscle: 0.2, ..Default::default() })],
+            gym: None,
         };
         store.save_workout_progress(CharacterSlot::Lucia, &p).unwrap();
         assert_eq!(store.load_workout_progress(CharacterSlot::Lucia), p);

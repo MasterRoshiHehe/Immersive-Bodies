@@ -13,7 +13,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleA,
-    GetModuleHandleExW, GetProcAddress,
+    GetModuleFileNameW, GetModuleHandleExW, GetProcAddress,
 };
 
 use crate::rva;
@@ -163,6 +163,18 @@ pub(crate) fn own_module() -> Option<HMODULE> {
     (!m.is_null()).then_some(m)
 }
 
+/// The body mod hooks the same places of the game. It may be loaded after this one, so its file counts too.
+fn body_mod_beside(me: HMODULE) -> bool {
+    const NAME: &str = "vi_body.asi";
+    if !unsafe { GetModuleHandleA(b"vi_body.asi\0".as_ptr()) }.is_null() {
+        return true;
+    }
+    let mut path = [0u16; 1024];
+    let n = unsafe { GetModuleFileNameW(me, path.as_mut_ptr(), path.len() as u32) } as usize;
+    let path = std::path::PathBuf::from(String::from_utf16_lossy(&path[..n.min(path.len())]));
+    path.parent().is_some_and(|folder| folder.join(NAME).is_file())
+}
+
 /// Called by VISE once the plugin is loaded, outside the loader lock.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
@@ -173,7 +185,12 @@ pub extern "C" fn ViceHookOnLoad() {
             return;
         }
     }
-    own_module();
+    let Some(me) = own_module() else { return };
+    if crate::ALONE && body_mod_beside(me) {
+        crate::init_logging();
+        tracing::info!("vi_body [vise]: vi_body.asi is installed and brings these pages and more, so nothing is done here");
+        return;
+    }
     if let Some((base, version)) = game() {
         return start(base, version);
     }

@@ -24,3 +24,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[features]
+# RaceMenu on its own: only the face, looks and body shape of the character you play. See src/alone.
+standalone = []

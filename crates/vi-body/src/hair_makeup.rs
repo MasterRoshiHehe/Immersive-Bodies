@@ -399,6 +399,13 @@ impl GenderCatalog {
     }
 }
 
+/// What was worn before hairstyles were only shown, and every slot that the shown ones have filled.
+#[derive(Clone, Debug, Default)]
+struct HairBefore {
+    worn: Vec<WornPiece>,
+    slots: HashSet<u32>,
+}
+
 #[derive(Clone, Debug)]
 enum PendingGroomApply {
     SetOption {
@@ -407,6 +414,11 @@ enum PendingGroomApply {
     },
     RestoreCategory {
         cat: GroomCategory,
+        run_after_ms: u64,
+    },
+    /// The hair as it was before styles were shown, see [`show_hair`].
+    HairAsBefore {
+        before: HairBefore,
         run_after_ms: u64,
     },
     ApplySnapshot {
@@ -439,12 +451,15 @@ struct HairMakeupState {
     tattoo_zone_items: HashMap<GroomCategory, HashSet<u32>>,
     pending: VecDeque<PendingGroomApply>,
     retries: u8,
+    /// While hairstyles are only shown.
+    hair_before: Option<HairBefore>,
 }
 
 impl PendingGroomApply {
     fn category(&self) -> Option<GroomCategory> {
         match self {
             Self::SetOption { cat, .. } | Self::RestoreCategory { cat, .. } => Some(*cat),
+            Self::HairAsBefore { .. } => Some(GroomCategory::Hairstyle),
             _ => None,
         }
     }
@@ -453,6 +468,7 @@ impl PendingGroomApply {
         match self {
             Self::SetOption { cat, .. } | Self::RestoreCategory { cat, .. } =>
                 old.category() == Some(*cat),
+            Self::HairAsBefore { .. } => old.category() == Some(GroomCategory::Hairstyle),
             Self::ClearAllBodyHair { .. } => matches!(old, Self::ClearAllBodyHair { .. })
                 || matches!(old.category(), Some(GroomCategory::ChestHair | GroomCategory::LegHair | GroomCategory::FullBodyHair)),
             Self::ApplySnapshot { face_only, .. } => {
@@ -2616,6 +2632,7 @@ fn with_state<R>(f: impl FnOnce(&mut HairMakeupState) -> R) -> R {
         tattoo_zone_items: HashMap::new(),
         pending: VecDeque::new(),
         retries: 0,
+        hair_before: None,
     });
     f(st)
 }
@@ -5454,6 +5471,37 @@ pub(crate) fn choices(cat: GroomCategory) -> (usize, Vec<String>) {
     })
 }
 
+/// What each choice of a category puts on: its `(item, variant)`, and the single pieces with their slots.
+pub(crate) fn pieces(cat: GroomCategory) -> Vec<(u32, u32, Vec<(u32, u32, u32)>)> {
+    with_state(|st| {
+        ensure_catalog_loaded(st);
+        (0..total_options(st, cat))
+            .filter_map(|i| get_option(st, cat, i))
+            .map(|o| (o.item, o.variant, o.leaf_pieces.clone()))
+            .collect()
+    })
+}
+
+/// Call before [`choose`] puts on a hairstyle that is only to be looked at. [`hair_as_before`] takes it off again, with
+/// its flowers and bands, and puts back what was worn, also what another mod had put on.
+pub(crate) fn show_hair(ped: usize, next: usize) {
+    let worn = wardrobe_naked::worn_pieces(ped);
+    with_state(|st| {
+        let new = get_option(st, GroomCategory::Hairstyle, next)
+            .map(|o| o.leaf_pieces.iter().map(|p| p.2).collect::<Vec<_>>())
+            .unwrap_or_default();
+        st.hair_before.get_or_insert_with(|| HairBefore { worn, slots: HashSet::from([SLOT_HAIR]) }).slots.extend(new);
+    });
+}
+
+pub(crate) fn hair_as_before(now_ms: u64) {
+    with_state(|st| {
+        if let Some(before) = st.hair_before.take() {
+            st.enqueue(PendingGroomApply::HairAsBefore { before, run_after_ms: now_ms.saturating_add(75) });
+        }
+    });
+}
+
 /// Whether a chosen piece is still being put on.
 pub(crate) fn is_putting_on() -> bool {
     STATE.try_lock().map_or(true, |st| st.as_ref().is_some_and(|st| !st.pending.is_empty()))
@@ -6396,6 +6444,7 @@ pub fn tick(now_ms: u64) {
         return;
     }
 
+    let mut shown_slots: HashSet<u32> = HashSet::new();
     let job = with_state(|st| match st.pending.front().cloned() {
         Some(PendingGroomApply::SetOption { cat, run_after_ms }) if now_ms >= run_after_ms => {
             let opt = get_option(st, cat, idx_val(st, cat)).cloned();
@@ -6434,6 +6483,11 @@ pub fn tick(now_ms: u64) {
             };
             Some((cat, None, Some(orig), Vec::new()))
         }
+        Some(PendingGroomApply::HairAsBefore { before, run_after_ms }) if now_ms >= run_after_ms => {
+            let orig = before.worn.iter().copied().filter(|w| before.slots.contains(&w.slot)).collect();
+            shown_slots = before.slots;
+            Some((GroomCategory::Hairstyle, None, Some(orig), Vec::new()))
+        }
         _ => None,
     });
     let Some((cat, opt_opt, restore_opt, orig_strand)) = job else {
@@ -6448,6 +6502,7 @@ pub fn tick(now_ms: u64) {
                     match p {
                         PendingGroomApply::SetOption { run_after_ms, .. }
                         | PendingGroomApply::RestoreCategory { run_after_ms, .. }
+                    | PendingGroomApply::HairAsBefore { run_after_ms, .. }
                         | PendingGroomApply::ApplySnapshot { run_after_ms, .. }
                         | PendingGroomApply::ClearAllBodyHair { run_after_ms } => {
                             *run_after_ms = now_ms.saturating_add(100);
@@ -6728,7 +6783,7 @@ pub fn tick(now_ms: u64) {
                 let matches_zone = if is_tattoo_category(cat) {
                     tattoo_items_to_clear.contains(&p.item)
                 } else {
-                    clear_slots.contains(&p.slot)
+                    clear_slots.contains(&p.slot) || shown_slots.contains(&p.slot)
                 };
                 if matches_zone && removed_items.insert(p.item) {
                     steps.push(Step {
@@ -6736,6 +6791,14 @@ pub fn tick(now_ms: u64) {
                         variant: p.variant,
                         add: false,
                     });
+                }
+            }
+            // The last shown style may still be on its way.
+            if let Some((prev_ids, _)) = prev_applied.as_ref().filter(|_| !shown_slots.is_empty()) {
+                for &pit in prev_ids {
+                    if pit != 0 && !orig_pieces.iter().any(|p| p.item == pit) && removed_items.insert(pit) {
+                        steps.push(Step { item: pit, variant: BASE_VARIANT, add: false });
+                    }
                 }
             }
             for p in orig_pieces {
@@ -6797,6 +6860,7 @@ pub fn tick(now_ms: u64) {
                 match p {
                     PendingGroomApply::SetOption { run_after_ms, .. }
                     | PendingGroomApply::RestoreCategory { run_after_ms, .. }
+                    | PendingGroomApply::HairAsBefore { run_after_ms, .. }
                     | PendingGroomApply::ApplySnapshot { run_after_ms, .. }
                     | PendingGroomApply::ClearAllBodyHair { run_after_ms } => {
                         *run_after_ms = now_ms.saturating_add(160);

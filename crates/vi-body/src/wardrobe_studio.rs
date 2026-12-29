@@ -43,8 +43,11 @@ use crate::state;
 use crate::wardrobe_cam::{self, ZoomZone};
 use crate::wardrobe_naked;
 
+#[cfg(not(feature = "standalone"))]
 mod outfit_data;
+#[cfg_attr(feature = "standalone", path = "alone/outfit_menu.rs")]
 mod outfit_menu;
+#[cfg(not(feature = "standalone"))]
 mod outfit_trunk;
 pub(crate) mod race_menu;
 
@@ -1077,6 +1080,7 @@ unsafe extern "system" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u3
     if let Some(at) = typed_label(hash).filter(|&at| unsafe { (*at)[0] } != 0) {
         return at as *const c_char;
     }
+    #[cfg(not(feature = "standalone"))]
     outfit_trunk::note_text(hash);
     let orig = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
     if orig != 0 {
@@ -5875,7 +5879,9 @@ fn leave_body_tab(reason: &str) {
 pub fn tick(now_ms: u64) {
     place_waiting_push_event_hook(now_ms);
     // Drain any queued save/delete/reset feed toast safely on the game script thread.
-    if let Some((title, body)) = PENDING_TOAST.try_lock().ok().and_then(|mut g| g.take()) {
+    if let Some((title, body)) = PENDING_TOAST.try_lock().ok().and_then(|mut g| g.take())
+        && !crate::ALONE
+    {
         unsafe {
             let _ = rva::post_feed_toast(&title, &body, 3.0);
         }
@@ -6028,6 +6034,10 @@ pub fn tick(now_ms: u64) {
                 return;
             }
         }
+    }
+    // Alone, the game's wardrobe has nothing of ours in it.
+    if crate::ALONE {
+        return;
     }
     // Auto-sync into Body Studio if the Xbox title's live `SHOP_ROOT` just populated our Body Studio
     // categories or slider rows (e.g. after returning from a clothing subcategory or switching tabs).
@@ -7528,6 +7538,9 @@ fn inject_or_sync_root(
 /// Lazily injects our native `"Body Studio"` tab (`0xBEBE_6000`) and `OUTFITS -> Naked` into BOTH
 /// the Xbox title Safehouse Wardrobe `CatalogRoot`s: `0xD1F7_F979` (Lucia/Mandy/Vicki) and `0x5843_69CB` (Jason).
 fn ensure_wardrobe_tab_injected() {
+    if crate::ALONE {
+        return;
+    }
     let mut tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
     let b = base();
     if b == 0 {
@@ -7586,6 +7599,13 @@ fn read_path(path_arr: usize) -> (u32, [u32; 3]) {
 unsafe extern "win64" fn hook_cat_subcats(catalog: u32, path_arr: usize, flags: u32) -> usize {
     let mut resync_tabs = false;
     let mut shop_looks = false;
+    if crate::ALONE {
+        // This hook is the only look into the shop's page then.
+        let ctx = current_script_ctx();
+        if ctx != 0 {
+            SHOP_CTX.store(ctx, Ordering::Release);
+        }
+    }
     if catalog != 0 {
         let page_live = resolve_live_shop_root(0).is_some_and(|(_, r, _)| is_valid_ptr(r));
         if is_wardrobe_catalog(catalog) {
@@ -7860,6 +7880,7 @@ unsafe extern "win64" fn hook_ui_push_event(mgr: usize, channel: u32, ev_ptr: *c
         }
         if let Some(ev) = unsafe { rd::<[u32; 6]>(ev_ptr as usize) } {
             // The outfit menu lies over the page. What it wants from the page goes past this hook.
+            #[cfg(not(feature = "standalone"))]
             if outfit_trunk::is_covered() && outfit_trunk::is_players(ev[0]) {
                 return;
             }
@@ -8297,6 +8318,40 @@ unsafe extern "win64" fn hook_ui_push_event(mgr: usize, channel: u32, ev_ptr: *c
     orig(mgr, channel, ev_ptr);
 }
 
+/// Only what tells which shop or wardrobe is open. The pages themselves stay the game's.
+#[cfg(feature = "standalone")]
+pub fn install(base_addr: usize) {
+    let text = base_addr + rva::RVA_TEXT_LOOKUP;
+    let is = unsafe { std::slice::from_raw_parts(text as *const u8, rva::ENTRY_TEXT_LOOKUP.len()) };
+    // Read, not hooked. Another mod's hook in it is fine.
+    if is == rva::ENTRY_TEXT_LOOKUP || is[0] == 0xE9 || is.starts_with(&[0xFF, 0x25, 0, 0, 0, 0]) {
+        ORIG_TEXT_LOOKUP.store(text, Ordering::Release);
+    } else {
+        tracing::warn!("vi_body: the game's text lookup looks different, names of hair and make-up are missing");
+    }
+    // Clothes, hair and make-up are only put on through the game's own functions behind this lock.
+    let unlock = (base_addr + RVA_NATIVES_UNLOCK_FN) as *const u8;
+    let is = unsafe { std::slice::from_raw_parts(unlock, NATIVES_UNLOCK_ENTRY.len()) };
+    let known = is == NATIVES_UNLOCK_ENTRY || is[0] == 0xE9 || is.starts_with(&[0xFF, 0x25, 0, 0, 0, 0]);
+    HAVE_NATIVES_UNLOCK.store(known, Ordering::Release);
+    if !known {
+        tracing::warn!("vi_body: the game's lock of its functions looks different, looks can not be changed");
+    }
+    match unsafe {
+        detour::detour_or_chain(
+            base_addr + RVA_CAT_SUBCATS,
+            SUBCATS_ENTRY,
+            &[],
+            hook_cat_subcats as *const () as usize,
+            &ORIG_SUBCATS,
+        )
+    } {
+        Ok(mode) => tracing::info!("vi_body: shop list hook placed ({mode})"),
+        Err(e) => tracing::warn!("vi_body: shop list hook failed: {e}"),
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
 pub fn install(base_addr: usize) {
     set_local_label(TXT_TAB_BODY, "Body Studio");
     for cat in StudioCategory::ALL {

@@ -9,9 +9,15 @@
 //! 2. **Pause Menu → `Mod Settings` → `Body Studio`** (`mod_settings.rs`): 4 tabs of native Rockstar
 //!    sliders & toggles for all 4 characters (`Mandy`, `Vicky`, `Lucia`, `Jason`) from anywhere.
 
+#![cfg_attr(feature = "standalone", allow(dead_code, unused_imports))]
+
+#[cfg_attr(feature = "standalone", path = "alone/accessory_guard.rs")]
 mod accessory_guard;
+#[cfg(not(feature = "standalone"))]
 mod arm_bend;
+#[cfg(not(feature = "standalone"))]
 mod arm_room;
+#[cfg(not(feature = "standalone"))]
 mod arm_side;
 mod live_preview;
 mod body_details;
@@ -20,53 +26,83 @@ mod char_catalog;
 mod char_mix;
 mod char_people;
 mod chest_fit;
+#[cfg_attr(feature = "standalone", path = "alone/cloth_marks.rs")]
 mod cloth_marks;
 mod detour;
 mod face_bones;
 mod face_lips;
 mod face_mesh;
 mod female_skin_table;
+mod hair_growth;
 mod hair_makeup;
+#[cfg(not(feature = "standalone"))]
 mod hand_contact;
+#[cfg(not(feature = "standalone"))]
 mod breast_inner;
+#[cfg(not(feature = "standalone"))]
 mod breast_meet;
+#[cfg(not(feature = "standalone"))]
 mod soft_points;
+#[cfg_attr(feature = "standalone", path = "alone/physics_presets.rs")]
 mod physics_presets;
+#[cfg_attr(feature = "standalone", path = "alone/jiggle.rs")]
 mod jiggle;
+#[cfg_attr(feature = "standalone", path = "alone/layers.rs")]
 mod layers;
+#[cfg_attr(feature = "standalone", path = "alone/mod_settings.rs")]
 mod mod_settings;
 mod morphs;
 mod obody_naked;
 mod obody_target;
+#[cfg_attr(feature = "standalone", path = "alone/obody_ui.rs")]
 mod obody_ui;
+mod gym;
 mod outfitters;
+#[cfg(not(feature = "standalone"))]
 mod pose_dump;
 mod runner_callback;
+#[cfg_attr(feature = "standalone", path = "alone/saved_look.rs")]
 mod saved_look;
+#[cfg_attr(feature = "standalone", path = "alone/skin_room.rs")]
 mod skin_room;
+#[cfg_attr(feature = "standalone", path = "alone/open_chest.rs")]
 mod open_chest;
 mod rva;
 mod sdk;
 mod state;
+#[cfg_attr(feature = "standalone", path = "alone/underwear.rs")]
 mod underwear;
+#[cfg(not(feature = "standalone"))]
 mod underwear_keep;
 mod vise_host;
 mod wardrobe_cam;
 mod wardrobe_naked;
 mod wardrobe_studio;
+#[cfg_attr(feature = "standalone", path = "alone/workout.rs")]
 mod workout;
+#[cfg(not(feature = "standalone"))]
 mod game_script;
+#[cfg_attr(feature = "standalone", path = "alone/breast_support.rs")]
 mod breast_support;
+#[cfg_attr(feature = "standalone", path = "alone/bridge.rs")]
 mod bridge;
 mod cost;
+#[cfg_attr(feature = "standalone", path = "alone/sag_shape.rs")]
 mod sag_shape;
+#[cfg_attr(feature = "standalone", path = "alone/garment_fixes.rs")]
 mod garment_fixes;
+#[cfg(not(feature = "standalone"))]
 mod sun_exposure;
+#[cfg_attr(feature = "standalone", path = "alone/tan.rs")]
 mod tan;
 mod tan_data;
+#[cfg(not(feature = "standalone"))]
 mod tan_select;
+#[cfg_attr(feature = "standalone", path = "alone/top_press.rs")]
 mod top_press;
+#[cfg_attr(feature = "standalone", path = "alone/stay_bare.rs")]
 mod stay_bare;
+#[cfg_attr(feature = "standalone", path = "alone/tattoo_topless.rs")]
 mod tattoo_topless;
 
 use std::collections::HashMap;
@@ -77,6 +113,10 @@ use std::sync::{Mutex, Once, OnceLock};
 use std::time::Instant;
 
 use body_core::{BodyDetails, BodyPreset, CharacterSlot, LipSculpt};
+
+/// RaceMenu on its own (`--features standalone`): face, looks and body shape of the character you play, in a folder of
+/// its own. What belongs to clothes, body physics, other people and nudity is replaced by the empty modules in `alone`.
+pub(crate) const ALONE: bool = cfg!(feature = "standalone");
 
 struct ShowerOutfitGuard {
     slot: Option<CharacterSlot>,
@@ -119,6 +159,9 @@ fn has_active_shower_outfit_restore(slot: CharacterSlot, now_ms: u64) -> bool {
 }
 
 fn record_clothed_outfit_for_shower(slot: CharacterSlot, cur_worn: &[wardrobe_naked::WornPiece]) {
+    if ALONE {
+        return; // What is worn after a shower is the game's own business then.
+    }
     let clothes: Vec<wardrobe_naked::WornPiece> = cur_worn
         .iter()
         .copied()
@@ -584,6 +627,7 @@ fn log_player_non_body_pieces(stage: &'static str, ped: usize, slot: CharacterSl
 }
 
 /// Worn pieces for a clip report, body parts included. `labels` looks up shop names (script thread only).
+#[cfg(not(feature = "standalone"))]
 fn report_pieces(worn: &[wardrobe_naked::WornPiece], labels: bool) -> Vec<garment_fixes::ReportPiece> {
     worn.iter()
         .filter(|p| p.item != 0)
@@ -600,8 +644,14 @@ fn report_pieces(worn: &[wardrobe_naked::WornPiece], labels: bool) -> Vec<garmen
         .collect()
 }
 
+#[cfg(feature = "standalone")]
+fn report_pieces(_: &[wardrobe_naked::WornPiece], _: bool) -> Vec<garment_fixes::ReportPiece> {
+    Vec::new()
+}
+
 /// Answers clip-report.asi: what the player wears and how the body is shown (clip_report_state.json).
 /// Script thread only (worn pieces, shop labels).
+#[cfg(not(feature = "standalone"))]
 fn answer_clip_report(root: &std::path::Path, nonce: &str) {
     let player = rva::local_player_ped();
     let slot = player.and_then(rva::identify_ped);
@@ -663,7 +713,7 @@ fn init_logging() {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
-    let log_path = log_dir.join("vi-body.log");
+    let log_path = log_dir.join(if ALONE { "racemenu.log" } else { "vi-body.log" });
     if let Ok(file) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
         let _ = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -704,6 +754,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         let root = state::store_root();
         garment_fixes::poll_fixes(now, &root);
         breast_support::poll(now, &root);
+        #[cfg(not(feature = "standalone"))]
         if let Some(nonce) = garment_fixes::new_request(&root) {
             answer_clip_report(&root, &nonce);
         }
@@ -1875,7 +1926,8 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
         let has_sdk = sdk::init();
 
         sdk::host_log(&format!(
-            "VI Body Studio v{} initializing (base={base:#x}, tls={tls_index}, sdk={has_sdk}, store={})",
+            "{} v{} initializing (base={base:#x}, tls={tls_index}, sdk={has_sdk}, store={})",
+            if ALONE { "RaceMenu, standalone, from VI Body Studio" } else { "VI Body Studio" },
             env!("CARGO_PKG_VERSION"),
             root.display()
         ));
@@ -1884,10 +1936,13 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
         body_details::install(base);
         bones::install(base);
         face_lips::install(base);
-        wardrobe_cam::install(base);
+        // Alone, the game's own wardrobe and its camera are left as they are.
+        if !ALONE {
+            wardrobe_cam::install(base);
+            obody_target::install(base);
+        }
         wardrobe_studio::install(base);
         wardrobe_naked::install_stream_hook(base);
-        obody_target::install(base);
         obody_naked::install(base);
         obody_ui::install(base);
         accessory_guard::install(base);
@@ -1915,7 +1970,11 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
             Err(e) => tracing::warn!("vi_body: scrThread::UpdateAll hook failed: {e}"),
         }
 
-        tracing::info!("vi_body: initialized cleanly (Wardrobe 'Body Studio' tab + Pause Menu > Mod Settings)");
+        if ALONE {
+            tracing::info!("vi_body: initialized cleanly, for RaceMenu on its own");
+        } else {
+            tracing::info!("vi_body: initialized cleanly (Wardrobe 'Body Studio' tab + Pause Menu > Mod Settings)");
+        }
     });
 }
 

@@ -571,15 +571,15 @@ pub fn update_desired_details() {
     let enabled = state::is_enabled();
     for slot in CharacterSlot::ALL {
         let (bits, fp_bits, app_bits) = if enabled {
-            state::render_preset(slot)
-                .map(|p| {
-                    (
-                        p.details.pack_u64(),
-                        p.details.pack_facepaint_u32(),
-                        p.details.pack_appearance_u32(),
-                    )
-                })
-                .unwrap_or((0, 0, 0))
+            let mut details = state::render_preset(slot).map(|p| p.details).unwrap_or_default();
+            if !state::is_edited(slot) {
+                crate::hair_growth::apply(slot, &mut details);
+            }
+            (
+                details.pack_u64(),
+                details.pack_facepaint_u32(),
+                details.pack_appearance_u32(),
+            )
         } else {
             (0, 0, 0)
         };
@@ -5364,6 +5364,7 @@ mod tests {
         assert_eq!((of(&v, 0x3167_B718), of(&v, 0xFB86_8AB3)), (None, None));
     }
 
+    #[cfg(not(feature = "standalone"))]
     #[test]
     fn dynamic_head_tan_matches_the_neck_and_gets_its_carrier() {
         let full = crate::tan_data::UPPER_LAYERS.iter().position(|l| l.layer == 0xEB27_9B01).unwrap();

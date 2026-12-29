@@ -16,11 +16,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use body_core::{CarryOver, WorkoutConfig, WorkoutProgress, WorkoutSave};
+use body_core::{CarryOver, MuscleGroups, WorkoutConfig, WorkoutProgress, WorkoutSave};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::game_script;
+use crate::{game_script, gym};
 use crate::state::{self, WORKOUT_LEADS};
 use crate::wardrobe_studio::read_safe;
 
@@ -82,6 +82,8 @@ const HISTORY_LEN: usize = 64;
 const SETTLE_MS: u64 = 60_000;
 /// A jump only counts when no save was loaded shortly after it.
 const JUMP_CHECK_MS: u64 = 10_000;
+/// An exercise the script heard of is in its file by then.
+const REPORT_MS: u64 = 60_000;
 /// The game's clock runs 30 times as fast as ours. Only used when it cannot be read.
 const CLOCK_SPEED: f32 = 30.0;
 
@@ -165,7 +167,7 @@ impl Physique {
             Some(_) => done / STEPS_TO_TEN,
         };
         let muscle = carry_over.filter(|_| jacked.is_some()).map_or(muscle, |c| c.apply(muscle));
-        WorkoutProgress { muscle, fat: self.weight as f32 / STEPS_TO_TEN, overweight: 0.0 }.sanitized()
+        WorkoutProgress { muscle, fat: self.weight as f32 / STEPS_TO_TEN, ..Default::default() }.sanitized()
     }
 }
 
@@ -270,24 +272,39 @@ fn towards(now: f32, goal: f32, up: f32, down: f32) -> f32 {
     if goal > now { (now + up).min(goal) } else { (now - down).max(goal) }
 }
 
+/// Each muscle group on its way, and the average the rest of the body follows.
+fn muscles(now: WorkoutProgress, goal: WorkoutProgress, up: f32, down: f32) -> (f32, Option<MuscleGroups>) {
+    let (Some(mut g), Some(to)) = (now.groups.filter(|g| g.on), goal.groups) else {
+        return (towards(now.muscle, goal.muscle, up, down), now.groups);
+    };
+    for (shown, to) in g.shown.iter_mut().zip(to.shown) {
+        *shown = towards(*shown, to, up, down);
+    }
+    (MuscleGroups::average(&g.shown), Some(g))
+}
+
 /// `share` is the part of a full change to the muscular preset. Fat comes a little faster than muscle, everything goes
 /// half as fast as it came.
 fn grow(now: WorkoutProgress, goal: WorkoutProgress, share: f32) -> WorkoutProgress {
     let fat = share / 0.7;
+    let (muscle, groups) = muscles(now, goal, share, share / 2.0);
     WorkoutProgress {
-        muscle: towards(now.muscle, goal.muscle, share, share / 2.0),
+        muscle,
         fat: towards(now.fat, goal.fat, fat, fat / 2.0),
         overweight: now.overweight,
+        groups,
     }
 }
 
 /// The older way (`days` 0): the same pace in every direction, by play time.
 fn advance(now: WorkoutProgress, goal: WorkoutProgress, minutes: f32, dt_ms: u64) -> WorkoutProgress {
     let step = dt_ms as f32 / (minutes * 60_000.0);
+    let (muscle, groups) = muscles(now, goal, step, step);
     WorkoutProgress {
-        muscle: towards(now.muscle, goal.muscle, step, step),
+        muscle,
         fat: towards(now.fat, goal.fat, step, step),
         overweight: now.overweight,
+        groups,
     }
 }
 
@@ -298,7 +315,14 @@ fn needs_redraw(drawn: WorkoutProgress, now: WorkoutProgress, goal: WorkoutProgr
 }
 
 fn largest_change(a: WorkoutProgress, b: WorkoutProgress) -> f32 {
-    (a.muscle - b.muscle).abs().max((a.fat - b.fat).abs())
+    let on = |p: WorkoutProgress| p.groups.filter(|g| g.on).map(|g| g.shown);
+    let groups = match (on(a), on(b)) {
+        (Some(a), Some(b)) => a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max),
+        (None, None) => 0.0,
+        // The switch itself: drawn at once.
+        _ => 1.0,
+    };
+    (a.muscle - b.muscle).abs().max((a.fat - b.fat).abs()).max(groups)
 }
 
 /// One lead's body in time.
@@ -310,6 +334,10 @@ struct Growth {
     goal: Option<WorkoutProgress>,
     /// The game's weight is as high as it goes.
     heaviest: bool,
+    /// Days a muscle group takes from full to nothing, see `gym`.
+    fade_days: f32,
+    /// Since when the strength level is higher with no exercise to go with it.
+    unexplained: Option<u64>,
     /// Nothing was ever saved for this lead: the body starts where the training already is, instead of growing there.
     fresh: bool,
     /// Until then the clock is ignored, and afterwards only taken over.
@@ -334,7 +362,43 @@ impl Growth {
     /// The goal with the weight levels the game does not know.
     fn aim(&self) -> Option<WorkoutProgress> {
         let over = self.save.now.overweight;
-        self.goal.map(|g| WorkoutProgress { fat: (g.fat + over * STEPS_ADDED / STEPS_TO_TEN).min(1.0), overweight: over, ..g })
+        // With gym training the groups say where the muscles go, not the strength level.
+        let groups = self.save.now.groups.map(|g| if g.on { MuscleGroups { shown: g.trained, ..g } } else { g });
+        let trained = groups.filter(|g| g.on).map(|g| MuscleGroups::average(&g.trained));
+        self.goal.map(|g| WorkoutProgress {
+            muscle: trained.unwrap_or(g.muscle),
+            fat: (g.fat + over * STEPS_ADDED / STEPS_TO_TEN).min(1.0),
+            overweight: over,
+            groups,
+        })
+    }
+
+    /// What only counts the days: the weight past the game's own levels, and muscles nobody trains.
+    fn count_days(&mut self, cfg: &WorkoutConfig, days: f32) {
+        self.count_weight(cfg, days);
+        gym::fade(&mut self.save.now, self.fade_days, days);
+    }
+
+    /// What was trained in the gym since the last look. Waits until the save game is known.
+    fn train(&mut self, i: usize, feed: Option<gym::Feed>, now_ms: u64) -> bool {
+        let Some(feed) = feed else { return gym::take(&mut self.save, false, [0.0; 5], 0.0) };
+        self.fade_days = feed.fade_days;
+        match self.goal {
+            Some(goal) if !self.fresh && self.jump.is_none() && self.settling.is_none_or(|until| now_ms >= until) => {
+                // The game can count an exercise before the script's file tells which one it was.
+                let seen = self.save.gym.filter(|_| self.save.now.groups.is_some_and(|g| g.on));
+                let waits = seen.filter(|s| !s.reported && s.totals == feed.totals[i] && goal.muscle > s.level);
+                let level = match waits {
+                    Some(s) if now_ms - *self.unexplained.get_or_insert(now_ms) < REPORT_MS => s.level,
+                    _ => {
+                        self.unexplained = None;
+                        goal.muscle
+                    }
+                };
+                gym::take(&mut self.save, feed.on, feed.totals[i], level)
+            }
+            _ => false,
+        }
     }
 
     /// The game gives no sign of eating on once the weight is at its top, so there the days count: one level for each
@@ -389,7 +453,7 @@ impl Growth {
         }
         let Some(clock) = clock else {
             let days = dt_ms as f32 * CLOCK_SPEED / (DAY * 1_000) as f32;
-            self.count_weight(cfg, days);
+            self.count_days(cfg, days);
             if by_days {
                 self.save.now = grow(self.save.now, goal, days / cfg.days);
             }
@@ -428,7 +492,7 @@ impl Growth {
             }
             if slept >= NIGHT {
                 let days = slept as f32 / DAY as f32;
-                self.count_weight(cfg, days);
+                self.count_days(cfg, days);
                 let goal = self.aim().unwrap_or(goal);
                 if by_days {
                     self.save.now = grow(self.save.now, goal, (self.save.banked_days + days) / cfg.days);
@@ -440,7 +504,7 @@ impl Growth {
             }
         }
         if passed > 0 {
-            self.count_weight(cfg, passed as f32 / DAY as f32);
+            self.count_days(cfg, passed as f32 / DAY as f32);
         }
         if passed > 0 && by_days {
             let days = passed as f32 / DAY as f32;
@@ -557,6 +621,7 @@ fn after_reset(root: &std::path::Path, result: &Result<String, String>) {
                 let g = &mut all[0];
                 g.save.now = WorkoutProgress::default();
                 g.save.banked_days = 0.0;
+                g.save.gym = None;
                 g.drawn = g.save.now;
                 state::store_workout_save(WORKOUT_LEADS[0], &g.save);
             });
@@ -587,13 +652,24 @@ pub(crate) fn start(image: usize) {
         let mut resetting = false;
         let Some(root) = state::body_root() else { return };
         // Both folders lie in the game folder: mods\body_studio and scripts\.data.
+        let gym_files = root.ancestors().nth(2).map(|p| (p.join("scripts/gym_training.luau"), p.join("scripts/.data/gym_training.json")));
+        let mut feed = None;
         let jacked_file = root.ancestors().nth(2).map(|p| p.join("scripts/.data/jacked.json"));
         loop {
             std::thread::sleep(POLL);
             polls = polls.wrapping_add(1);
+            if let Some(game) = root.ancestors().nth(2) {
+                crate::hair_growth::poll(game);
+            }
             // More Jacked's file stays behind when the mod is taken out, so only its running plugin counts.
             let jacked = jacked_file.as_ref().filter(|_| game_script::is_loaded(b"jacked.asi\0"));
             let jacked = jacked.map(|p| std::fs::read_to_string(p).unwrap_or_default());
+            // The script's file stays behind when the mod is taken out, so only a script that is there counts. A file that
+            // is being written keeps the last answer.
+            feed = match &gym_files {
+                Some((script, data)) if script.exists() => std::fs::read_to_string(data).ok().and_then(|t| gym::parse(&t)).or(feed),
+                _ => None,
+            };
             let wants_reset = !resetting && root.join("reset_training.json").exists();
             for (i, slot) in WORKOUT_LEADS.into_iter().enumerate() {
                 let name = slot.display_name();
@@ -616,6 +692,9 @@ pub(crate) fn start(image: usize) {
                 }
                 let (settled, goal) = with_growth(|all| {
                     all[i].set_goal(goal, heaviest, now_ms());
+                    if cfg.enabled && all[i].train(i, feed, now_ms()) {
+                        tracing::info!("vi_body [gym]: {name}: {:?}", all[i].save.now.groups);
+                    }
                     let settled = all[i].settling.is_none_or(|until| now_ms() + SETTLE_MS >= until + 10_000);
                     (settled, all[i].aim())
                 });
@@ -850,7 +929,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_full_change_takes_the_chosen_days_and_shows_after_sleep() {
-        let full = WorkoutProgress { muscle: 1.0, fat: 1.0, overweight: 0.0 };
+        let full = WorkoutProgress { muscle: 1.0, fat: 1.0, ..Default::default() };
         let mut g = settled(WorkoutProgress::default(), full);
         let mut ms = SETTLE_MS;
         live(&mut g, &mut ms, 16, 0);
@@ -962,6 +1041,89 @@ pub(crate) mod tests {
             g.step(&by_minutes, None, 0, 1_000);
         }
         assert!((g.save.now.muscle - 0.5).abs() < 1e-3);
+    }
+
+    fn feed(legs: f32) -> Option<gym::Feed> {
+        Some(gym::Feed { on: true, fade_days: 60.0, totals: [[legs, 0.0, 0.0, 0.0, 0.0], [0.0; 5]] })
+    }
+
+    #[test]
+    fn a_trained_group_grows_alone_and_an_older_save_takes_it_back() {
+        let cfg = WorkoutConfig::default();
+        let level = WorkoutProgress { muscle: 0.2, ..Default::default() };
+        let mut g = settled(level, level);
+        let mut ms = SETTLE_MS;
+        assert!(!g.train(0, None, ms));
+        assert!(g.train(0, feed(0.0), ms));
+        live(&mut g, &mut ms, 16, 8);
+        let before = g.save.clone();
+        assert!((before.now.muscle - 0.2).abs() < 1e-3);
+
+        assert!(g.train(0, feed(0.05), ms));
+        assert!(g.train(0, feed(0.1), ms));
+        assert_eq!(g.aim().unwrap().groups.unwrap().shown[0], g.save.now.groups.unwrap().trained[0]);
+        live(&mut g, &mut ms, 16, 8);
+        let shown = g.save.now.groups.unwrap().shown;
+        assert!((shown[0] - (0.2 + 1.0 / 14.0)).abs() < 1e-3, "as slowly as everything grows: {shown:?}");
+        assert!(shown[1..].iter().all(|v| (v - 0.2).abs() < 1e-3), "{shown:?}");
+        assert!((g.save.now.muscle - MuscleGroups::average(&shown)).abs() < 1e-6);
+        live(&mut g, &mut ms, 16, 8);
+        assert!((g.save.now.groups.unwrap().shown[0] - 0.3).abs() < 0.02);
+
+        // Back to the save before that training: it is gone, and the running totals do not give it again.
+        g.settle(ms);
+        assert!(!g.train(0, feed(0.1), ms), "the save is not known yet");
+        ms += SETTLE_MS;
+        assert_eq!(g.step(&cfg, Some(before.clock), ms, 100), Event::OlderSave { found: true });
+        assert!(!g.train(0, feed(0.1), ms));
+        assert!((g.save.now.groups.unwrap().trained[0] - 0.2).abs() < 1e-3, "{:?}", g.save.now);
+    }
+
+    #[test]
+    fn a_workout_nobody_reported_trains_everything_after_a_while() {
+        let at = |muscle| WorkoutProgress { muscle, ..Default::default() };
+        let mut g = settled(at(0.2), at(0.2));
+        let ms = SETTLE_MS;
+        g.train(0, feed(0.0), ms);
+        let trained = |g: &Growth| g.save.now.groups.unwrap().trained.map(|v| (v * 100.0).round() / 100.0);
+        g.goal = Some(at(0.24));
+        assert!(!g.train(0, feed(0.0), ms + 1_000));
+        // The report comes late: only the legs get it.
+        assert!(g.train(0, feed(0.05), ms + 5_000));
+        assert_eq!(trained(&g), [0.25, 0.2, 0.2, 0.2, 0.2]);
+        g.goal = Some(at(0.28));
+        assert!(!g.train(0, feed(0.05), ms + 10_000));
+        assert!(!g.train(0, feed(0.05), ms + 10_000 + REPORT_MS - 1));
+        assert!(g.train(0, feed(0.05), ms + 10_000 + REPORT_MS));
+        assert_eq!(trained(&g), [0.29, 0.24, 0.24, 0.24, 0.24]);
+    }
+
+    #[test]
+    fn untrained_groups_fade_and_the_shape_follows() {
+        let level = WorkoutProgress { muscle: 0.5, ..Default::default() };
+        let mut g = settled(level, level);
+        let mut ms = SETTLE_MS;
+        g.train(0, feed(0.0), ms);
+        g.fade_days = 60.0;
+        let mut legs = 0.0;
+        for _ in 0..15 {
+            legs += 0.02;
+            g.train(0, feed(legs), ms);
+            live(&mut g, &mut ms, 16, 8);
+        }
+        let now = g.save.now.groups.unwrap();
+        assert!((now.trained[1] - (0.5 - 12.0 / 60.0)).abs() < 1e-3 && now.trained[0] > 0.79, "{now:?}");
+        assert!((now.shown[1] - now.trained[1]).abs() < 0.02 && now.shown[0] > 0.75, "{now:?}");
+        // Without the mod the body goes back to following the level.
+        assert!(g.train(0, None, ms));
+        for _ in 0..30 {
+            live(&mut g, &mut ms, 16, 8);
+        }
+        assert_eq!(g.save.now.muscle, 0.5);
+        // The file of such a save can be read back.
+        let text = serde_json::to_string(&g.save).unwrap();
+        assert_eq!(serde_json::from_str::<WorkoutSave>(&text).unwrap().sanitized(), g.save);
+        assert!(!serde_json::to_string(&WorkoutSave::default()).unwrap().contains("gr"), "nothing new without gym training");
     }
 
     #[test]

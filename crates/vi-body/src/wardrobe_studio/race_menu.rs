@@ -19,6 +19,7 @@ use std::sync::{Mutex, MutexGuard};
 use body_core::face_shape::{self, FACE_CONTROLS, How};
 
 use super::*;
+use crate::ALONE;
 use crate::obody_target::{self, TargetedPed};
 use crate::char_people::KINDS;
 use crate::physics_presets::{self, BODY, Part};
@@ -41,8 +42,23 @@ const TABS: &[(&str, &[&str])] = &[
     ("Makeup", &["Makeup", "Lip Makeup", "Face Paint", "Nails"]),
     ("Piercings", &["Piercings"]),
     ("Tattoos", &["Tattoos"]),
+    #[cfg(not(feature = "standalone"))]
     ("Workout", &["Workout"]),
 ];
+
+/// What RaceMenu on its own leaves to the body mod: clothes, physics, training, other people, and what only shows on a
+/// bare body.
+const NOT_ALONE: [&str; 9] = [
+    "Clothes", "Open One of Your Bodies", "The Woman You Looked At", OBODY, POOL, PHYSICS, "Motion", "Anatomy", "Workout",
+];
+
+fn is_offered(row: Row, heading: &str) -> bool {
+    use WardrobeRowKind as W;
+    !ALONE
+        || !(NOT_ALONE.contains(&heading)
+            || matches!(row, Row::Act(Act::UseMuscular | Act::UseFat | Act::UseBoth))
+            || matches!(row, Row::Studio(_, W::PubicHairStyle | W::PubicHairColor)))
+}
 
 /// Presses on one row closer together than this are one step of undo.
 const SAME_EDIT_MS: u64 = 1_200;
@@ -196,6 +212,12 @@ impl Act {
         matches!(self, Self::HerBody | Self::HerBare)
     }
 
+    #[cfg(feature = "standalone")]
+    fn physics(self) -> Option<(Part, Preset)> {
+        None
+    }
+
+    #[cfg(not(feature = "standalone"))]
     fn physics(self) -> Option<(Part, Preset)> {
         Some(match self {
             Self::BreastPhysics => (Part::Breasts, Preset::Choose),
@@ -230,10 +252,15 @@ enum Place {
 }
 
 impl Place {
+    #[cfg(not(feature = "standalone"))]
     const ALL: [Self; 4] = [Self::Default, Self::Muscular, Self::Fat, Self::Both];
+    /// Without the training body there is only the one that is worn.
+    #[cfg(feature = "standalone")]
+    const ALL: [Self; 1] = [Self::Default];
 
     fn name(self) -> &'static str {
         match self {
+            Self::Default if ALONE => "Worn",
             Self::Default => "Default",
             Self::Muscular => "Muscular",
             Self::Fat => "Fat",
@@ -322,7 +349,11 @@ impl Row {
     }
 
     fn from_id(id: &str, slot: CharacterSlot) -> Option<Self> {
-        rows(slot).into_iter().map(|(r, _)| r).find(|r| r.id() == id)
+        // "hair" is the hairstyles, wherever they stand: the lists of other mods are made from them.
+        rows(slot).into_iter().map(|(r, _)| r).find(|r| match r {
+            Row::Studio(_, WardrobeRowKind::Groom(GroomCategory::Hairstyle)) if id == "hair" => true,
+            _ => r.id() == id,
+        })
     }
 }
 
@@ -443,6 +474,7 @@ fn rows(slot: CharacterSlot) -> Vec<(Row, &'static str)> {
     // The physics are Lucia's, as their sliders.
     let acts = acts.into_iter().filter(|(a, _)| a.physics().is_none() || !slot.is_male());
     let mut all: Vec<_> = studio.chain(face).chain(acts.map(|(a, h)| (Row::Act(a), h))).collect();
+    all.retain(|&(r, h)| is_offered(r, h));
     let order: HashMap<&str, usize> = TABS.iter().flat_map(|(_, h)| h.iter().copied()).zip(0..).collect();
     all.sort_by_key(|(_, h)| order.get(h).copied().unwrap_or(usize::MAX));
     all
@@ -779,7 +811,8 @@ fn save_body(slot: CharacterSlot, place: Option<Place>) -> Result<String, String
     };
     if !places.is_empty() {
         let who = if said.is_empty() { name.as_str() } else { "It" };
-        said = format!("{said} {who} is {}'s {} body now.", slot.display_name(), listed(&places)).trim_start().to_owned();
+        let which = if ALONE { String::new() } else { format!("{} ", listed(&places)) };
+        said = format!("{said} {who} is {}'s {which}body now.", slot.display_name()).trim_start().to_owned();
         if places.iter().all(|p| *p != Place::Default) && !state::workout(workout_lead(slot)).enabled {
             said.push_str(" Switch Workout Body on in the Workout tab to see it in the game.");
         }
@@ -1126,6 +1159,7 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             continue;
         }
         match (verb, &mut menu) {
+            ("wardrobe", Some(_)) if ALONE => say("There is no outfit menu without the body mod.".to_owned()),
             ("wardrobe", Some(m)) => {
                 // What was already off when this menu opened stays off, and the clothes could not be told then.
                 if !m.bared && matches!(obody_naked::toggle_label(m.ped, m.handle), "ON" | "Preparing...") {
@@ -1234,7 +1268,7 @@ impl Menu {
             return Err("Close the body window first.");
         }
         if !state::is_enabled() {
-            return Err("VI Body is switched off in the mod settings.");
+            return Err(if ALONE { "RaceMenu is switched off in assignments.json." } else { "VI Body is switched off in the mod settings." });
         }
         let ped = rva::local_player_ped().filter(|&p| !rva::is_ped_dead_or_dying(p));
         let Some((ped, slot)) = ped.and_then(|p| rva::identify_ped(p).map(|s| (p, s))) else {
@@ -1242,7 +1276,7 @@ impl Menu {
         };
         let handle = obody_target::target_local_player().map_or(0, |t| t.handle);
         // Now, while the camera is still the player's.
-        let her = obody_target::find_stared_female_npc(state::obody_config().max_target_dist_m);
+        let her = if ALONE { None } else { obody_target::find_stared_female_npc(state::obody_config().max_target_dist_m) };
         let draft = {
             let mut s = SESSION.lock().unwrap_or_else(|e| e.into_inner());
             start_session(&mut s, slot)
@@ -1332,13 +1366,15 @@ impl Menu {
         tracing::info!("vi_body [race menu]: closed, discard={discard}");
     }
 
-    /// Puts one choice on for its picture. Nothing of it can be undone or is kept, see [`Self::end_trying`].
-    fn try_on(&mut self, row: Row, to: usize, now: u64) -> Option<String> {
+    /// Puts one choice on for its picture, or a hairstyle (`show`) to look at. Nothing of it can be undone or is kept, see
+    /// [`Self::end_trying`].
+    fn try_on(&mut self, row: Row, to: usize, show: bool, now: u64) -> Option<String> {
         let Row::Studio(_, kind) = row else { return None };
-        if !has_pictures(kind) {
+        let hair = matches!(kind, WardrobeRowKind::Groom(GroomCategory::Hairstyle));
+        if !has_pictures(kind) || (show && !hair) {
             return None;
         }
-        if obody_naked::toggle_label(self.ped, self.handle) != "OFF" {
+        if !show && obody_naked::toggle_label(self.ped, self.handle) != "OFF" {
             return Some("Put the clothes on first.".to_owned());
         }
         let before = match self.trying.take() {
@@ -1346,6 +1382,9 @@ impl Menu {
             None => Shot::take(self.slot)?,
         };
         self.trying = Some((before, to, channel_of(kind)));
+        if hair {
+            hair_makeup::show_hair(self.ped, to);
+        }
         choose(row, to, self.slot, now);
         None
     }
@@ -1354,6 +1393,7 @@ impl Menu {
     fn end_trying(&mut self, now: u64) {
         if let Some((before, ..)) = self.trying.take() {
             before.restore(self.slot, &self.start, now);
+            hair_makeup::hair_as_before(now);
         }
     }
 
@@ -1469,7 +1509,7 @@ impl Menu {
     fn run(&mut self, verb: &str, a: &str, b: &str, c: &str, list: &mut Option<String>, now: u64) -> Option<String> {
         let row = Row::from_id(a, self.slot);
         match verb {
-            "try" => return self.try_on(row?, b.parse().ok()?, now),
+            "try" | "show" => return self.try_on(row?, b.parse().ok()?, verb == "show", now),
             "tried" | "step" | "set" | "pick" | "reset" | "undo" | "redo" | "act" => self.end_trying(now),
             _ => {}
         }
@@ -1559,7 +1599,7 @@ impl Menu {
                 let (row, to) = (row?, b.parse().ok()?);
                 self.edit(row, now, |slot| choose(row, to, slot, now));
             }
-            "list" => *list = Some(self.write_list(row)),
+            "list" => *list = Some(self.write_list(row, b == "pieces")),
             "reset" => {
                 let row = row?;
                 match row {
@@ -1836,7 +1876,8 @@ impl Menu {
                 let mut draft = draft_of(slot)?;
                 match state::save_named_new_preset(slot, name, &body_only(slot, &draft), false) {
                     Ok((slug, name)) => {
-                        said = Some(format!("Saved: {name}. To wear it, use it as one of the four bodies below."));
+                        let how = if ALONE { "choose Wear This Body" } else { "use it as one of the four bodies below" };
+                        said = Some(format!("Saved: {name}. To wear it, {how}."));
                         draft.name = name;
                         state::set_ingame_draft(Some((slot, draft)));
                         opened(slot, &slug);
@@ -1862,7 +1903,8 @@ impl Menu {
                 delete_selected_custom_preset(now);
                 open_preset(slot, &state::assigned_slug(slot));
                 if !places.is_empty() {
-                    said = Some(format!("Preset deleted. {} has no {places} preset now.", slot.display_name()));
+                    let which = if ALONE { "body" } else { places.as_str() };
+                    said = Some(format!("Preset deleted. {} has no {which} preset now.", slot.display_name()));
                 }
             }
             Act::SaveFace => commit_current_face_draft(now, false),
@@ -1908,7 +1950,8 @@ impl Menu {
         }))
     }
 
-    fn write_list(&self, row: Option<Row>) -> String {
+    /// `pieces`: each hairstyle comes with what it puts on, for mods that put hair on by themselves.
+    fn write_list(&self, row: Option<Row>, pieces: bool) -> String {
         let draft = draft_of(self.slot);
         if let (Some(row @ Row::Act(Act::HerBody)), Some(her)) = (row, self.her()) {
             let (at, list) = Self::her_presets(her);
@@ -1937,10 +1980,18 @@ impl Menu {
             let _ = write!(out, "\t{}", KINDS.join("|"));
         }
         out.push('\n');
+        let worn_as = match kind {
+            WardrobeRowKind::Groom(cat @ GroomCategory::Hairstyle) if pieces => hair_makeup::pieces(cat),
+            _ => Vec::new(),
+        };
         for (n, name) in list {
             let _ = write!(out, "{n}\t{}", clean(&name));
             if people && n > 0 {
                 let _ = write!(out, "\t{}", char_mix::kind_of(self.slot, n) + 1);
+            }
+            if let Some((item, variant, leaves)) = worn_as.get(n) {
+                let leaves: Vec<_> = leaves.iter().map(|(i, v, s)| format!("{i:08X}:{v:08X}:{s:08X}")).collect();
+                let _ = write!(out, "\t\t\t{item:08X}:{variant:08X}\t{}", leaves.join(","));
             }
             out.push('\n');
         }
@@ -2085,6 +2136,10 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
                     let Some(p) = open.or_else(|| Place::ALL.into_iter().find(|p| p.take() == a)) else {
                         return Default::default();
                     };
+                    if ALONE {
+                        let name = if target(slot, d, None).changed { "Save and Wear This Body" } else { "Wear This Body" };
+                        return (name.to_owned(), p.shown(slot));
+                    }
                     let what = if open.is_some() {
                         "Open "
                     } else if target(slot, d, None).changed {
@@ -2171,6 +2226,8 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
     };
     let outfit_open = outfit.is_some_and(|o| !o.is_leaving() || o.goes_to_race());
     put("open", if menu.is_some() || outfit_open { "1" } else { "0" });
+    // What the menu can offer besides the rows.
+    put("engine", if ALONE { "alone" } else { "body" });
     put("notice", &format!("{} {}", notice.0, notice.1));
     if wardrobe {
         put("wardrobe", "1");
@@ -2202,7 +2259,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
             face_mesh::Status::NoRefresh => "off",
         },
     );
-    put("bare", obody_naked::toggle_label(m.ped, m.handle));
+    put("bare", if ALONE { "" } else { obody_naked::toggle_label(m.ped, m.handle) });
     put("body_off", if m.slot.is_male() && !state::jason_body_enabled() { "1" } else { "0" });
     put("tabs", &TABS.iter().map(|t| t.0).collect::<Vec<_>>().join("|"));
     put("tab", &m.tab.to_string());
@@ -2276,9 +2333,10 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
         if matches!(row, Row::Act(Act::DeleteBody | Act::DeleteFace | Act::ResetAll | Act::DeleteBreastPhysics | Act::DeleteButtPhysics | Act::ObodyClear | Act::ObodyUseAll | Act::ObodyUseNone)) {
             flags.push('q');
         }
+        let shown = if ALONE && heading == "Use This Preset as" { "Worn" } else { heading };
         let _ = write!(
             out,
-            "r\t{}\t{}\t{heading}\t{}\t{}\t{kind}\t{flags}",
+            "r\t{}\t{}\t{shown}\t{}\t{}\t{kind}\t{flags}",
             row.id(),
             tab_of(heading),
             clean(&name),
@@ -2305,7 +2363,8 @@ fn motion_was(row: Row, saved: &BodyPhysicsConfig) -> Option<f32> {
 /// The number of this interface. `racemenu.asi` does nothing with another one.
 #[unsafe(no_mangle)]
 pub extern "system" fn racemenu_version() -> u32 {
-    1
+    // 0: this one does nothing, look for another. The body mod brings these pages too, so with it RaceMenu's own stops.
+    if ALONE && !crate::vise_host::is_active() { 0 } else { 1 }
 }
 
 /// Takes one command: UTF-8, fields parted by tabs. Any thread.
@@ -2380,6 +2439,7 @@ mod tests {
     }
 
     /// Up and down, forward and back: each slider moves its own side and no other.
+    #[cfg(not(feature = "standalone"))]
     #[test]
     fn each_side_of_the_swing_has_its_own_slider() {
         use WardrobeRowKind as W;
@@ -2411,7 +2471,9 @@ mod tests {
             assert_eq!(once.len(), order.len());
             // Nothing of the wardrobe is missing but the buttons that the menu has itself.
             let shown = all.iter().filter(|(r, _)| matches!(r, Row::Studio(..))).count();
-            assert_eq!(shown + 11, rows_for_slot(slot).len());
+            if !ALONE {
+                assert_eq!(shown + 11, rows_for_slot(slot).len());
+            }
         }
     }
 
@@ -2458,6 +2520,7 @@ mod tests {
     }
 
     /// Edits through the same commands the menu sends, without a game behind them.
+    #[cfg(not(feature = "standalone"))]
     #[test]
     #[ignore = "starts the mod's state and writes its folder"]
     fn the_obody_settings_are_set_from_the_menu() {
@@ -2504,6 +2567,7 @@ mod tests {
 
     /// With RACEMENU_SAMPLES set to a folder, what the menu would be sent is written there, for its own tests.
     /// It makes the mod's folder beside the test program, so run it from a copy, alone: `--ignored a_session`.
+    #[cfg(not(feature = "standalone"))]
     #[test]
     #[ignore = "starts the mod's state and writes its folder"]
     fn a_session_edits_and_goes_back() {
@@ -2603,6 +2667,27 @@ mod tests {
             m.run("undo", "", "", "", &mut list, 9_200);
             m.run("redo", "", "", "", &mut list, 9_200);
             assert_eq!(Shot::take(slot), before, "another command ends it too");
+
+            // Hairstyles are also only looked at, and a mod can ask what they are.
+            m.run("show", &id("Eye Color"), "2", "", &mut list, 9_200);
+            assert_eq!(trying(&m), None, "only hair");
+            m.run("list", &id("Hairstyle"), "", "", &mut list, 9_200);
+            let plain = list.take().unwrap();
+            m.run("list", "hair", "pieces", "", &mut list, 9_200);
+            let known = list.take().unwrap();
+            assert_eq!(plain.lines().count(), known.lines().count());
+            for (a, b) in plain.lines().zip(known.lines()).skip(1) {
+                let f: Vec<_> = b.split('\t').collect();
+                assert_eq!((a, f.len(), f[4].len()), (format!("{}\t{}", f[0], f[1]).as_str(), 6, 17), "{b}");
+            }
+            m.run("show", &id("Hairstyle"), "0", "", &mut list, 9_200);
+            assert!(trying(&m).is_none_or(|t| t.starts_with("0 ")));
+            m.run("tried", "", "", "", &mut list, 9_200);
+            assert_eq!((Shot::take(slot), trying(&m)), (before.clone(), None));
+            for t in 1..30 {
+                hair_makeup::tick(9_200 + t * 1_000);
+            }
+            assert!(!hair_makeup::is_putting_on(), "the old hair is asked for once");
 
             // A ped that seems to be somebody else for a moment is no reason to stop.
             assert_eq!([1_000, 4_999, 5_000].map(|t| m.is_other_self(t)), [false, false, true]);
@@ -2812,6 +2897,68 @@ mod tests {
             }
         }
         state::set_ingame_draft(None);
+    }
+
+    /// What the menu without the body mod offers, and that it does nothing else when it is asked to.
+    #[cfg(feature = "standalone")]
+    #[test]
+    #[ignore = "starts the mod's state and writes its folder"]
+    fn a_standalone_session() {
+        let root = state::init();
+        for slot in LEADS {
+            let gender = if slot.is_male() { BodyGender::Male } else { BodyGender::Female };
+            state::set_ingame_draft(Some((slot, BodyPreset::stock("Test", gender))));
+            SESSION.lock().unwrap().active_slot = slot;
+            let saved = Shot::take(slot).unwrap();
+            let mut m = Menu {
+                slot, ped: 0, handle: 0, other_since: None, bared: false, her: None, tab: 0, search: String::new(),
+                focus: None, start: saved.picks.clone(), saved, undo: Vec::new(), redo: Vec::new(), last_edit: None,
+                trying: None, silent: 0, physics: None,
+            };
+            let mut list = None;
+            for tab in 0..TABS.len() {
+                m.run("tab", &tab.to_string(), "", "", &mut list, 100);
+                let text = write_state(Some(&m), None, false, &(0, String::new()));
+                assert!(text.contains("engine\talone\n") && text.contains("bare\t\n"), "{text}");
+                assert!(text.lines().any(|l| l.starts_with("r\t")), "an empty tab: {}", TABS[tab].0);
+                for l in text.lines().filter(|l| l.starts_with("r\t")) {
+                    let low = l.to_lowercase();
+                    let not = ["physics", "obody", "underwear", "clothes", "naked", "nude", "workout", "muscular", "fat body", "nipple", "swing"];
+                    assert!(!not.iter().any(|w| low.contains(w)), "{l}");
+                }
+                if let Ok(to) = std::env::var("RACEMENU_SAMPLES") {
+                    std::fs::write(format!("{to}/{}_{}_alone.txt", slot.display_name().to_lowercase(), TABS[tab].0.to_lowercase()), &text).unwrap();
+                }
+            }
+            for a in [Act::Bare, Act::HideUnderwear, Act::BottomLayer, Act::ObodyRandom, Act::HerBody, Act::HerBare, Act::BreastPhysics, Act::UseFat] {
+                let before = state::obody_config();
+                for verb in ["act", "step", "list"] {
+                    m.run(verb, &Row::Act(a).id(), "1", "1", &mut list, 200);
+                    assert!(list.take().is_none_or(|l| l.lines().count() < 2), "{a:?} {verb}");
+                }
+                assert!(m.undo.is_empty() && before.auto_distribute == state::obody_config().auto_distribute, "{a:?}");
+            }
+            let id = |name: &str| {
+                let d = draft_of(slot).unwrap();
+                rows(slot).into_iter().map(|(r, _)| r).find(|&r| label(r, slot, &d).0 == name).unwrap_or_else(|| panic!("no {name}")).id()
+            };
+            // A slider, undo, a body of the lead's own, and that it is worn after "wear".
+            let calf = id("Calf Bone");
+            m.run("set", &calf, "1.4", "", &mut list, 1_000);
+            assert_eq!(m.undo.len(), 1);
+            m.run("undo", "", "", "", &mut list, 2_000);
+            m.run("redo", "", "", "", &mut list, 2_100);
+            m.run("act", &id("Save as New Body Preset"), &format!("My {}", slot.display_name()), "", &mut list, 3_000);
+            let said = m.run("act", &Row::Act(Act::UseDefault).id(), "", "", &mut list, 3_100).unwrap();
+            assert!(!said.contains("Default"), "{said}");
+            let mine = Place::ALL[0].slug(slot);
+            assert_eq!(mine, format!("my_{}", slot.display_name().to_lowercase()));
+            m.run("set", &calf, "1.6", "", &mut list, 4_000);
+            save_body(slot, None).unwrap();
+            assert_eq!(state::load_preset_by_slug(&mine).unwrap().bones.calf_bone_scale, 1.6);
+        }
+        assert!(root.ends_with("racemenu"), "{root:?}");
+        assert!(!root.join("obody.json").exists() && !root.join("physics.json").exists());
     }
 
     #[test]

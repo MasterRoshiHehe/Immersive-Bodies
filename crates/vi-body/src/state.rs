@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use body_core::{
     BodyGender, BodyPreset, BodyStore, CharacterAssignments, CharacterSlot, FacePreset,
-    BodyPhysicsConfig, GarmentRefitConfig, LivePreviewPayload, ObodyConfig, WorkoutConfig,
+    BodyPhysicsConfig, GarmentRefitConfig, LivePreviewPayload, MuscleGroup, ObodyConfig, WorkoutConfig,
     UnderwearConfig, WorkoutProgress, WorkoutSave,
 };
 
@@ -69,7 +69,7 @@ static APPLY_TO_NPCS: AtomicBool = AtomicBool::new(true);
 static JASON_BODY_ENABLED: AtomicBool = AtomicBool::new(true);
 
 fn default_body_root() -> PathBuf {
-    if let Ok(p) = std::env::var("VI_BODY_STUDIO_DIR") {
+    if let Ok(p) = std::env::var(if crate::ALONE { "RACEMENU_DIR" } else { "VI_BODY_STUDIO_DIR" }) {
         if !p.trim().is_empty() {
             return PathBuf::from(p);
         }
@@ -85,7 +85,7 @@ fn default_body_root() -> PathBuf {
             }
         })
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("mods").join("body_studio")
+    base.join("mods").join(if crate::ALONE { "racemenu" } else { "body_studio" })
 }
 
 pub fn store_root() -> PathBuf {
@@ -100,7 +100,11 @@ pub fn store_root() -> PathBuf {
 pub fn init() -> PathBuf {
     let root = default_body_root();
     let store = BodyStore::new(root.clone());
-    if let Err(e) = store.ensure_initialized() {
+    if crate::ALONE {
+        // No presets come with it: the list starts with the game's own body.
+        let _ = std::fs::create_dir_all(root.join("presets"));
+        let _ = std::fs::create_dir_all(root.join("face_presets"));
+    } else if let Err(e) = store.ensure_initialized() {
         tracing::warn!("vi_body: store init warning: {e}");
     }
     tidy_presets(&store);
@@ -111,13 +115,15 @@ pub fn init() -> PathBuf {
     crate::saved_look::set_keep_empty_slots(garment_refit.keep_empty_slots);
     let obody_config = store.load_obody_config();
     let live_preview = store.load_live_preview();
-    if let Err(e) = store
+    if crate::ALONE {
+        // These files are for the other mods.
+    } else if let Err(e) = store
         .write_missing_settings()
         .and_then(|()| WORKOUT_LEADS.into_iter().try_for_each(|slot| store.save_preset_list(slot, &presets))) {
         tracing::warn!("vi_body: files for the phone menu not written: {e}");
     }
     let workouts = WORKOUT_LEADS.map(|slot| Workout {
-        cfg: store.load_workout(slot),
+        cfg: if crate::ALONE { WorkoutConfig { enabled: false, ..Default::default() } } else { store.load_workout(slot) },
         progress: store.load_workout_progress(slot).now,
         look: None,
     });
@@ -225,7 +231,7 @@ pub fn poll_hot_reload() -> bool {
         crate::underwear::set_config(cfg);
     }
     for (i, slot) in WORKOUT_LEADS.into_iter().enumerate() {
-        if let Some(w) = st.store.reload_workout(slot) {
+        if !crate::ALONE && let Some(w) = st.store.reload_workout(slot) {
             st.workouts[i].cfg = w;
         }
     }
@@ -248,6 +254,9 @@ fn tidy_presets(store: &BodyStore) {
     if moved > 0 {
         tracing::info!("vi_body: moved {moved} files into presets\\female and presets\\male");
     }
+    if crate::ALONE {
+        return;
+    }
     let (added, errors) = store.import_dropped_xml();
     for name in added {
         tracing::info!("vi_body: added preset {name:?} from a BodySlide file");
@@ -257,7 +266,11 @@ fn tidy_presets(store: &BodyStore) {
     }
 }
 
+/// For the phone.
 fn save_preset_list(st: &RuntimeState) {
+    if crate::ALONE {
+        return;
+    }
     for slot in WORKOUT_LEADS {
         if let Err(e) = st.store.save_preset_list(slot, &st.presets) {
             tracing::warn!("vi_body: list of {}'s presets not written: {e}", slot.display_name());
@@ -335,7 +348,7 @@ pub fn workout_summary(slot: CharacterSlot) -> String {
     if !w.cfg.enabled {
         return "off".to_owned();
     }
-    let ends = workout_ends(&st, slot);
+    let ends = workout_ends(&st, slot, w.progress);
     let own = 1.0 - ends.iter().map(|e| e.share).sum::<f32>().min(1.0);
     let mut out = format!("{:.0}% default {:?}", own * 100.0, st.assignments.preset_for(slot));
     for e in ends {
@@ -468,6 +481,11 @@ fn render_slot_preset_with(st: &RuntimeState, slot: CharacterSlot, jason_enabled
     (!preset.is_vanilla_passthrough()).then_some(preset)
 }
 
+/// `true` while an editor shows this lead's body as it is being changed.
+pub(crate) fn is_edited(slot: CharacterSlot) -> bool {
+    STATE.get().is_some_and(|m| is_being_edited(&m.lock().unwrap_or_else(|e| e.into_inner()), slot))
+}
+
 fn is_being_edited(st: &RuntimeState, slot: CharacterSlot) -> bool {
     st.ingame_draft.as_ref().is_some_and(|(s, _)| *s == slot)
         || st.live_preview.as_ref().is_some_and(|lp| lp.active && lp.target == slot)
@@ -492,7 +510,21 @@ fn workout_body(st: &RuntimeState, slot: CharacterSlot) -> Option<BodyPreset> {
         body.blend_body_towards(&[(p, 1.0)]);
         return Some(body);
     }
-    let ends = workout_ends(st, slot);
+    let body = workout_mix(st, slot, w.progress, own())?;
+    // Gym training: each muscle group has come its own way.
+    let Some(groups) = w.progress.groups.filter(|g| g.on) else { return Some(body) };
+    let mut body = body;
+    for (group, muscle) in MuscleGroup::ALL.into_iter().zip(groups.shown) {
+        let part = WorkoutProgress { muscle, ..w.progress };
+        body.take_muscles_from(&workout_mix(st, slot, part, own()).unwrap_or_else(own), group);
+    }
+    Some(body)
+}
+
+/// `own` moved towards the workout presets as far as `progress` says. `None`: no preset has a share.
+fn workout_mix(st: &RuntimeState, slot: CharacterSlot, progress: WorkoutProgress, own: BodyPreset) -> Option<BodyPreset> {
+    let w = &st.workouts[workout_index(slot)?];
+    let ends = workout_ends(st, slot, progress);
     if ends.is_empty() {
         return None;
     }
@@ -501,7 +533,7 @@ fn workout_body(st: &RuntimeState, slot: CharacterSlot) -> Option<BodyPreset> {
             .iter()
             .map(|e| (e.preset, if e.muscular { e.share * (1.0 - default_breasts) } else { e.share }))
             .collect();
-        let mut body = own();
+        let mut body = own.clone();
         body.blend_body_towards(&shares);
         body
     };
@@ -522,8 +554,8 @@ struct WorkoutPart<'a> {
     muscular: bool,
 }
 
-/// The workout presets in the mix now.
-fn workout_ends(st: &RuntimeState, slot: CharacterSlot) -> Vec<WorkoutPart<'_>> {
+/// The workout presets in the mix at `progress`.
+fn workout_ends(st: &RuntimeState, slot: CharacterSlot, progress: WorkoutProgress) -> Vec<WorkoutPart<'_>> {
     let Some(w) = workout_index(slot).map(|i| &st.workouts[i]) else { return Vec::new() };
     let end = |slug: &str, share: f32, muscular: bool| {
         st.presets
@@ -531,7 +563,7 @@ fn workout_ends(st: &RuntimeState, slot: CharacterSlot) -> Vec<WorkoutPart<'_>> 
             .filter(|(_, p)| share > 0.0 && p.is_compatible_with(slot))
             .map(|(slug, preset)| WorkoutPart { slug, preset, share, muscular })
     };
-    let WorkoutProgress { muscle, fat, .. } = w.progress;
+    let WorkoutProgress { muscle, fat, .. } = progress;
     // With a preset of its own for "strong and heavy", each of the four presets is a corner of the space between them.
     let both = end(&w.cfg.muscular_fat_preset, muscle * fat, true);
     let shared = if both.is_some() { muscle * fat } else { 0.0 };
@@ -644,8 +676,8 @@ pub fn get_ingame_draft() -> Option<(CharacterSlot, BodyPreset)> {
 
 /// Returns `true` if `slug` is one of the built-in starter presets shipped with VICBBE.
 pub fn is_starter_slug(slug: &str) -> bool {
-    if slug.is_empty() {
-        return true;
+    if slug.is_empty() || crate::ALONE {
+        return slug.is_empty();
     }
     body_core::builtin_starter_presets()
         .iter()
@@ -1692,6 +1724,11 @@ fn effective_preset_for_ped_in(
             .filter(|p| !p.is_vanilla_passthrough());
     }
 
+    // People in the street are not this build's business.
+    if crate::ALONE {
+        return None;
+    }
+
     // 5. Persistent NPC model assignment (`obody.json` -> `npc_model_assignments`).
     if model_key != 0 {
         if let Some(slug) = st.obody_config.preset_for_model(model_key) {
@@ -1725,6 +1762,7 @@ fn effective_preset_for_ped_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use body_core::MuscleGroups;
 
     #[test]
     fn jason_can_keep_game_muscle_with_a_face_preset_and_custom_lucia() {
@@ -1853,7 +1891,7 @@ mod tests {
         st.presets.insert("both".into(), preset("Both", "gcmusclebutt", 1.0));
         let shape = |st: &RuntimeState, muscle: f32, fat: f32| {
             let mut st = copy_of(st);
-            st.workouts[0].progress = WorkoutProgress { muscle, fat, overweight: 0.0 };
+            st.workouts[0].progress = WorkoutProgress { muscle, fat, ..Default::default() };
             let p = render_slot_preset(&st, Lucia, true).unwrap();
             ["gcweightbelly", "gcmusclebelly", "gcmusclebutt"].map(|id| (p.get_morph(id) * 100.0).round() / 100.0)
         };
@@ -1868,6 +1906,29 @@ mod tests {
         st.workouts[0].cfg.muscular_fat_preset = "gone".into();
         assert_eq!(shape(&st, 1.0, 1.0), mixed);
         st.workouts[0].cfg.muscular_fat_preset.clear();
+        st.workouts[0].progress = WorkoutProgress { muscle: 0.5, ..Default::default() };
+
+        // Gym training: only the trained group moves on, sliders of no group follow the average.
+        for id in ["gcmusclethigh", "gcmuscleback", "gcheadscale", "gcbreasts"] {
+            st.presets.get_mut("strong").unwrap().set_morph(id, 0.8);
+        }
+        let groups = MuscleGroups { on: true, shown: [1.0, 0.5, 0.0, 0.25, 0.75], ..Default::default() };
+        st.workouts[0].progress = WorkoutProgress { muscle: 0.5, groups: Some(groups), ..Default::default() };
+        st.workouts[0].cfg.default_breasts = 0.5;
+        let p = render_slot_preset(&st, Lucia, true).unwrap();
+        let at = |id: &str| (p.get_morph(id) * 100.0).round() / 100.0;
+        assert_eq!(["gcmusclethigh", "gcmuscleback", "gcmusclebelly", "gcheadscale"].map(at), [0.8, 0.2, 0.6, at("gcheadscale")]);
+        assert_eq!(at("gcweightbelly"), -0.1);
+        assert_eq!(at("gcbreasts"), 0.2, "half of the default breasts stays");
+        // A group at nothing is the lead's own shape, also with every other one trained.
+        assert_eq!(at("gcmuscleupperarm"), 0.0);
+        // Switched off the body follows the level as a whole.
+        st.workouts[0].progress.groups.as_mut().unwrap().on = false;
+        assert_eq!(render_slot_preset(&st, Lucia, true).unwrap().get_morph("gcmusclethigh"), 0.4);
+        for id in ["gcmusclethigh", "gcmuscleback", "gcheadscale", "gcbreasts"] {
+            st.presets.get_mut("strong").unwrap().morphs.remove(id);
+        }
+        st.workouts[0].cfg.default_breasts = WorkoutConfig::default().default_breasts;
         st.workouts[0].progress = WorkoutProgress { muscle: 0.5, ..Default::default() };
 
         st.workouts[0].look = Some(String::new());
@@ -2021,6 +2082,7 @@ mod tests {
         assert_eq!(none_left, None);
     }
 
+    #[cfg(not(feature = "standalone"))]
     #[test]
     fn piece_fixes_change_the_shown_body_only_for_the_lead_and_not_while_editing() {
         use CharacterSlot::{Jason, Lucia, Mandy};
