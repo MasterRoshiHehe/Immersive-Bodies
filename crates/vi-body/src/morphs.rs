@@ -115,6 +115,36 @@ static FEM_LOWER_HEAVY: FlexTex31266 = FlexTex31266 {
     d677df1b8: 0xB7A8_92D9_4937_FDF0,
 };
 
+// Raina Koleva's and the heavy women's own sets, on the same skin layout. Their tags are not in Lucia's kit.
+static FEM_UPPER_RAINA: FlexTex31266 = FlexTex31266 {
+    vtable: 0,
+    b4932687: 0x3639_210E_AB79_1B13,
+    cca891ec: 0xBF71_3E45_1E20_034B,
+    d5d6bb54: 0x9B47_E4B6_79C2_6C6B,
+    d677df1b8: 0x9D6B_09AC_E2D8_6289,
+};
+static FEM_LOWER_RAINA: FlexTex31266 = FlexTex31266 {
+    vtable: 0,
+    b4932687: 0x36B1_9C78_29A1_5CFD,
+    cca891ec: 0x28F2_3827_D27F_67A7,
+    d5d6bb54: 0x56EB_1D44_23A8_D30E,
+    d677df1b8: 0xB7A8_92D9_4937_FDF0,
+};
+static FEM_UPPER_HEAVY_WOMEN: FlexTex31266 = FlexTex31266 {
+    vtable: 0,
+    b4932687: 0x3639_210E_AB79_1B13,
+    cca891ec: 0x1145_3709_8131_D9FA,
+    d5d6bb54: 0x6DB5_A0CE_9F3B_E76E,
+    d677df1b8: 0x9D6B_09AC_E2D8_6289,
+};
+static FEM_LOWER_HEAVY_WOMEN: FlexTex31266 = FlexTex31266 {
+    vtable: 0,
+    b4932687: 0x36B1_9C78_29A1_5CFD,
+    cca891ec: 0x08EE_E494_D1E1_1E6F,
+    d5d6bb54: 0xDA22_27B5_7C09_4F12,
+    d677df1b8: 0xB7A8_92D9_4937_FDF0,
+};
+
 // Verified native male `mr1` sculpted normal/cavity sets extracted from `packs.rpf@0x146b010`
 // (`0x6A43EEE0` Heavy/Ripped Muscle Lv4 & `0x9FA193C9` Vascular Steroid Bodybuilder Lv5).
 // Shares Jason's exact `mr1` UV layout, flex wrinkle (`b4932687`), and micro-pore (`d677df1b8`)
@@ -163,6 +193,8 @@ pub const TIER_HEAVY: u32 = 3;
 pub const TIER_SMOOTH: u32 = 4;
 pub const TIER_RIPPED: u32 = 5;
 pub const TIER_BODYBUILDER: u32 = 6;
+pub const TIER_RAINA: u32 = 7;
+pub const TIER_HEAVY_WOMEN: u32 = 8;
 
 static DESIRED_TIER: [AtomicU32; 4] = [
     AtomicU32::new(TIER_PASSTHROUGH),
@@ -190,6 +222,8 @@ fn tier_to_u32(tier: NormalTier) -> u32 {
         NormalTier::Ripped => TIER_RIPPED,
         NormalTier::Bodybuilder => TIER_BODYBUILDER,
         NormalTier::Heavy => TIER_HEAVY,
+        NormalTier::Raina => TIER_RAINA,
+        NormalTier::HeavyWomen => TIER_HEAVY_WOMEN,
     }
 }
 
@@ -210,7 +244,12 @@ fn preset_tier(preset: &BodyPreset, is_male: bool) -> u32 {
     if preset.normal_tier == NormalTier::Auto && !has_shape_morphs(preset, is_male) {
         TIER_PASSTHROUGH
     } else {
-        tier_to_u32(preset.resolved_normal_tier())
+        match (preset.resolved_normal_tier(), is_male) {
+            // These two only fit the women's skin.
+            (NormalTier::Raina, true) => TIER_BODYBUILDER,
+            (NormalTier::HeavyWomen, true) => TIER_HEAVY,
+            (tier, _) => tier_to_u32(tier),
+        }
     }
 }
 
@@ -431,6 +470,17 @@ unsafe extern "system" fn hook_apply_bodyshape(ped_cloth_comp: usize, apply_shap
     }
 }
 
+/// The sets that Lucia's kit has no tag for.
+fn other_womans_skin(tier: u32, is_upper: bool) -> Option<&'static FlexTex31266> {
+    Some(match (tier, is_upper) {
+        (TIER_RAINA, true) => &FEM_UPPER_RAINA,
+        (TIER_RAINA, false) => &FEM_LOWER_RAINA,
+        (TIER_HEAVY_WOMEN, true) => &FEM_UPPER_HEAVY_WOMEN,
+        (TIER_HEAVY_WOMEN, false) => &FEM_LOWER_HEAVY_WOMEN,
+        _ => return None,
+    })
+}
+
 /// Hook on `0x143E495E0(variant, piece_id, bodytype_tag, store)` for native normal/cavity map definition.
 unsafe extern "system" fn hook_lookup_flex31266(
     variant: u32,
@@ -485,6 +535,17 @@ unsafe extern "system" fn hook_lookup_flex31266(
                 );
             }
             return out as usize;
+        }
+
+        if slot == CharacterSlot::Lucia && let Some(out) = other_womans_skin(tier, LUCIA_BODYUPPERS.contains(&piece_id)) {
+            let orig_res = unsafe { orig(variant, piece_id, bodytype_tag, store) };
+            if orig_res == 0 {
+                return 0;
+            }
+            if FLEX_LOG_BUDGET.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                tracing::info!("vi_body [flex31266]: slot=Lucia piece={piece_id:#010x} -> another woman's skin (tier={tier})");
+            }
+            return std::ptr::from_ref(out) as usize;
         }
 
         let new_tag = match (slot, tier) {
@@ -550,7 +611,10 @@ unsafe extern "system" fn hook_lookup_flex31266(
         (false, TIER_RIPPED) => &FEM_LOWER_RIPPED,
         (false, TIER_BODYBUILDER) => &FEM_LOWER_BODYBUILDER,
         (false, TIER_HEAVY) => &FEM_LOWER_HEAVY,
-        _ => return res,
+        _ => match other_womans_skin(tier, is_upper) {
+            Some(out) => out,
+            None => return res,
+        },
     };
     if FLEX_LOG_BUDGET
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -607,6 +671,14 @@ mod tests {
         assert!(!p.is_vanilla_passthrough());
         assert!(!has_shape_morphs(&p, true));
         assert_eq!(preset_tier(&p, true), TIER_PASSTHROUGH);
+        for (tier, hers, his) in [
+            (NormalTier::Raina, TIER_RAINA, TIER_BODYBUILDER),
+            (NormalTier::HeavyWomen, TIER_HEAVY_WOMEN, TIER_HEAVY),
+        ] {
+            p.normal_tier = tier;
+            assert_eq!((preset_tier(&p, false), preset_tier(&p, true)), (hers, his), "a man never gets a woman's skin");
+            assert!([true, false].iter().all(|&up| other_womans_skin(hers, up).is_some() && other_womans_skin(his, up).is_none()));
+        }
         p.normal_tier = NormalTier::Smooth;
         assert_eq!(preset_tier(&p, true), TIER_SMOOTH);
         assert!(!has_shape_morphs(&p, true));

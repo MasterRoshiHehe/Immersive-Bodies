@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use body_core::{
     BodyGender, BodyPreset, BodyStore, CharacterAssignments, CharacterSlot, FacePreset,
-    BodyPhysicsConfig, GarmentRefitConfig, LivePreviewPayload, MuscleGroup, ObodyConfig, WorkoutConfig,
+    BodyPhysicsConfig, GarmentRefitConfig, LivePreviewPayload, MuscleGroup, NormalTier, ObodyConfig, SkinStage, WorkoutConfig,
     UnderwearConfig, WorkoutProgress, WorkoutSave,
 };
 
@@ -54,6 +54,8 @@ struct Workout {
     progress: WorkoutProgress,
     /// A preset just picked in the quick window, shown unmixed until it closes. Empty: the lead's own (default) preset.
     look: Option<String>,
+    /// The stage of `progress`, for the skin map.
+    stage: SkinStage,
 }
 
 pub const WORKOUT_LEADS: [CharacterSlot; 2] = [CharacterSlot::Lucia, CharacterSlot::Jason];
@@ -123,10 +125,14 @@ pub fn init() -> PathBuf {
         .and_then(|()| WORKOUT_LEADS.into_iter().try_for_each(|slot| store.save_preset_list(slot, &presets))) {
         tracing::warn!("vi_body: files for the phone menu not written: {e}");
     }
-    let workouts = WORKOUT_LEADS.map(|slot| Workout {
-        cfg: if crate::ALONE { WorkoutConfig { enabled: false, ..Default::default() } } else { store.load_workout(slot) },
-        progress: store.load_workout_progress(slot).now,
-        look: None,
+    let workouts = WORKOUT_LEADS.map(|slot| {
+        let progress = store.load_workout_progress(slot).now;
+        Workout {
+            cfg: if crate::ALONE { WorkoutConfig { enabled: false, ..Default::default() } } else { store.load_workout(slot) },
+            progress,
+            look: None,
+            stage: SkinStage::default().after(progress.muscle, progress.fat),
+        }
     });
     let fp = store.settings_fingerprint();
     let watched = (store.clone(), store.presets_fingerprint());
@@ -382,8 +388,14 @@ pub fn workout_progress(slot: CharacterSlot) -> WorkoutProgress {
 /// The body is written again only when `redraw` says the change is large enough to see.
 pub fn set_workout_progress(slot: CharacterSlot, p: WorkoutProgress, redraw: bool) {
     let (Some(m), Some(i)) = (STATE.get(), workout_index(slot)) else { return };
-    m.lock().unwrap_or_else(|e| e.into_inner()).workouts[i].progress = p;
-    if redraw {
+    let new_map = {
+        let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+        let w = &mut st.workouts[i];
+        w.progress = p;
+        let now = w.stage.after(p.muscle, p.fat);
+        std::mem::replace(&mut w.stage, now) != now
+    };
+    if redraw || new_map {
         bump_generation();
     }
 }
@@ -573,10 +585,14 @@ fn workout_body(st: &RuntimeState, slot: CharacterSlot) -> Option<BodyPreset> {
         body.blend_body_towards(&[(p, 1.0)]);
         return Some(body);
     }
-    let body = workout_mix(st, slot, w.progress, own())?;
+    let mut body = workout_mix(st, slot, w.progress, own())?;
+    // The maps are Lucia's. `Auto` leaves what the presets ask for.
+    let maps = &w.cfg.skin_maps;
+    if slot == CharacterSlot::Lucia && maps.on && w.stage.map(maps) != NormalTier::Auto {
+        body.normal_tier = w.stage.map(maps);
+    }
     // Gym training: each muscle group has come its own way.
     let Some(groups) = w.progress.groups.filter(|g| g.on) else { return Some(body) };
-    let mut body = body;
     for (group, muscle) in MuscleGroup::ALL.into_iter().zip(groups.shown) {
         let part = WorkoutProgress { muscle, ..w.progress };
         body.take_muscles_from(&workout_mix(st, slot, part, own()).unwrap_or_else(own), group);
@@ -1926,6 +1942,7 @@ mod tests {
                     },
                     progress: WorkoutProgress { muscle: 0.5, ..Default::default() },
                     look: None,
+                    stage: SkinStage::default(),
                 },
                 Workout::default(),
             ],
@@ -1946,6 +1963,23 @@ mod tests {
         st.ingame_draft = Some((Lucia, base.clone()));
         assert_eq!(render_slot_preset(&st, Lucia, true), Some(base.clone()), "an edited body is shown as it is");
         st.ingame_draft = None;
+
+        // The skin map follows the stage, unless that stage is left to the presets; Jason's never does.
+        st.workouts[0].stage = SkinStage::default().after(0.5, 0.0);
+        let map = |st: &RuntimeState| render_slot_preset(st, Lucia, true).unwrap().normal_tier;
+        assert_eq!(map(&st), NormalTier::SixPackAbs);
+        st.workouts[0].cfg.skin_maps.muscle[2] = NormalTier::Raina;
+        assert_eq!(map(&st), NormalTier::Raina);
+        st.workouts[0].cfg.skin_maps.muscle[2] = NormalTier::Auto;
+        assert_eq!(map(&st), NormalTier::Auto);
+        st.workouts[0].cfg.skin_maps = Default::default();
+        st.workouts[0].cfg.skin_maps.on = false;
+        assert_eq!(map(&st), NormalTier::Auto);
+        st.workouts[0].cfg.skin_maps.on = true;
+        st.ingame_draft = Some((Lucia, base.clone()));
+        assert_eq!(map(&st), NormalTier::Auto, "a map picked by hand shows while the body is edited");
+        st.ingame_draft = None;
+        st.workouts[0].stage = SkinStage::default();
 
         st.assignments.set_preset(Lucia, "");
         let from_stock = render_slot_preset(&st, Lucia, true).unwrap();

@@ -108,10 +108,14 @@ pub enum NormalTier {
     Bodybuilder,
     /// Soft / heavy curvy body folds (`0x452795e0`).
     Heavy,
+    /// Raina Koleva's own skin. Not in Lucia's kit, women only.
+    Raina,
+    /// The heavy women's own skin. Not in Lucia's kit, women only.
+    HeavyWomen,
 }
 
 impl NormalTier {
-    pub const ALL: [NormalTier; 7] = [
+    pub const ALL: [NormalTier; 9] = [
         NormalTier::Auto,
         NormalTier::Smooth,
         NormalTier::Athletic,
@@ -119,6 +123,8 @@ impl NormalTier {
         NormalTier::Ripped,
         NormalTier::Bodybuilder,
         NormalTier::Heavy,
+        NormalTier::Raina,
+        NormalTier::HeavyWomen,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -130,6 +136,8 @@ impl NormalTier {
             Self::Ripped => "Ripped / Shredded (Lv4)",
             Self::Bodybuilder => "Bodybuilder / Steroid (Lv5)",
             Self::Heavy => "Soft / Heavy Curves",
+            Self::Raina => "Raina Koleva (Women)",
+            Self::HeavyWomen => "Heavy Women (Women)",
         }
     }
 
@@ -4060,6 +4068,55 @@ pub struct WorkoutConfig {
     pub days: f32,
     /// Minutes of play for a full change, only used when `days` is 0.
     pub minutes: f32,
+    /// Which skin map each stage of the body wears. Lucia only.
+    pub skin_maps: SkinMaps,
+}
+
+/// The skin's normal maps by how muscular or fat the body is. `NormalTier::Auto`: what the presets of the mix ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkinMaps {
+    pub on: bool,
+    pub muscle: [NormalTier; 5],
+    pub fat: [NormalTier; 2],
+}
+
+impl Default for SkinMaps {
+    fn default() -> Self {
+        use NormalTier::*;
+        Self { on: true, muscle: [Smooth, Athletic, SixPackAbs, Ripped, Bodybuilder], fat: [Heavy, HeavyWomen] }
+    }
+}
+
+/// Where a body is on the way of `SkinMaps`: the muscle stage, and the fat stage with 0 for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkinStage {
+    pub muscle: usize,
+    pub fat: usize,
+    /// The fat stage's map is worn, not the muscle stage's.
+    pub is_fat: bool,
+}
+
+impl SkinStage {
+    /// Where each muscle stage after the first begins. 0.4 is "in shape", the game's own best.
+    pub const MUSCLE: [f32; 4] = [0.15, 0.4, 0.6, 0.8];
+    pub const FAT: [f32; 2] = [0.25, 0.6];
+    /// A stage is only left this far below its border, so the map does not flip to and fro.
+    const SLACK: f32 = 0.03;
+
+    pub fn after(self, muscle: f32, fat: f32) -> Self {
+        let stage = |borders: &[f32], was: usize, v: f32| {
+            let at = |v: f32| borders.iter().filter(|b| v >= **b - 1e-4).count();
+            was.clamp(at(v), at(v + Self::SLACK))
+        };
+        let f = stage(&Self::FAT, self.fat, fat);
+        let lead = if self.is_fat { Self::SLACK } else { 0.0 };
+        Self { muscle: stage(&Self::MUSCLE, self.muscle, muscle), fat: f, is_fat: f > 0 && fat + lead > muscle }
+    }
+
+    pub fn map(self, maps: &SkinMaps) -> NormalTier {
+        if self.is_fat { maps.fat[self.fat.clamp(1, 2) - 1] } else { maps.muscle[self.muscle.min(4)] }
+    }
 }
 
 impl Default for WorkoutConfig {
@@ -4073,6 +4130,7 @@ impl Default for WorkoutConfig {
             default_breasts: 0.25,
             days: 14.0,
             minutes: 30.0,
+            skin_maps: SkinMaps::default(),
         }
     }
 }
@@ -5123,6 +5181,41 @@ mod tests {
         fs::write(store.workout_progress_path(CharacterSlot::Lucia), "not json").unwrap();
         assert_eq!(store.load_workout_progress(CharacterSlot::Lucia), WorkoutSave::default());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_skin_map_follows_the_stage_and_does_not_flip_at_a_border() {
+        use NormalTier::*;
+        let maps = SkinMaps::default();
+        let mut s = SkinStage::default();
+        let mut at = |muscle: f32, fat: f32| {
+            s = s.after(muscle, fat);
+            s.map(&maps)
+        };
+        for (muscle, want) in [
+            (0.0, Smooth), (0.14, Smooth), (0.15, Athletic), (0.39, Athletic), (0.4, SixPackAbs), (0.38, SixPackAbs), (0.36, Athletic),
+            (0.38, Athletic), (0.6, Ripped), (0.79, Ripped), (0.8, Bodybuilder), (0.78, Bodybuilder), (0.76, Ripped), (1.0, Bodybuilder), (0.0, Smooth),
+        ] {
+            assert_eq!(at(muscle, 0.0), want, "{muscle}");
+        }
+        for (muscle, fat, want) in [
+            (0.1, 0.24, Smooth), (0.1, 0.25, Heavy), (0.1, 0.23, Heavy), (0.1, 0.21, Smooth), (0.1, 0.6, HeavyWomen), (0.5, 0.4, SixPackAbs),
+            (0.4, 0.45, Heavy), (0.46, 0.45, Heavy), (0.5, 0.45, SixPackAbs), (0.46, 0.45, SixPackAbs), (0.9, 1.0, HeavyWomen),
+        ] {
+            assert_eq!(at(muscle, fat), want, "{muscle} {fat}");
+        }
+    }
+
+    #[test]
+    fn settings_and_presets_from_before_the_skin_maps_still_load() {
+        let old: WorkoutConfig = serde_json::from_str(r#"{"enabled":true,"days":14.0,"carry_over":{"level":3.3,"muscle":0.3}}"#).unwrap();
+        assert_eq!(old.skin_maps, SkinMaps::default());
+        let some: SkinMaps = serde_json::from_str(r#"{"on":false,"fat":["raina","heavy_women"]}"#).unwrap();
+        assert_eq!(some, SkinMaps { on: false, fat: [NormalTier::Raina, NormalTier::HeavyWomen], ..Default::default() });
+        assert_eq!(serde_json::from_str::<NormalTier>("\"six_pack_abs\"").unwrap(), NormalTier::SixPackAbs);
+        for (i, t) in NormalTier::ALL.into_iter().enumerate() {
+            assert_eq!((NormalTier::from_index(i), t.to_index()), (t, i));
+        }
     }
 
     #[test]

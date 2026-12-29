@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use body_core::{
     ArmpitHairStyle, BodyGender, BodyPhysicsConfig, BodyPreset, WorkoutConfig, WorkoutProgress, BodySkinShade, CharacterSlot, EyeColor,
     FacePreset, FacepaintColor, FacepaintFinish, FacepaintStyle, HairColorChoice, HeadEthnicity,
-    LipShapePreset, NormalTier, PubicHairStyle, StretchmarksStyle, TanlinesStyle,
+    LipShapePreset, NormalTier, PubicHairStyle, SkinStage, StretchmarksStyle, TanlinesStyle,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
@@ -374,6 +374,11 @@ enum WardrobeRowKind {
     WorkoutBoth,
     WorkoutBreasts,
     WorkoutSpeed,
+    SkinMaps,
+    /// The map of a muscle stage, 0 to 4.
+    SkinMapMuscle(u8),
+    /// The map of a fat stage, 0 or 1.
+    SkinMapFat(u8),
     ResetAll,
 }
 
@@ -390,6 +395,14 @@ const FEMALE_ROWS: &[WardrobeRowKind] = &[
     WardrobeRowKind::WorkoutBoth,
     WardrobeRowKind::WorkoutBreasts,
     WardrobeRowKind::WorkoutSpeed,
+    WardrobeRowKind::SkinMaps,
+    WardrobeRowKind::SkinMapMuscle(0),
+    WardrobeRowKind::SkinMapMuscle(1),
+    WardrobeRowKind::SkinMapMuscle(2),
+    WardrobeRowKind::SkinMapMuscle(3),
+    WardrobeRowKind::SkinMapMuscle(4),
+    WardrobeRowKind::SkinMapFat(0),
+    WardrobeRowKind::SkinMapFat(1),
     WardrobeRowKind::FacePresetCycle,
     WardrobeRowKind::SaveNewFacePreset,
     WardrobeRowKind::SaveCurrentFacePreset,
@@ -655,7 +668,7 @@ const fn row_category(row: WardrobeRowKind) -> StudioCategory {
         | WardrobeRowKind::WorkoutFat
         | WardrobeRowKind::WorkoutBoth
         | WardrobeRowKind::WorkoutBreasts
-        | WardrobeRowKind::WorkoutSpeed
+        | WardrobeRowKind::WorkoutSpeed | WardrobeRowKind::SkinMaps | WardrobeRowKind::SkinMapMuscle(_) | WardrobeRowKind::SkinMapFat(_)
         | WardrobeRowKind::ResetAll => StudioCategory::Presets,
 
         WardrobeRowKind::CharFace
@@ -3492,7 +3505,7 @@ fn format_row_label(row: WardrobeRowKind, view: &LabelView, draft: &BodyPreset) 
         | WardrobeRowKind::WorkoutFat
         | WardrobeRowKind::WorkoutBoth
         | WardrobeRowKind::WorkoutBreasts
-        | WardrobeRowKind::WorkoutSpeed => {
+        | WardrobeRowKind::WorkoutSpeed | WardrobeRowKind::SkinMaps | WardrobeRowKind::SkinMapMuscle(_) | WardrobeRowKind::SkinMapFat(_) => {
             let lead = workout_lead(active_player_slot());
             workout_label(&state::workout(lead), state::workout_progress(lead), row)
         }
@@ -4598,7 +4611,7 @@ fn select_row(idx: usize, now_ms: u64) {
         | WardrobeRowKind::WorkoutFat
         | WardrobeRowKind::WorkoutBoth
         | WardrobeRowKind::WorkoutBreasts
-        | WardrobeRowKind::WorkoutSpeed => step_row(idx, 1.0, false, now_ms),
+        | WardrobeRowKind::WorkoutSpeed | WardrobeRowKind::SkinMaps | WardrobeRowKind::SkinMapMuscle(_) | WardrobeRowKind::SkinMapFat(_) => step_row(idx, 1.0, false, now_ms),
         // Pressing A / Enter on `Body Preset` or any body slider row saves & applies your current body
         // without changing the highlighted row.
         _ => {
@@ -5277,7 +5290,7 @@ fn step_row(idx: usize, dir: f32, fine: bool, now_ms: u64) {
         | WardrobeRowKind::WorkoutFat
         | WardrobeRowKind::WorkoutBoth
         | WardrobeRowKind::WorkoutBreasts
-        | WardrobeRowKind::WorkoutSpeed
+        | WardrobeRowKind::WorkoutSpeed | WardrobeRowKind::SkinMaps | WardrobeRowKind::SkinMapMuscle(_) | WardrobeRowKind::SkinMapFat(_)
         | WardrobeRowKind::ResetAll => return,
     }
 
@@ -5356,7 +5369,7 @@ fn is_workout_row(row: WardrobeRowKind) -> bool {
             | WardrobeRowKind::WorkoutFat
             | WardrobeRowKind::WorkoutBoth
             | WardrobeRowKind::WorkoutBreasts
-            | WardrobeRowKind::WorkoutSpeed
+            | WardrobeRowKind::WorkoutSpeed | WardrobeRowKind::SkinMaps | WardrobeRowKind::SkinMapMuscle(_) | WardrobeRowKind::SkinMapFat(_)
     )
 }
 
@@ -5387,9 +5400,24 @@ fn step_workout(
         WardrobeRowKind::WorkoutSpeed => {
             c.days = (c.days + if fine { 1.0 } else { 7.0 } * dir).round().max(1.0);
         }
-        _ => {}
+        WardrobeRowKind::SkinMaps => c.skin_maps.on = !c.skin_maps.on,
+        _ => {
+            if let Some(map) = stage_map(&mut c, row) {
+                let n = NormalTier::ALL.len();
+                *map = NormalTier::from_index((map.to_index() + if dir >= 0.0 { 1 } else { n - 1 }) % n);
+            }
+        }
     }
     c.sanitized()
+}
+
+/// The map this row chooses.
+fn stage_map(c: &mut WorkoutConfig, row: WardrobeRowKind) -> Option<&mut NormalTier> {
+    match row {
+        WardrobeRowKind::SkinMapMuscle(i) => c.skin_maps.muscle.get_mut(i as usize),
+        WardrobeRowKind::SkinMapFat(i) => c.skin_maps.fat.get_mut(i as usize),
+        _ => None,
+    }
 }
 
 fn reset_workout(mut c: WorkoutConfig, row: WardrobeRowKind) -> WorkoutConfig {
@@ -5401,9 +5429,21 @@ fn reset_workout(mut c: WorkoutConfig, row: WardrobeRowKind) -> WorkoutConfig {
         WardrobeRowKind::WorkoutBoth => c.muscular_fat_preset = d.muscular_fat_preset,
         WardrobeRowKind::WorkoutBreasts => c.default_breasts = d.default_breasts,
         WardrobeRowKind::WorkoutSpeed => c.days = d.days,
+        WardrobeRowKind::SkinMaps => c.skin_maps.on = d.skin_maps.on,
+        WardrobeRowKind::SkinMapMuscle(_) | WardrobeRowKind::SkinMapFat(_) => {
+            let mut d = d;
+            if let (Some(map), Some(was)) = (stage_map(&mut c, row), stage_map(&mut d, row)) {
+                *map = *was;
+            }
+        }
         _ => {}
     }
     c
+}
+
+/// `Auto` here leaves the map to the presets of the mix.
+fn stage_map_name(t: NormalTier) -> &'static str {
+    if t == NormalTier::Auto { "As in the Presets" } else { t.label() }
 }
 
 fn workout_label(c: &WorkoutConfig, p: WorkoutProgress, row: WardrobeRowKind) -> String {
@@ -5424,6 +5464,17 @@ fn workout_label(c: &WorkoutConfig, p: WorkoutProgress, row: WardrobeRowKind) ->
         WardrobeRowKind::WorkoutBoth => format!("Muscular + Fat Preset: {} (L/R)", name(&c.muscular_fat_preset)),
         WardrobeRowKind::WorkoutBreasts => {
             format!("Keep Default Breasts: {:.0}% (L/R)", c.default_breasts * 100.0)
+        }
+        WardrobeRowKind::SkinMaps => format!("Skin Follows the Body: {} (L/R)", if c.skin_maps.on { "On" } else { "Off" }),
+        WardrobeRowKind::SkinMapMuscle(i) => {
+            let i = i as usize;
+            let from = |i: usize| if i == 0 { 0.0 } else { SkinStage::MUSCLE[i - 1] * 100.0 };
+            let to = if i < SkinStage::MUSCLE.len() { from(i + 1) } else { 100.0 };
+            format!("Muscle {:.0} to {to:.0}%: {} (L/R)", from(i), stage_map_name(c.skin_maps.muscle[i]))
+        }
+        WardrobeRowKind::SkinMapFat(i) => {
+            let (from, to) = [(SkinStage::FAT[0], SkinStage::FAT[1]), (SkinStage::FAT[1], 1.0)][i as usize];
+            format!("Fat {:.0} to {:.0}%: {} (L/R)", from * 100.0, to * 100.0, stage_map_name(c.skin_maps.fat[i as usize]))
         }
         _ if c.days > 0.0 => format!("Full Body Change Takes: {:.0} game days (L/R)", c.days),
         _ => format!("Full Body Change Takes: {:.0} min (L/R)", c.minutes),
@@ -5596,7 +5647,7 @@ fn reset_single_row(idx: usize, now_ms: u64) {
         | WardrobeRowKind::WorkoutFat
         | WardrobeRowKind::WorkoutBoth
         | WardrobeRowKind::WorkoutBreasts
-        | WardrobeRowKind::WorkoutSpeed => {
+        | WardrobeRowKind::WorkoutSpeed | WardrobeRowKind::SkinMaps | WardrobeRowKind::SkinMapMuscle(_) | WardrobeRowKind::SkinMapFat(_) => {
             let lead = workout_lead(active_player_slot());
             state::set_workout(lead, reset_workout(state::workout(lead), row));
             refresh_all_labels(now_ms);
@@ -8865,7 +8916,7 @@ mod tests {
     #[test]
     fn workout_rows_step_through_the_presets_and_reset() {
         use WardrobeRowKind::*;
-        assert_eq!(rows_for_slot(CharacterSlot::Lucia).iter().filter(|r| is_workout_row(**r)).count(), 6);
+        assert_eq!(rows_for_slot(CharacterSlot::Lucia).iter().filter(|r| is_workout_row(**r)).count(), 14);
         assert_eq!(rows_for_slot(CharacterSlot::Jason).iter().filter(|r| is_workout_row(**r)).count(), 5);
         let list: Vec<_> = ["", "a", "b"].map(|s| (s.to_owned(), s.to_owned())).into();
         let d = WorkoutConfig::default();
@@ -8891,7 +8942,17 @@ mod tests {
             c = step_workout(c, WorkoutBreasts, -1.0, false, &list);
         }
         assert_eq!(c.default_breasts, 0.0);
-        for row in [WorkoutBody, WorkoutMuscular, WorkoutFat, WorkoutBoth, WorkoutBreasts, WorkoutSpeed] {
+        assert!(!step_workout(d.clone(), SkinMaps, 1.0, false, &list).skin_maps.on);
+        assert_eq!(step_workout(d.clone(), SkinMapMuscle(4), 1.0, false, &list).skin_maps.muscle[4], body_core::NormalTier::Heavy);
+        assert_eq!(step_workout(d.clone(), SkinMapFat(1), 1.0, false, &list).skin_maps.fat[1], body_core::NormalTier::Auto, "round again");
+        assert_eq!(step_workout(d.clone(), SkinMapMuscle(0), -1.0, false, &list).skin_maps.muscle[0], body_core::NormalTier::Auto);
+        let text = |row| workout_label(&d, WorkoutProgress::default(), row);
+        assert_eq!(text(SkinMapMuscle(2)), "Muscle 40 to 60%: Shredded Six-Pack Abs (L/R)");
+        assert_eq!(text(SkinMapFat(1)), "Fat 60 to 100%: Heavy Women (Women) (L/R)");
+        for row in [SkinMaps, SkinMapMuscle(3), SkinMapFat(0)] {
+            c = step_workout(c, row, 1.0, false, &list);
+        }
+        for row in [WorkoutBody, WorkoutMuscular, WorkoutFat, WorkoutBoth, WorkoutBreasts, WorkoutSpeed, SkinMaps, SkinMapMuscle(3), SkinMapFat(0)] {
             c = reset_workout(c, row);
         }
         assert_eq!(c, d);

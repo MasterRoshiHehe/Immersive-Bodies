@@ -43,13 +43,14 @@ const TABS: &[(&str, &[&str])] = &[
     ("Piercings", &["Piercings"]),
     ("Tattoos", &["Tattoos"]),
     #[cfg(not(feature = "standalone"))]
-    ("Workout", &["Workout"]),
+    ("Workout", &["Workout", "Skin maps"]),
 ];
 
 /// What RaceMenu on its own leaves to the body mod: clothes, physics, training, other people, and what only shows on a
 /// bare body.
-const NOT_ALONE: [&str; 9] = [
+const NOT_ALONE: [&str; 10] = [
     "Clothes", "Open One of Your Bodies", "The Woman You Looked At", OBODY, POOL, PHYSICS, "Motion", "Anatomy", "Workout",
+    "Skin maps",
 ];
 
 fn is_offered(row: Row, heading: &str) -> bool {
@@ -418,6 +419,7 @@ fn heading(row: WardrobeRowKind) -> Option<&'static str> {
         ) => "Tattoos",
         W::WorkoutBody | W::WorkoutMuscular | W::WorkoutFat | W::WorkoutBoth | W::WorkoutBreasts
         | W::WorkoutSpeed => "Workout",
+        W::SkinMaps | W::SkinMapMuscle(_) | W::SkinMapFat(_) => "Skin maps",
     })
 }
 
@@ -693,6 +695,10 @@ fn choices(kind: WardrobeRowKind, slot: CharacterSlot, d: &BodyPreset) -> Option
         W::EyebrowColor => all!(HairColorChoice, x.eyebrow_color),
         W::LipPreset => all!(LipShapePreset, d.lips.preset),
         W::NormalTier => all!(NormalTier, d.normal_tier),
+        W::SkinMapMuscle(_) | W::SkinMapFat(_) => {
+            let at = stage_map(&mut state::workout(workout_lead(slot)), kind)?.to_index();
+            (at, NormalTier::ALL.map(stage_map_name).map(str::to_owned).into_iter().enumerate().collect())
+        }
         W::StretchmarksStyle => all!(StretchmarksStyle, x.stretchmarks_style),
         W::TanlinesStyle => {
             all!(TanlinesStyle, x.tanlines_style, |v: &TanlinesStyle| v.label_for_gender(slot.is_male()))
@@ -2312,7 +2318,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
             Row::Act(a) if a.is_switch() => 't',
             Row::Act(_) => 'a',
             _ if n.is_some() => 'n',
-            Row::Studio(_, WardrobeRowKind::Uncapped | WardrobeRowKind::ArmHair | WardrobeRowKind::WorkoutBody) => 't',
+            Row::Studio(_, WardrobeRowKind::Uncapped | WardrobeRowKind::ArmHair | WardrobeRowKind::WorkoutBody | WardrobeRowKind::SkinMaps) => 't',
             Row::Studio(_, WardrobeRowKind::WorkoutBreasts | WardrobeRowKind::WorkoutSpeed) => 's',
             _ => 'o',
         };
