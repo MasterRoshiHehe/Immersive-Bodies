@@ -153,6 +153,11 @@ pub(crate) fn item_of(drawable: usize) -> Option<u32> {
     with_state(|s| s.items.get(&drawable).copied())
 }
 
+/// Whether the list has been read at all.
+pub(crate) fn knows() -> bool {
+    with_state(|s| !s.items.is_empty())
+}
+
 /// For ogc-cloth, from any thread: the size set for the garment with this drawable, 1 as made.
 #[unsafe(no_mangle)]
 pub extern "C" fn vi_body_top_size(drawable: u64) -> f32 {
@@ -170,6 +175,11 @@ pub(crate) mod tests {
 
     pub(crate) fn only_one() -> std::sync::MutexGuard<'static, ()> {
         ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Which item each drawable is of.
+    pub(crate) fn say(items: &[(usize, u32)]) {
+        with_state(|s| s.items = items.iter().copied().collect());
     }
 
     unsafe extern "system" fn ask(drawable: u64) -> i32 {

@@ -46,6 +46,9 @@ const REACH: usize = 0x400;
 /// An outfit is read at once, and again later: its meshes may still be loading. A later reading also finds where ogc-cloth has lifted the edges to.
 const PLAY_MS: [u64; 6] = [0, 300, 1_000, 2_500, 4_500, 8_000];
 const MENU_MS: [u64; 7] = [0, 120, 400, 1_200, 2_200, 4_000, 8_000];
+/// For so long an outfit waits for ogc-cloth to show its tops in the size set for them. Read before that, they press nothing,
+/// and her breasts would go out and in again at every change.
+const SIZES_MS: u64 = 1_200;
 /// Edges that moved less than this since the last reading have come to rest. They are only read to a millimetre.
 const EDGE_STAYS: f32 = 0.0015;
 
@@ -540,6 +543,18 @@ impl Watch {
         }
     }
 
+    /// Whether her tops are about to be shown in another size: ogc-cloth has not come to them yet.
+    fn waits_for_sizes(&self, now: u64) -> bool {
+        self.reads == 0
+            && now.saturating_sub(self.since) < SIZES_MS
+            && other::is_there()
+            && self.worn.iter().filter_map(|p| DRAWABLES.iter().map(|&w| p[w] as usize).find(|&w| plain(w))).any(|at| match crate::bridge::item_of(at) {
+                Some(item) => other::size(at).is_some_and(|is| (is - crate::breast_support::size_of(item).clamp(0.5, 1.3)).abs() > 0.02),
+                // The list of what is what is as old as the outfit before this.
+                None => crate::bridge::knows() && now.saturating_sub(self.since) < 300,
+            })
+    }
+
     /// `true` when an outfit was read.
     fn step(&mut self, now: u64, worn: Vec<Piece>, hers: &[usize], people: &[usize]) -> bool {
         // What she wears can read as nothing for a moment while it changes.
@@ -589,7 +604,7 @@ impl Watch {
         }
         let due: &[u64] = if crate::jiggle::at_once() { &MENU_MS } else { &PLAY_MS };
         let Some(&due) = due.get(self.reads) else { return read };
-        if now.saturating_sub(self.since) >= due {
+        if now.saturating_sub(self.since) >= due && !self.waits_for_sizes(now) {
             self.reads += 1;
             let (tx, rx) = mpsc::channel();
             let (worn, before, hers, people) = (self.worn.clone(), self.found.clone(), hers.to_vec(), people.to_vec());
@@ -963,6 +978,7 @@ mod tests {
 
     #[test]
     fn what_she_changes_into_is_found_by_itself() {
+        let _one = crate::bridge::tests::only_one();
         let mut m = Memory::default();
         let (skin, top) = (m.drawable(&shell(0.0, f32::MAX)), m.drawable(&shell(0.003, middle())));
         let (her, other) = (m.person(), m.person());
@@ -1011,6 +1027,7 @@ mod tests {
 
     #[test]
     fn a_top_shown_smaller_is_read_again_and_presses_more() {
+        let _one = crate::bridge::tests::only_one();
         let mut m = Memory::default();
         let (skin, top) = (m.drawable(&shell(0.0, f32::MAX)), m.drawable(&shell(0.003, 0.30)));
         let her = m.person();
@@ -1052,6 +1069,34 @@ mod tests {
         m.put(points + 0x60, [5.0f32; 3]);
         let moved = drawable(top).unwrap();
         assert!(moved.points == made.points && moved.lifted.len() == made.points.len() && moved.lifted != made.points);
+    }
+
+    #[test]
+    fn an_outfit_is_read_once_its_tops_have_their_size() {
+        let _one = crate::bridge::tests::only_one();
+        let mut m = Memory::default();
+        let (skin, top) = (m.drawable(&shell(0.0, f32::MAX)), m.drawable(&shell(0.003, 0.30)));
+        let her = m.person();
+        m.wear(her, &[skin, top]);
+        let piece = crate::wardrobe_naked::WornPiece { item: 0xF0A1, variant: 0, slot: 0xB717_4333 };
+        crate::breast_support::set_top_size(&piece, Some(0.5));
+        crate::bridge::tests::say(&[(top, 0xF0A1), (skin, 0xF0A2)]);
+        let show = |size: f32| other::tests::SHOWN.lock().unwrap().insert(top, size);
+        show(1.0);
+        let begins = |w: &mut Watch, now| {
+            w.step(now, pieces(her), &[her], &[her]);
+            w.job.is_some()
+        };
+        let mut w = Watch { ped: her, ..Watch::default() };
+        assert!(!begins(&mut w, 1_000) && !begins(&mut w, 1_400), "still as made");
+        show(0.5);
+        assert!(begins(&mut w, 1_440), "now it is right");
+        show(1.0);
+        let mut w = Watch { ped: her, ..Watch::default() };
+        assert!(!begins(&mut w, 1_000) && begins(&mut w, 1_000 + SIZES_MS), "not for ever");
+        crate::breast_support::clear(0xF0A1);
+        crate::breast_support::set_top_size(&piece, None);
+        crate::bridge::tests::say(&[]);
     }
 
     #[test]
