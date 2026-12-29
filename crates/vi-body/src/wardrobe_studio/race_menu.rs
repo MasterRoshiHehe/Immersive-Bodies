@@ -1979,21 +1979,33 @@ impl Menu {
         if people {
             let _ = write!(out, "\t{}", KINDS.join("|"));
         }
-        out.push('\n');
         let worn_as = match kind {
             WardrobeRowKind::Groom(cat @ GroomCategory::Hairstyle) if pieces => hair_makeup::pieces(cat),
             _ => Vec::new(),
         };
+        if !worn_as.is_empty() {
+            let _ = write!(out, "\t{}", hair_makeup::HAIR_KINDS.join("|"));
+        }
+        out.push('\n');
+        let is_male = self.slot.is_male();
+        let mut count = [0; hair_makeup::HAIR_KINDS.len()];
         for (n, name) in list {
             let _ = write!(out, "{n}\t{}", clean(&name));
             if people && n > 0 {
                 let _ = write!(out, "\t{}", char_mix::kind_of(self.slot, n) + 1);
             }
             if let Some((item, variant, leaves)) = worn_as.get(n) {
+                let whose = if *item == 0 { 0 } else { hair_makeup::hair_kind(*item, leaves, is_male) };
                 let leaves: Vec<_> = leaves.iter().map(|(i, v, s)| format!("{i:08X}:{v:08X}:{s:08X}")).collect();
-                let _ = write!(out, "\t\t\t{item:08X}:{variant:08X}\t{}", leaves.join(","));
+                if let Some(c) = whose.checked_sub(1) {
+                    count[c] += 1;
+                }
+                let _ = write!(out, "\t{whose}\t\t{item:08X}:{variant:08X}\t{}", leaves.join(","));
             }
             out.push('\n');
+        }
+        if !worn_as.is_empty() {
+            tracing::info!("vi_body [race_menu]: hairstyles by {:?}: {count:?}", hair_makeup::HAIR_KINDS);
         }
         out
     }

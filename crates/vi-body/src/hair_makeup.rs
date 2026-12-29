@@ -5482,16 +5482,91 @@ pub(crate) fn pieces(cat: GroomCategory) -> Vec<(u32, u32, Vec<(u32, u32, u32)>)
     })
 }
 
+/// Whose hair a line of [`GroomCategory::Hairstyle`] is, for the groups of a long list. [`hair_kind`] counts from 1.
+pub(crate) const HAIR_KINDS: [&str; 4] = ["Female>Player", "Female>NPC", "Male>Player", "Male>NPC"];
+
+/// What the salons of the unmodded game sell to the two leads, sets and their hair pieces. Everything else that the
+/// list has was made for other people, also where a mod sells it.
+const SALON_HAIR: [u32; 170] = [
+    0x0060_FE0E, 0x0497_8C49, 0x0532_D9D4, 0x07F3_877B, 0x08FE_0E70, 0x090C_CD62, 0x0A04_CD26, 0x0C51_7518,
+    0x0ED3_B80B, 0x1037_C777, 0x140A_2F46, 0x1435_EDB4, 0x1A13_788B, 0x1A89_F2EA, 0x1B4D_BFC8, 0x1D01_3211,
+    0x1DB8_7671, 0x1E25_9C1D, 0x1FD1_2783, 0x211E_C1B3, 0x254B_C70B, 0x27CB_6724, 0x2800_EF5A, 0x29BD_2A5F,
+    0x2EE7_4408, 0x302A_68D6, 0x304F_C071, 0x30D3_1103, 0x317D_A28B, 0x32E4_D122, 0x33C1_63F6, 0x36DA_EACE,
+    0x3B76_E107, 0x3BFA_CEDA, 0x3CF0_7332, 0x41DD_638C, 0x4337_6406, 0x4340_4776, 0x4BCC_DD45, 0x4C3B_26B0,
+    0x4C4E_CAE2, 0x4C94_0760, 0x4FB4_048F, 0x4FDC_ECF8, 0x5042_810F, 0x5063_C02A, 0x55EA_8B7B, 0x59A0_5B59,
+    0x59A5_8B7F, 0x5AE9_0019, 0x5B6E_6FF1, 0x5FF9_F58B, 0x61AD_DDBE, 0x61EE_1141, 0x6324_C736, 0x63B9_62EE,
+    0x645A_A814, 0x655E_F880, 0x684B_D597, 0x69D7_CBBD, 0x6A8A_0AAB, 0x6D1E_E72F, 0x6DEC_E159, 0x73DC_9FB7,
+    0x755E_AF1B, 0x75E3_010B, 0x7605_D5AE, 0x77B5_3CCF, 0x78A8_F1D5, 0x79C7_07CF, 0x7D4F_9F5E, 0x8092_D98E,
+    0x8513_909B, 0x866E_9471, 0x877B_A630, 0x88EB_8E49, 0x89A8_D826, 0x89D3_BD7C, 0x8B49_EECC, 0x8BFE_8FC2,
+    0x8EFB_448A, 0x8F1E_A0DA, 0x8F30_9024, 0x8FA0_94EF, 0x9121_FB18, 0x91BA_6DBB, 0x9321_322F, 0x935C_3E48,
+    0x947D_308E, 0x963F_2722, 0x96AA_2F0D, 0x96D1_3416, 0x9883_4A42, 0x9908_17B3, 0x99F3_DAD5, 0x9A08_DDDE,
+    0x9AB9_45D0, 0xA080_3A27, 0xA0FB_660A, 0xA16F_66BC, 0xA21A_9B35, 0xA675_23E5, 0xA6BE_B8F3, 0xAB94_5CBE,
+    0xACBF_2958, 0xAE35_55CF, 0xAE3D_0233, 0xAE89_3A57, 0xAEF8_B93E, 0xB213_371A, 0xB54C_9127, 0xB5C4_CB2A,
+    0xB6D1_81AF, 0xB82F_E78D, 0xB85B_7B98, 0xBD0E_E48C, 0xBD5D_E29F, 0xBF6F_F707, 0xBF9D_1D54, 0xC036_07FF,
+    0xC0C1_78E0, 0xC254_87C9, 0xC3AE_C1FA, 0xC3B5_5DBD, 0xC803_C0B1, 0xC81A_2FCB, 0xC8C8_B6D7, 0xCAD7_DF59,
+    0xCB7B_AB03, 0xCC19_8669, 0xCC9F_8AB2, 0xCCE8_414E, 0xCD6E_A270, 0xCDB1_18A2, 0xCFAE_F1BA, 0xD037_834B,
+    0xD4D9_B2D2, 0xD5CE_1398, 0xD5DC_5561, 0xD6B0_B4D1, 0xD7C5_362A, 0xD86E_D7CB, 0xD8C4_D7B9, 0xDB36_E947,
+    0xDB48_8B59, 0xDBF7_CD16, 0xDD5B_5249, 0xDEEA_2F5C, 0xDF48_6839, 0xE177_AC06, 0xE279_6878, 0xE2E1_E38B,
+    0xE2FD_C745, 0xE5B0_81A3, 0xE697_92B9, 0xE77F_53FC, 0xE8CB_50F5, 0xEAC5_4D48, 0xF002_201B, 0xF1CC_5E21,
+    0xF2DD_4D8D, 0xF37F_3A4B, 0xF627_EE5C, 0xF83D_3604, 0xFA00_B62E, 0xFBE0_74E4, 0xFC0B_F729, 0xFDC4_22D2,
+    0xFE4A_DA00, 0xFF09_2F84,
+];
+
+/// The number of the group in [`HAIR_KINDS`]. A piece that has no single rig goes with the lead whose list it is in.
+pub(crate) fn hair_kind(item: u32, leaves: &[(u32, u32, u32)], lead_is_male: bool) -> usize {
+    let hair = leaves.iter().find(|l| l.2 == SLOT_HAIR).map_or(item, |l| l.0);
+    kind_of_hair(item, hair, item_def_rig_flags(hair), lead_is_male)
+}
+
+fn kind_of_hair(item: u32, hair: u32, (female, male): (bool, bool), lead_is_male: bool) -> usize {
+    let is_male = if female == male { lead_is_male } else { male };
+    let sold = |i: u32| SALON_HAIR.binary_search(&i).is_ok();
+    1 + 2 * usize::from(is_male) + usize::from(!(sold(item) || sold(hair)))
+}
+
+#[cfg(test)]
+mod hair_kind_tests {
+    use super::*;
+
+    #[test]
+    fn a_shown_hairstyle_leaves_the_colour() {
+        let leaf_pieces = vec![(1, 2, SLOT_HAIR), (3, 2, SLOT_HAIRCOLOR), (4, 2, 0x5438_003C)];
+        let mut opt = Some(StyleOption { label: String::new(), item: 9, variant: 2, leaf_pieces });
+        keep_hair_colour(&mut opt);
+        assert_eq!(opt.unwrap().leaf_pieces, [(1, 2, SLOT_HAIR), (4, 2, 0x5438_003C)]);
+    }
+
+    #[test]
+    fn whose_hair_it_is() {
+        assert!(SALON_HAIR.is_sorted());
+        let kind = |item, hair, rig, lead| HAIR_KINDS[kind_of_hair(item, hair, rig, lead) - 1];
+        assert_eq!(kind(0x1D01_3211, 0x1D01_3211, (true, false), false), "Female>Player");
+        assert_eq!(kind(0x0776_D216, 0x0776_D216, (false, true), false), "Male>NPC");
+        assert_eq!(kind(0x0776_D216, 0x0776_D216, (true, false), true), "Female>NPC");
+        // A set is known by its own number or by its hair; one with no rig goes with the lead.
+        assert_eq!(kind(1, 0x1D01_3211, (false, false), true), "Male>Player");
+        assert_eq!(kind(0x1D01_3211, 1, (true, true), false), "Female>Player");
+        assert_eq!(kind(1, 2, (false, false), false), "Female>NPC");
+    }
+}
+
 /// Call before [`choose`] puts on a hairstyle that is only to be looked at. [`hair_as_before`] takes it off again, with
 /// its flowers and bands, and puts back what was worn, also what another mod had put on.
 pub(crate) fn show_hair(ped: usize, next: usize) {
     let worn = wardrobe_naked::worn_pieces(ped);
     with_state(|st| {
         let new = get_option(st, GroomCategory::Hairstyle, next)
-            .map(|o| o.leaf_pieces.iter().map(|p| p.2).collect::<Vec<_>>())
+            .map(|o| o.leaf_pieces.iter().map(|p| p.2).filter(|s| *s != SLOT_HAIRCOLOR).collect::<Vec<_>>())
             .unwrap_or_default();
         st.hair_before.get_or_insert_with(|| HairBefore { worn, slots: HashSet::from([SLOT_HAIR]) }).slots.extend(new);
     });
+}
+
+/// Many looks of the shops are a hairstyle with a hair colour. Where only the hairstyle is asked for, hers stays.
+fn keep_hair_colour(opt: &mut Option<StyleOption>) {
+    if let Some(opt) = opt {
+        opt.leaf_pieces.retain(|p| p.2 != SLOT_HAIRCOLOR);
+    }
 }
 
 pub(crate) fn hair_as_before(now_ms: u64) {
@@ -6447,7 +6522,10 @@ pub fn tick(now_ms: u64) {
     let mut shown_slots: HashSet<u32> = HashSet::new();
     let job = with_state(|st| match st.pending.front().cloned() {
         Some(PendingGroomApply::SetOption { cat, run_after_ms }) if now_ms >= run_after_ms => {
-            let opt = get_option(st, cat, idx_val(st, cat)).cloned();
+            let mut opt = get_option(st, cat, idx_val(st, cat)).cloned();
+            if cat == GroomCategory::Hairstyle && st.hair_before.is_some() {
+                keep_hair_colour(&mut opt);
+            }
             let orig_strand: Vec<WornPiece> = match cat {
                 GroomCategory::Eyebrows => st
                     .initial_worn
