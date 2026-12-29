@@ -2791,14 +2791,16 @@ impl BodyPreset {
         }
         let (b, s) = (&mut self.bones, &src.bones);
         match group {
-            MuscleGroup::Legs => {
-                b.butt_bone_scale = s.butt_bone_scale;
-                b.thigh_bone_scale = s.thigh_bone_scale;
-                b.calf_bone_scale = s.calf_bone_scale;
-            }
+            MuscleGroup::Butt => b.butt_bone_scale = s.butt_bone_scale,
+            MuscleGroup::Thighs => b.thigh_bone_scale = s.thigh_bone_scale,
+            MuscleGroup::Calves => b.calf_bone_scale = s.calf_bone_scale,
             MuscleGroup::Chest => b.breast_bone_scale = s.breast_bone_scale,
-            MuscleGroup::Waist => b.waist_bone_scale = s.waist_bone_scale,
-            MuscleGroup::Arms | MuscleGroup::Back => {}
+            // Shared with the biceps, which comes first in `MuscleGroup::ALL` and has a slider less of its own.
+            MuscleGroup::Triceps => {
+                let id = "gcweightupperarm";
+                self.set_morph(id, 0.6 * self.get_morph(id) + 0.4 * src.get_morph(id));
+            }
+            _ => {}
         }
     }
 
@@ -4175,36 +4177,56 @@ pub struct WorkoutProgress {
     pub groups: Option<MuscleGroups>,
 }
 
-/// The muscles one exercise can train. The order is part of `workout_progress.json`.
+/// The muscles an exercise can train. The order is part of `workout_progress.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuscleGroup {
-    Legs,
+    Thighs,
+    Butt,
+    Calves,
     Chest,
-    Arms,
+    Shoulders,
+    Biceps,
+    Triceps,
+    Forearms,
     Back,
-    Waist,
+    Neck,
+    Abs,
+    Obliques,
 }
 
-impl MuscleGroup {
-    pub const ALL: [Self; 5] = [Self::Legs, Self::Chest, Self::Arms, Self::Back, Self::Waist];
+/// One number for each of `MuscleGroup::ALL`.
+pub type PerMuscle = [f32; MuscleGroup::COUNT];
 
-    /// The sliders that follow this group. Every other slider follows the average.
+impl MuscleGroup {
+    pub const COUNT: usize = 12;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Thighs, Self::Butt, Self::Calves, Self::Chest, Self::Shoulders, Self::Biceps, Self::Triceps, Self::Forearms,
+        Self::Back, Self::Neck, Self::Abs, Self::Obliques,
+    ];
+    /// Which of the first version's five groups (legs, chest, arms, back, waist) each one was part of.
+    pub const WAS: [usize; Self::COUNT] = [0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 4, 4];
+
+    /// The sliders that follow this group. Every other slider follows the average, also the fat of the waist.
     pub const fn morphs(self) -> &'static [&'static str] {
         match self {
-            Self::Legs => &[
-                "gcbutt", "gcweightbutt", "gcmusclebutt", "gchipwidth", "gchipheight", "gcweighthip", "gcmusclehip",
-                "gcweightthigh", "gcmusclethigh", "gcweightcalf", "gcmusclecalf",
-            ],
+            Self::Thighs => &["gcweightthigh", "gcmusclethigh"],
+            Self::Butt => {
+                &["gcbutt", "gcweightbutt", "gcmusclebutt", "gchipwidth", "gchipheight", "gcweighthip", "gcmusclehip"]
+            }
+            Self::Calves => &["gcweightcalf", "gcmusclecalf"],
             Self::Chest => &[
                 "gcbreasts", "gcbreastheight", "gcbreastspacing", "gccleavage", "gcplasticbreasts", "gcchestheight",
-                "gcweightchest", "gcmusclechest", "gcweightshoulder", "gcmuscleshoulder",
+                "gcweightchest", "gcmusclechest",
             ],
-            Self::Arms => &[
-                "gcweightupperarm", "gcmuscleupperarm", "gcmusclebiceps", "gcmuscletriceps", "gcweightforearm",
-                "gcmuscleforearm",
-            ],
-            Self::Back => &["gcweightback", "gcmuscleback", "gcweightneck", "gcmuscleneck"],
-            Self::Waist => &["gcweightmuffin", "gcweightbelly", "gcmusclebelly", "gcmusclemuffin"],
+            Self::Shoulders => &["gcweightshoulder", "gcmuscleshoulder"],
+            // `gcmusclebiceps` moves nothing on Lucia. The upper arm's size is shared, see `take_muscles_from`.
+            Self::Biceps => &["gcweightupperarm", "gcmuscleupperarm", "gcmusclebiceps"],
+            Self::Triceps => &["gcmuscletriceps"],
+            Self::Forearms => &["gcweightforearm", "gcmuscleforearm"],
+            Self::Back => &["gcweightback", "gcmuscleback"],
+            Self::Neck => &["gcweightneck", "gcmuscleneck"],
+            Self::Abs => &["gcmusclebelly"],
+            Self::Obliques => &["gcmusclemuffin"],
         }
     }
 }
@@ -4216,25 +4238,49 @@ pub struct MuscleGroups {
     /// Off: the body follows the strength level as a whole, and the rest is kept for later.
     pub on: bool,
     /// What the body shows now, on its way to `trained`.
-    pub shown: [f32; 5],
-    pub trained: [f32; 5],
+    #[serde(deserialize_with = "per_muscle")]
+    pub shown: PerMuscle,
+    #[serde(deserialize_with = "per_muscle")]
+    pub trained: PerMuscle,
     /// Days since the group was trained.
-    pub idle: [f32; 5],
+    #[serde(deserialize_with = "per_muscle")]
+    pub idle: PerMuscle,
 }
 
 impl MuscleGroups {
-    pub fn average(v: &[f32; 5]) -> f32 {
-        v.iter().sum::<f32>() / v.len() as f32
+    /// Each muscle starts where its group of the first version was.
+    pub fn from_five(v: [f32; 5]) -> PerMuscle {
+        MuscleGroup::WAS.map(|g| v[g])
+    }
+
+    /// Legs, chest, arms, back and waist count the same, however many muscles they have: the rest of the body stayed as it
+    /// was when the five groups were split.
+    pub fn average(v: &PerMuscle) -> f32 {
+        let (mut sum, mut count) = ([0.0; 5], [0.0; 5]);
+        for (v, g) in v.iter().zip(MuscleGroup::WAS) {
+            sum[g] += v;
+            count[g] += 1.0;
+        }
+        sum.iter().zip(count).map(|(s, n)| s / n).sum::<f32>() / 5.0
     }
 
     fn sanitized(self) -> Self {
-        let fix = |v: [f32; 5], most: f32| v.map(|x| if x.is_finite() { x.clamp(0.0, most) } else { 0.0 });
+        let fix = |v: PerMuscle, most: f32| v.map(|x| if x.is_finite() { x.clamp(0.0, most) } else { 0.0 });
         Self { on: self.on, shown: fix(self.shown, 1.0), trained: fix(self.trained, 1.0), idle: fix(self.idle, 1_000.0) }
     }
 }
 
-fn is_nothing(v: &[f32; 5]) -> bool {
-    *v == [0.0; 5]
+/// Also reads the five numbers of the first version.
+fn per_muscle<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PerMuscle, D::Error> {
+    let v = Vec::<f32>::deserialize(d)?;
+    if let Ok(five) = <[f32; 5]>::try_from(v.as_slice()) {
+        return Ok(MuscleGroups::from_five(five));
+    }
+    v.as_slice().try_into().map_err(|_| serde::de::Error::invalid_length(v.len(), &"12 or 5 numbers"))
+}
+
+fn is_nothing(v: &PerMuscle) -> bool {
+    v.iter().all(|v| *v == 0.0)
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -4331,12 +4377,16 @@ pub struct WorkoutSave {
 #[serde(default)]
 pub struct GymSeen {
     /// The script's running totals.
-    pub totals: [f32; 5],
+    #[serde(deserialize_with = "per_muscle")]
+    pub totals: PerMuscle,
     /// The strength level (`0.0..=1.0`) last seen in the game.
     pub level: f32,
     /// What each group was trained since that level last changed: the next workout the game counts goes mostly there.
-    #[serde(skip_serializing_if = "is_nothing")]
-    pub since: [f32; 5],
+    #[serde(skip_serializing_if = "is_nothing", deserialize_with = "per_muscle")]
+    pub since: PerMuscle,
+    /// The script's running total of cardio. `None`: not looked at yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cardio: Option<f32>,
 }
 
 impl WorkoutSave {
@@ -5181,6 +5231,30 @@ mod tests {
         fs::write(store.workout_progress_path(CharacterSlot::Lucia), "not json").unwrap();
         assert_eq!(store.load_workout_progress(CharacterSlot::Lucia), WorkoutSave::default());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_save_with_the_five_first_groups_keeps_every_muscle_and_the_average() {
+        let old = r#"{"muscle":0.3,"fat":0.1,"groups":{"on":true,"shown":[0.5,0.4,0.3,0.2,0.1],"trained":[0.6,0.5,0.4,0.3,0.2],"idle":[0.0,1.0,2.0,3.0,4.0]},
+            "clock":7,"banked_days":0.0,"history":[[5,{"muscle":0.2,"groups":{"on":true,"shown":[0.1,0.2,0.3,0.4,0.5]}}]],
+            "gym":{"totals":[1.0,2.0,3.0,4.0,5.0],"level":0.2,"since":[0.05,0.0,0.0,0.0,0.0]}}"#;
+        let s: WorkoutSave = serde_json::from_str(old).unwrap();
+        let g = s.now.groups.unwrap();
+        assert_eq!(g.shown, [0.5, 0.5, 0.5, 0.4, 0.4, 0.3, 0.3, 0.3, 0.2, 0.2, 0.1, 0.1]);
+        assert_eq!(g.idle, [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]);
+        assert!((MuscleGroups::average(&g.shown) - 0.3).abs() < 1e-6);
+        assert_eq!(s.history[0].1.groups.unwrap().shown, MuscleGroups::from_five([0.1, 0.2, 0.3, 0.4, 0.5]));
+        let gym = s.gym.unwrap();
+        assert_eq!((gym.totals[2], gym.totals[11], gym.since[1], gym.since[3], gym.cardio), (1.0, 5.0, 0.05, 0.0, None));
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<WorkoutSave>(&text).unwrap(), s);
+        assert!(serde_json::from_str::<MuscleGroups>(r#"{"shown":[1.0,2.0]}"#).is_err());
+        let mut all: Vec<_> = MuscleGroup::ALL.iter().flat_map(|g| g.morphs()).collect();
+        assert!(all.iter().all(|id| find_morph_channel(id).is_some()));
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n, "no slider belongs to two");
     }
 
     #[test]

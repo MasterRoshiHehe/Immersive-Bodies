@@ -593,9 +593,15 @@ fn workout_body(st: &RuntimeState, slot: CharacterSlot) -> Option<BodyPreset> {
     }
     // Gym training: each muscle group has come its own way.
     let Some(groups) = w.progress.groups.filter(|g| g.on) else { return Some(body) };
+    let mut mixes: Vec<(f32, BodyPreset)> = Vec::new();
     for (group, muscle) in MuscleGroup::ALL.into_iter().zip(groups.shown) {
-        let part = WorkoutProgress { muscle, ..w.progress };
-        body.take_muscles_from(&workout_mix(st, slot, part, own()).unwrap_or_else(own), group);
+        // Muscles that are equally far, most of them until she is in shape, share one mix.
+        let at = mixes.iter().position(|(m, _)| *m == muscle).unwrap_or_else(|| {
+            let part = WorkoutProgress { muscle, ..w.progress };
+            mixes.push((muscle, workout_mix(st, slot, part, own()).unwrap_or_else(own)));
+            mixes.len() - 1
+        });
+        body.take_muscles_from(&mixes[at].1, group);
     }
     Some(body)
 }
@@ -2010,14 +2016,23 @@ mod tests {
         for id in ["gcmusclethigh", "gcmuscleback", "gcheadscale", "gcbreasts"] {
             st.presets.get_mut("strong").unwrap().set_morph(id, 0.8);
         }
-        let groups = MuscleGroups { on: true, shown: [1.0, 0.5, 0.0, 0.25, 0.75], ..Default::default() };
+        let groups = MuscleGroups { on: true, shown: MuscleGroups::from_five([1.0, 0.5, 0.0, 0.25, 0.75]), ..Default::default() };
         st.workouts[0].progress = WorkoutProgress { muscle: 0.5, groups: Some(groups), ..Default::default() };
         st.workouts[0].cfg.default_breasts = 0.5;
         let p = render_slot_preset(&st, Lucia, true).unwrap();
         let at = |id: &str| (p.get_morph(id) * 100.0).round() / 100.0;
         assert_eq!(["gcmusclethigh", "gcmuscleback", "gcmusclebelly", "gcheadscale"].map(at), [0.8, 0.2, 0.6, at("gcheadscale")]);
-        assert_eq!(at("gcweightbelly"), -0.1);
+        assert_eq!(at("gcweightbelly"), -0.2, "fat follows the average");
         assert_eq!(at("gcbreasts"), 0.2, "half of the default breasts stays");
+        // The upper arm's size is 60 % biceps and 40 % triceps.
+        st.presets.get_mut("strong").unwrap().set_morph("gcweightupperarm", 1.0);
+        let arm = |st: &mut RuntimeState, biceps: f32, triceps: f32| {
+            let g = st.workouts[0].progress.groups.as_mut().unwrap();
+            (g.shown[5], g.shown[6]) = (biceps, triceps);
+            (render_slot_preset(st, Lucia, true).unwrap().get_morph("gcweightupperarm") * 100.0).round() / 100.0
+        };
+        assert_eq!([(1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.0, 0.0)].map(|(b, t)| arm(&mut st, b, t)), [0.6, 0.4, 1.0, 0.0]);
+        st.presets.get_mut("strong").unwrap().morphs.remove("gcweightupperarm");
         // A group at nothing is the lead's own shape, also with every other one trained.
         assert_eq!(at("gcmuscleupperarm"), 0.0);
         // Switched off the body follows the level as a whole.

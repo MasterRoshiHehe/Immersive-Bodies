@@ -378,13 +378,13 @@ impl Growth {
 
     /// What was trained in the gym since the last look. Waits until the save game is known.
     fn train(&mut self, i: usize, feed: Option<gym::Feed>, now_ms: u64) -> bool {
-        let Some(feed) = feed else { return gym::take(&mut self.save, false, [0.0; 5], 0.0) };
+        let Some(feed) = feed else { return gym::take(&mut self.save, false, [0.0; _], 0.0) };
         self.fade_days = feed.fade_days;
         match self.goal {
             Some(goal) if !self.fresh && self.jump.is_none() && self.settling.is_none_or(|until| now_ms >= until) => {
                 // The game can count an exercise before the script's file tells which one it was.
                 let seen = self.save.gym.filter(|_| self.save.now.groups.is_some_and(|g| g.on));
-                let waits = seen.filter(|s| s.since == [0.0; 5] && s.totals == feed.totals[i] && goal.muscle > s.level);
+                let waits = seen.filter(|s| s.since == [0.0; _] && s.totals == feed.totals[i] && goal.muscle > s.level);
                 let level = match waits {
                     Some(s) if now_ms - *self.unexplained.get_or_insert(now_ms) < REPORT_MS => s.level,
                     _ => {
@@ -392,7 +392,11 @@ impl Growth {
                         goal.muscle
                     }
                 };
-                gym::take(&mut self.save, feed.on, feed.totals[i], level)
+                let changed = gym::take(&mut self.save, feed.on, feed.totals[i], level);
+                if feed.on {
+                    gym::burn(&mut self.save, feed.cardio[i]);
+                }
+                changed
             }
             _ => false,
         }
@@ -431,7 +435,7 @@ impl Growth {
         // That body already belongs to the strength of that time.
         if let (Some(seen), Some(goal)) = (&mut s.gym, self.goal) {
             seen.level = goal.muscle;
-            seen.since = [0.0; 5];
+            seen.since = [0.0; _];
         }
         s.history.truncate(found.map_or(0, |i| i + 1));
         Event::OlderSave { found: found.is_some() }
@@ -1025,7 +1029,7 @@ pub(crate) mod tests {
     }
 
     fn feed(legs: f32) -> Option<gym::Feed> {
-        Some(gym::Feed { on: true, fade_days: 60.0, totals: [[legs, 0.0, 0.0, 0.0, 0.0], [0.0; 5]] })
+        Some(gym::Feed { on: true, fade_days: 60.0, totals: [MuscleGroups::from_five([legs, 0.0, 0.0, 0.0, 0.0]), [0.0; _]], cardio: [0.0; 2] })
     }
 
     #[test]
@@ -1048,7 +1052,7 @@ pub(crate) mod tests {
         live(&mut g, &mut ms, 16, 8);
         let shown = g.save.now.groups.unwrap().shown;
         assert!((shown[0] - (0.2 + 1.0 / 14.0)).abs() < 1e-3, "as slowly as everything grows: {shown:?}");
-        assert!(shown[1..].iter().all(|v| (v - 0.235).abs() < 1e-3), "{shown:?}");
+        assert!(shown[3..].iter().all(|v| (v - 0.235).abs() < 1e-3), "{shown:?}");
         assert!((g.save.now.muscle - MuscleGroups::average(&shown)).abs() < 1e-6);
         live(&mut g, &mut ms, 16, 8);
         assert!((g.save.now.groups.unwrap().shown[0] - 0.305).abs() < 0.02);
@@ -1074,12 +1078,12 @@ pub(crate) mod tests {
         assert!(!g.train(0, feed(0.0), ms + 1_000));
         // The report comes late: the legs get most of it.
         assert!(g.train(0, feed(0.05), ms + 5_000));
-        assert_eq!(trained(&g), [0.26, 0.22, 0.22, 0.22, 0.22]);
+        assert_eq!(trained(&g), MuscleGroups::from_five([0.26, 0.22, 0.22, 0.22, 0.22]));
         g.goal = Some(at(0.28));
         assert!(!g.train(0, feed(0.05), ms + 10_000));
         assert!(!g.train(0, feed(0.05), ms + 10_000 + REPORT_MS - 1));
         assert!(g.train(0, feed(0.05), ms + 10_000 + REPORT_MS));
-        assert_eq!(trained(&g), [0.3, 0.26, 0.26, 0.26, 0.26]);
+        assert_eq!(trained(&g), MuscleGroups::from_five([0.3, 0.26, 0.26, 0.26, 0.26]));
     }
 
     #[test]
@@ -1105,8 +1109,8 @@ pub(crate) mod tests {
         g.train(0, feed(0.0), ms);
         g.fade_days = 60.0;
         // The chest was sculpted to 0.7 once.
-        g.save.now.groups.as_mut().unwrap().trained[1] = 0.7;
-        g.save.now.groups.as_mut().unwrap().shown[1] = 0.7;
+        g.save.now.groups.as_mut().unwrap().trained[3] = 0.7;
+        g.save.now.groups.as_mut().unwrap().shown[3] = 0.7;
         let mut legs = 0.0;
         for _ in 0..15 {
             legs += 0.05;
@@ -1114,9 +1118,9 @@ pub(crate) mod tests {
             live(&mut g, &mut ms, 16, 8);
         }
         let now = g.save.now.groups.unwrap();
-        assert!((now.trained[1] - (0.7 - 12.0 * 0.6 / 60.0)).abs() < 1e-3 && (now.trained[0] - 0.85).abs() < 1e-3, "{now:?}");
-        assert!((now.trained[2] - IN_SHAPE).abs() < 1e-3, "in shape stays: {now:?}");
-        assert!((now.shown[1] - now.trained[1]).abs() < 0.02 && now.shown[0] > 0.8, "{now:?}");
+        assert!((now.trained[3] - (0.7 - 12.0 * 0.6 / 60.0)).abs() < 1e-3 && (now.trained[0] - 0.85).abs() < 1e-3, "{now:?}");
+        assert!((now.trained[5] - IN_SHAPE).abs() < 1e-3, "in shape stays: {now:?}");
+        assert!((now.shown[3] - now.trained[3]).abs() < 0.02 && now.shown[0] > 0.8, "{now:?}");
         // Without the mod the body goes back to following the level.
         assert!(g.train(0, None, ms));
         for _ in 0..30 {
