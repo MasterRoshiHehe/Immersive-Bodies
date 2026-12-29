@@ -259,6 +259,7 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
     let ways = body.as_ref().map(|(now, rest)| Ways::new(now, rest, &[]));
     let skin = ways.as_ref().and_then(|w| { let middle = own.iter().find(|l| l.middle)?; Some(sits::Skin::new(middle, w)?.pressed(middle, &pressed)) });
     let soft = crate::jiggle::config().soft_tissue > 0.0;
+    let mut belly = bare::Regions::default();
     for piece in pieces {
         if is_own_skin(piece) {
             out.skin.extend(DRAWABLES.map(|w| piece[w]).iter().filter(|w| **w != 0));
@@ -319,6 +320,10 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
                 }));
                 // Only cloth that ogc-cloth moves gives way to her skin.
                 let holds = if lifted.is_empty() { -1.0 } else { shape::holds(out.eases[i], out.kinds[i].0, size.unwrap_or(1.0), out.kinds[i].1) };
+                if let Some(hem) = fit::lid(&points, &made.faces) {
+                    let over = bare::belly(hem);
+                    belly = std::array::from_fn(|i| belly[i] | over[i]);
+                }
                 as_made.push((points, made.faces.clone()));
                 in_size.push((made.points.clone(), made.faces.clone()));
                 lies.extend(body.as_ref().and_then(|(now, rest)| Some((sits::posed(&made, &Ways::new(now, rest, &sits::brought(at)))?, made.faces.clone()))));
@@ -336,7 +341,7 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
     // All that could show through a gap, unless one of the tops is left as the game has it: skin would come through that.
     if out.unread == 0 && !tops.is_empty() && held == tops.len() {
         let chest = bare::chest();
-        out.bare = std::array::from_fn(|i| out.bare[i] | chest[i]);
+        out.bare = std::array::from_fn(|i| out.bare[i] | chest[i] | belly[i]);
     }
     out.tops = tops.len();
     out.cells = shape::together(&tops.iter().map(|c| c.cells).collect::<Vec<_>>());

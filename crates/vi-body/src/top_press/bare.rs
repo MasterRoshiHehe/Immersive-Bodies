@@ -56,6 +56,23 @@ pub fn chest() -> Regions {
     })
 }
 
+/// Regions of her belly and her sides below [`PLACES`], and how high the middle of each is.
+const BELLY: [(u8, f32); 39] = [
+    (35, 0.200), (36, 0.181), (37, 0.156), (38, 0.138), (39, 0.076), (40, 0.028), (41, -0.001), (45, 0.188),
+    (46, 0.160), (47, 0.135), (48, 0.121), (49, 0.108), (50, 0.079), (51, 0.042), (52, 0.007), (56, 0.190),
+    (57, 0.160), (58, 0.148), (59, 0.130), (62, 0.179), (63, 0.156), (64, 0.143), (65, 0.115), (66, 0.090),
+    (67, 0.066), (68, 0.037), (69, 0.002), (72, 0.174), (73, 0.161), (74, 0.139), (75, 0.122), (76, 0.091),
+    (77, 0.056), (79, 0.017), (140, 0.013), (183, 0.084), (223, 0.057), (231, 0.115), (232, 0.076),
+];
+
+/// Her front and sides over a hem as high as `hem`. One can look up there where ogc-cloth leaves out what closes a short top on
+/// the inside. What lies below the hem other clothes cover, and it stays left out.
+pub fn belly(hem: f32) -> Regions {
+    let mut out = Regions::default();
+    BELLY.iter().filter(|b| b.1 > hem).for_each(|b| out[usize::from(b.0 / 64)] |= 1 << (b.0 % 64));
+    out
+}
+
 /// The place, and four around it on the skin.
 fn around(p: V, n: V) -> [V; 5] {
     let long = (n[0] * n[0] + n[1] * n[1]).sqrt();
@@ -205,6 +222,14 @@ mod tests {
         assert!((95..125).contains(&n), "{n} regions");
         let back = PLACES.iter().filter(|(_, p, _)| p[1] > 0.09).any(|(k, ..)| chest[usize::from(k / 64)] >> (k % 64) & 1 == 1);
         assert!(!back, "not her back");
+    }
+
+    #[test]
+    fn over_a_hem_her_belly_shows() {
+        let n = |hem: f32| belly(hem).iter().map(|w| w.count_ones()).sum::<u32>();
+        assert_eq!((n(-0.1), n(0.3)), (BELLY.len() as u32, 0));
+        assert!(n(0.05) > n(0.12) && n(0.12) > n(0.16));
+        assert!((0..4).all(|i| belly(0.12)[i] & !belly(0.05)[i] == 0));
     }
 
     #[test]
