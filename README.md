@@ -22,6 +22,7 @@ A changed version of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxcele
 - **Workout body**: Lucia and Jason grow from their default body towards a muscular and a heavy preset, by the strength and weight the game
   itself keeps, and her skin gets the muscle detail that fits. Off until you turn it on.
 - **Underwear**: hide what the game puts on by itself, or choose what is worn below every outfit.
+- **Trunk**: the wardrobe menu shows which saved outfits are in the trunk, and puts them in or takes them out.
 - **Outfits stay as saved**: no hoodie or trousers in empty slots, and masks and bare looks stay.
 - **BodySlide presets**: put the `.xml` in `mods\body_studio\presets` and it becomes a preset.
 - **More room in clothes** for big muscles and round chests, and fewer holes in her skin under open tops.
@@ -37,8 +38,8 @@ Everything VICBBE does itself is described in [its own page](docs/VICBBE-README.
 | [VISE](https://github.com/letilav0/VISE) | played on **1.0.0**, **1.2.0** and **1.2.1** |
 | For soft breasts and tops that press in: [Python](https://www.python.org/downloads/) with numpy, and [vicerpf](https://github.com/0x000NULL/vicerpf) | tried with Python 3.10 and vicerpf **0.12.0** |
 
-Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.22.6** (character editor and outfit menu),
-[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.15** (keeps clothes out of her body), Leonida Outfitters.
+Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.23.0** (character editor and outfit menu),
+[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.21** (keeps clothes out of her body), Leonida Outfitters.
 
 **Not together with** BBC Mods, the original `vi_body.dll` or Modmee Character Editor. They change the same body.
 
@@ -78,7 +79,8 @@ Don't share the files this makes: they contain game data. Without them everythin
   top is set in its outfit menu.
 - Use the newest Immersive Clothing with it. The two work out together where cloth and skin meet; with an older one, skin shows through moving tops.
 - Without [Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training) the game's highest strength level is the full muscular preset. More Jacked's levels 5 to 10 are no longer read.
-- Builds 82 to 84 (open jackets, the new meaning of **Bounce Inside Top**, underwear in the tattoo shop, towels) are tested outside the game only so far.
+- Builds 82 to 90 (open jackets, the new meaning of **Bounce Inside Top**, underwear in the tattoo shop, towels, the trunk) run in the game without errors, but not everything in them is confirmed in play.
+- From build 90 on, use Open RaceMenu Port 0.23.0 or newer. With an older one the list of clothes stays empty.
 - Don't quit or load a save while she is in the tattoo shop: her clothes might not come back.
 - Back up `workout_progress.json` before you go to build 75 or newer: older builds can't read it afterwards.
 - Known gaps: in the tightest tops with crossed arms a breast can lose up to 10 % of its size. A faint line at her waist can show.
@@ -103,7 +105,7 @@ The version is the one it is played with. Others may work too. Close the game be
 ## Works together with
 
 - **[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing)**: They work out together where cloth and skin meet, and how a top in another size fits. Immersive Clothing needs Immersive Bodies. Update both together.
-- **[Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port)**: The sliders, presets and outfits of the menu are the ones of Immersive Bodies. Open RaceMenu Port needs it for now.
+- **[Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port)**: The sliders, presets and outfits of the menu are the ones of Immersive Bodies. Open RaceMenu Port needs it for now. Update both together: 0.23.0 and build 90 only work with each other.
 - **[Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training)**: What she trains decides which muscles grow on her body. Immersive Gym Training needs Immersive Bodies.
 - **[Immersive Hair Growth](https://github.com/MasterRoshiHehe/Immersive-Hair-Growth)**: Pubic hair grows on the body of Immersive Bodies. Head hair grows without it. Optional.
 - **[Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers)**: After a shower she stays undressed or in her towel, and her old clothes are not put back on. Optional.
@@ -117,7 +119,7 @@ The version is the one it is played with. Others may work too. Close the game be
 - [Immersive Hair Growth](https://github.com/MasterRoshiHehe/Immersive-Hair-Growth): hair that grows with time
 - [Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training): each exercise trains its own muscles
 - [Immersive Needs](https://github.com/MasterRoshiHehe/Immersive-Needs): hunger and thirst
-- [Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers): a free camera in the shower, and a towel afterwards
+- [Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers): a free camera in the shower, her own spoken lines, and a towel afterwards
 - [Immersive Shop Hours](https://github.com/MasterRoshiHehe/Immersive-Shop-Hours): shops close at night
 - [Immersive Mod Wheel](https://github.com/MasterRoshiHehe/Immersive-Mod-Wheel): a MODS tab in the game's own wheel
 - [Immersive Skate](https://github.com/MasterRoshiHehe/Immersive-Skate): Skate 3 skateboarding, with the board as a weapon too

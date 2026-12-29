@@ -3,6 +3,12 @@
 All builds are on top of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxceless. Each build is one commit, newest first.
 All of it is vibecoded with Claude.
 
+- **90**: Tells the wardrobe menu the model of each piece, so it can sort by model. Goes only with Open RaceMenu Port 0.23.0.
+- **89**: "In the Trunk" in the wardrobe menu, with the saved outfits that are in there now.
+- **88**: Square on a saved outfit puts it in the trunk. It never worked before.
+- **87**: No popping at an outfit change: it waits until Immersive Clothing has the sizes of the new clothes.
+- **86**: She stays bare until the towel is on, for Immersive Showers 0.4.0 and newer.
+- **85**: Another mod can dress her piece by piece after the tattoo shop.
 - **84**: A towel after a shower counts as dressed, for Immersive Showers 0.3.0. Not played yet.
 - **83**: In the tattoo shop she wears only the chosen lower underwear, or nothing. Not played yet.
 - **82**: Open jackets hold nothing. With a jacket over a top, only the inner top's size counts. Bounce Inside Top means the same in every top. A new outfit is read at once. Not played yet.
