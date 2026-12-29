@@ -428,7 +428,7 @@ impl Fat {
     /// One frame. `x`: her skin as the bones hold it, now and in the last frame. Gives how far each place goes with the
     /// flesh (empty: nowhere).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn step(&mut self, body: &Body, bones: &[Place], (hands, uppers): (&[Hand], &[Option<([V; 2], f32)>; 2]), x: [&[V]; 2], face: &[V], free: &[f32], amount: f32, seconds: f32, afresh: bool) -> Vec<V> {
+    pub(super) fn step(&mut self, body: &Body, bones: &[Place], (hands, uppers): (&[Hand], &[Option<([V; 2], f32)>; 2]), x: [&[V]; 2], face: &[V], (free, swings_on): (&[f32], &[f32]), kept: [V; 2], amount: f32, seconds: f32, afresh: bool) -> Vec<V> {
         let f = &body.flesh;
         let n = f.made.len();
         let goal: Vec<V> = f.made.iter().zip(&f.holds).map(|(p, h)| h.iter().fold([0.0; 3], |a, (b, s)| add(a, bones[*b as usize].point(*p), *s))).collect();
@@ -448,6 +448,10 @@ impl Fat {
         }
         let falls = self.falls.map(|s| s > 0.0);
         let mut goal = held.clone();
+        // What her clothes keep back of the swing her flesh still does, but for what a tight top holds.
+        if kept != [[0.0; 3]; 2] {
+            (0..n).for_each(|i| goal[i] = add(goal[i], kept[f.side[i]], f.main[i] * swings_on[f.nearest[i] as usize]));
+        }
         self.upper(f, &mut goal, seconds);
         let carried = self.carries.map(|c| c.map(ease));
         let hung = goal.clone();

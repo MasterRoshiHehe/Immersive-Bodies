@@ -213,6 +213,8 @@ struct Found {
     meshes: Vec<(usize, usize)>,
     /// How far each of them was made to lie off her skin below the nipples ([`shape::ease_of`]).
     eases: Vec<Option<f32>>,
+    /// Does its band hold her ([`shape::has_band`]), and how heavy is it ([`shape::heavy`])?
+    kinds: Vec<(bool, f32)>,
     /// Where ogc-cloth has the points of each of them, as they sit on her.
     sat: Vec<Vec<V>>,
     /// How often this outfit was read, with breasts of this size.
@@ -307,16 +309,21 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
                 out.meshes.push((made.points.len(), made.faces.len()));
                 // It was made once: what was found stays.
                 let i = out.eases.len();
-                let known = before.and_then(|b| (b.shown.get(i)?.0 == at && b.meshes.get(i) == out.meshes.last()).then(|| b.eases[i]));
-                out.eases.push(known.unwrap_or_else(|| {
-                    let ease = shape::ease_of(&Mesh { points: points.clone(), faces: made.faces.clone(), ..Mesh::default() });
+                let known = before.and_then(|b| (b.shown.get(i)?.0 == at && b.meshes.get(i) == out.meshes.last()).then(|| (b.eases[i], b.kinds[i])));
+                let whole_made = || Mesh { points: points.clone(), faces: made.faces.clone(), ..Mesh::default() };
+                out.kinds.push(known.map_or_else(|| (shape::has_band(&whole_made()), shape::heavy(&points, &made.faces)), |k| k.1));
+                out.eases.push(known.map(|k| k.0).unwrap_or_else(|| {
+                    let ease = shape::ease_of(&whole_made());
                     tell_ease(piece, ease);
                     ease
                 }));
+                // Only cloth that ogc-cloth moves gives way to her skin.
+                let holds = if lifted.is_empty() { -1.0 } else { shape::holds(out.eases[i], out.kinds[i].0, size.unwrap_or(1.0), out.kinds[i].1) };
                 as_made.push((points, made.faces.clone()));
                 in_size.push((made.points.clone(), made.faces.clone()));
                 lies.extend(body.as_ref().and_then(|(now, rest)| Some((sits::posed(&made, &Ways::new(now, rest, &sits::brought(at)))?, made.faces.clone()))));
                 tops.push(sits.or_else(|| if lifted.is_empty() { None } else { shape::look(&whole()).1 }).unwrap_or(cloth));
+                if let Some(top) = tops.last_mut() { top.holds = holds }
             }
         }
     }

@@ -148,9 +148,11 @@ pub struct Cell {
     /// how far that way a point goes that goes out by one in the mesh.
     pub cover: f32,
     pub grows: f32,
+    /// How firmly the cloth here or at that edge holds a breast: 1 tight, 0 hanging loose. Below 0: it does not follow her skin.
+    pub holds: f32,
 }
 
-const FREE: Cell = Cell { height: None, edge: f32::MAX, rim: 0.0, to: [0.0; 3], ends: 0.0, hang: 0.0, wide: 1.0, line: 0.0, cover: f32::MAX, grows: 1.0 };
+const FREE: Cell = Cell { height: None, edge: f32::MAX, rim: 0.0, to: [0.0; 3], ends: 0.0, hang: 0.0, wide: 1.0, line: 0.0, cover: f32::MAX, grows: 1.0, holds: -1.0 };
 pub type Cells = [[Cell; N]; 2];
 
 /// What a mesh is to the breasts.
@@ -421,6 +423,8 @@ pub struct Cloth {
     lifted: Option<Grid>,
     rims: Vec<Rim>,
     pub cells: Cells,
+    /// See [`Cell::holds`].
+    pub holds: f32,
 }
 
 /// A place where the cloth ends.
@@ -441,7 +445,7 @@ impl Cloth {
         // Where only lifted cloth lies it is as high as at the edge.
         let here = there.and(made.or(near.map(|n| n.1.hit)).or(there));
         let (mut height, hang) = (here.map(|h| h.height), here.map_or(0.0, |h| h.hang));
-        let Some((way, mut rim)) = near else { return Cell { height, rim: height.unwrap_or(0.0), hang, ..FREE } };
+        let Some((way, mut rim)) = near else { return Cell { height, rim: height.unwrap_or(0.0), hang, holds: self.holds, ..FREE } };
         // A strap holds nothing: what comes out of the cup goes on past it and under it, and it draws a line there.
         let strap = 1.0 - ease(rim.wide * 2.0 - 0.5);
         let mut edge = way;
@@ -451,7 +455,7 @@ impl Cloth {
             height = None;
             (edge, rim) = self.nearest(p, |r| (1.0 - r.wide) * PAST_STRAPS).unwrap_or((way, rim));
         }
-        Cell { height, edge, rim: rim.hit.height, to: sub(rim.at, p), ends: rim.at[2], hang: if height.is_some() { hang } else { rim.hit.hang }, wide: rim.wide, line, cover: f32::MAX, grows: 1.0 }
+        Cell { height, edge, rim: rim.hit.height, to: sub(rim.at, p), ends: rim.at[2], hang: if height.is_some() { hang } else { rim.hit.hang }, wide: rim.wide, line, cover: f32::MAX, grows: 1.0, holds: self.holds }
     }
 
     /// The nearest place where the cloth ends, and the way to it. `more`: such a place counts as this much further off.
@@ -575,7 +579,7 @@ pub fn look(mesh: &Mesh) -> (Over, Option<Cloth>) {
         Grid::new(near, if mesh.hang.is_empty() { Vec::new() } else { hang }, lo, hi)
     };
     let lifted = (!mesh.lifted.is_empty()).then(|| Grid { deep: LIFTED_DEEP, ..near(&mesh.lifted) });
-    let mut cloth = Cloth { grid: near(&mesh.points), lifted, rims: Vec::new(), cells: [[FREE; N]; 2] };
+    let mut cloth = Cloth { grid: near(&mesh.points), lifted, rims: Vec::new(), cells: [[FREE; N]; 2], holds: -1.0 };
     let heights: Vec<f32> = skin().filter_map(|(_, _, p)| cloth.grid.lowest(p.0, p.1)).map(|h| h.hang).collect();
     if heights.len() < LEAST {
         return (Over::Nothing, None);
@@ -599,6 +603,25 @@ fn carries(off: f32) -> f32 {
     1.0 - ease((off - HOLDS_EASE[0]) / (HOLDS_EASE[1] - HOLDS_EASE[0]))
 }
 
+/// How firmly a top holds a breast that moves, 0 to 1. `ease`: [`ease_of`] it; one that leaves the underside bare, as a bikini
+/// does, holds half. `size`: as shown, a smaller one holds more and a larger one less.
+/// `band`: [`has_band`]. `heavy`: [`heavy`], a jacket lies on them with its weight.
+pub fn holds(ease: Option<f32>, band: bool, size: f32, heavy: f32) -> f32 {
+    (ease.map_or(HOLDS_BARE, |e| if band { 1.0 } else { carries(e) }) + (1.0 - size) * HOLDS_SMALLER + HEAVY_HOLDS * heavy).clamp(0.0, 1.0)
+}
+
+/// How heavy a garment is, 0 for a t-shirt or less, 1 for a jacket: by how much cloth is in it above her hips, inside and
+/// lining too. The game's jackets have 0.9 to 1.2 square metres, its t-shirts 0.6 and its bikinis 0.15.
+pub fn heavy(points: &[V], faces: &[[u32; 3]]) -> f32 {
+    let area = |f: &[u32; 3]| {
+        let [a, b, c] = f.map(|i| points[i as usize]);
+        if a[2] + b[2] + c[2] < 0.0 { return 0.0 }
+        let n = cross(sub(b, a), sub(c, a));
+        dot(n, n).sqrt() / 2.0
+    };
+    ease((faces.iter().map(area).sum::<f32>() - HEAVY.0) / HEAVY.1)
+}
+
 /// How far a garment was made to lie off her skin below the nipples, on four fifths of it. `None`: it leaves some of it bare.
 pub fn ease_of(made: &Mesh) -> Option<f32> {
     let (_, cloth) = look(&Mesh { points: made.points.clone(), faces: made.faces.clone(), ..Mesh::default() });
@@ -613,10 +636,20 @@ pub fn ease_of(made: &Mesh) -> Option<f32> {
     (off.len() * 10 >= all * 9).then(|| off.get(off.len() * 4 / 5).copied()).flatten()
 }
 
+/// A garment that ends right under her breasts and lies close to her ribs there: the band of a bra or a sports top. It holds
+/// them, also where its cloth spans the fold below them.
+pub fn has_band(made: &Mesh) -> bool {
+    let (_, cloth) = look(&Mesh { points: made.points.clone(), faces: made.faces.clone(), ..Mesh::default() });
+    let Some(grid) = cloth.map(|c| c.grid) else { return false };
+    let off = |from: f32, to: f32| { let mut off: Vec<f32> = patch().iter().filter(|(p, _)| p[1] < -0.06 && (from..to).contains(&p[2])).filter_map(|(p, n)| Some(grid.lowest(*p, *n)?.height)).collect(); off.sort_by(f32::total_cmp); off };
+    let band = off(0.16, 0.19);
+    off(0.0, 0.16).is_empty() && band.len() > 3 && band[band.len() / 5] < BAND
+}
+
 /// Two garments over one place: the closer cloth counts, and a bare place has the nearer edge.
 fn both(a: Cell, b: Cell) -> Cell {
     match (a.height, b.height) {
-        (Some(x), Some(y)) => Cell { height: Some(x.min(y)), hang: a.hang.min(b.hang), ..if a.edge >= b.edge { a } else { b } },
+        (Some(x), Some(y)) => Cell { height: Some(x.min(y)), hang: a.hang.min(b.hang), holds: a.holds.max(b.holds), ..if a.edge >= b.edge { a } else { b } },
         (Some(_), None) => a,
         (None, Some(_)) => b,
         (None, None) => if a.edge <= b.edge { a } else { b },
@@ -708,6 +741,14 @@ const MEETS_TAKES: f32 = 0.6;
 /// How far cloth was made to lie off her skin below the nipples, on most of it: a top that covers all of that and lies this
 /// close holds the breasts as made, and one that lies this far off hangs loose from them.
 const HOLDS_EASE: [f32; 2] = [0.012, 0.0155];
+/// See [`holds`].
+const HOLDS_BARE: f32 = 0.5;
+/// Square metres of cloth from which on a garment is heavy, how many more until it is a jacket, and how much more that holds.
+const HEAVY: (f32, f32) = (0.6, 0.5);
+const HEAVY_HOLDS: f32 = 0.5;
+/// A band lies no farther off her ribs than this.
+const BAND: f32 = 0.005;
+const HOLDS_SMALLER: f32 = 2.0;
 /// Such a top carries them: it is no less tight than this, and presses them together all the way.
 const HOLDS: f32 = 0.6;
 /// And lifts them by this much, as shown.

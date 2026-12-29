@@ -1754,6 +1754,13 @@ impl Set {
                 // A free swing eases into its limit instead of hitting a wall.
                 off = breast_meet::eased_limit(off, SOFT_START * most, most);
             }
+            // What a tight top keeps of the swing goes to the skin that is bare beside it.
+            if i < 2 {
+                let kept = crate::top_press::skin::soft::held_back();
+                let swing = if swung.len() > most { swung.scale(most / swung.len()) } else { swung }.scale(kept);
+                crate::top_press::skin::soft::keeps_back(i, [swing.x, swing.y, swing.z]);
+                off = off.sub(swing);
+            }
             let shown = off.len();
             // The tip lags behind its root: the bone tilts with a free swing as well as moving.
             let mut tilt = Vec3::ZERO;

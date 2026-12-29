@@ -1254,7 +1254,7 @@ pub fn known() -> Vec<Arc<Level>> {
 /// How far each place of her middle mesh is moved now.
 pub fn way_now() -> Vec<V> {
     let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    guard.iter().flat_map(|s| &s.shown).find(|s| s.level.middle).map(|s| s.now.clone()).unwrap_or_default()
+    guard.iter().flat_map(|s| &s.shown).find(|s| s.level.middle).map(|s| s.soft.as_ref().unwrap_or(&s.now).clone()).unwrap_or_default()
 }
 
 /// Pieces that lie on her skin and are already looked after.
@@ -1379,7 +1379,10 @@ impl State {
                     job.seen = true;
                     // With soft tissue on her the shape goes in together with it, or that would be gone for a moment.
                     let with_soft = self.soft.as_ref().is_some_and(|s| s.has(&m.level));
-                    if m.level.middle {
+                    if m.level.middle && with_soft && soft::told_there(&m.cells) {
+                        // Said together with her moving skin, when that is written.
+                        crate::hand_contact::top_ways(&m.level.places, &step.way);
+                    } else if m.level.middle {
                         publish(self.ped, &m.level, &step.way, || with_soft || m.level.write(&step.words));
                     } else if !with_soft {
                         m.level.write(&step.words);
@@ -1517,12 +1520,19 @@ fn turn(change: impl FnOnce()) {
     BLOCK.turn.store(odd.wrapping_add(1), Ordering::Release);
 }
 
-/// Writes the mesh and says what is in it, as one step for a reader.
+/// As [`tell`], for a shape that stays.
 fn publish(person: usize, level: &Level, way: &[V], write: impl FnOnce() -> bool) {
+    tell(person, level, way, write);
+    crate::hand_contact::top_ways(&level.places, way);
+}
+
+/// Writes the mesh and says what is in it, as one step for a reader. `false`: it could not be written.
+fn tell(person: usize, level: &Level, way: &[V], write: impl FnOnce() -> bool) -> bool {
     static LIST: OnceLock<usize> = OnceLock::new();
     let list = *LIST.get_or_init(|| Box::leak(vec![Pressed::default(); MOST].into_boxed_slice()).as_mut_ptr() as usize);
+    let mut wrote = false;
     turn(|| {
-        write();
+        wrote = write();
         let mut used = 0;
         for (spots, w) in level.spots.iter().zip(way).filter(|(_, w)| **w != [0.0; 3]) {
             for s in spots {
@@ -1537,7 +1547,7 @@ fn publish(person: usize, level: &Level, way: &[V], write: impl FnOnce() -> bool
         BLOCK.used.store(used as u32, Ordering::Relaxed);
         BLOCK.by.store(list, Ordering::Release);
     });
-    crate::hand_contact::top_ways(&level.places, way);
+    wrote
 }
 
 /// The mesh at `points` holds nothing of ours any more.
@@ -1879,13 +1889,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tight_small_and_heavy_tops_hold_more() {
+        use shape::{heavy, holds};
+        assert_eq!([holds(Some(0.008), false, 1.0, 0.0), holds(Some(0.02), false, 1.0, 0.0), holds(None, false, 1.0, 0.0)], [1.0, 0.0, 0.5]);
+        assert_eq!(holds(Some(0.0155), true, 1.0, 0.0), 1.0, "a sports bra has a band");
+        assert!(holds(Some(0.02), false, 0.8, 0.0) > 0.3 && holds(None, false, 1.2, 0.0) < 0.2, "the size slider");
+        // Sheets of half a square metre: two above her hips, one below them.
+        let points: Vec<V> = [0.0, 0.0, -3.0].iter().flat_map(|z| [[0.0, 0.0, *z], [1.0, 0.0, *z], [0.0, 0.0, z + 1.0]]).collect();
+        assert_eq!(heavy(&points, &[[0, 1, 2], [6, 7, 8]]), 0.0);
+        let jacket = heavy(&points, &[[0, 1, 2], [3, 4, 5]]);
+        assert!(jacket > 0.85 && holds(Some(0.02), false, 1.0, jacket) > 0.4);
+    }
+
     /// How far the garments of a folder (TOP_PRESS_EASES) were made to lie off her skin below the nipples.
     #[test]
     fn how_far_garments_lie_off_her() {
         let Ok(dir) = std::env::var("TOP_PRESS_EASES") else { return };
         for f in std::fs::read_dir(dir).unwrap().flatten() {
             let ease = shape::ease_of(&garment(&std::fs::read(f.path()).unwrap()));
-            println!("EASE {} {:.1}", f.file_name().to_string_lossy(), ease.map_or(-1.0, |e| e * 1e3));
+            println!("EASE {} {:.1} band {}", f.file_name().to_string_lossy(), ease.map_or(-1.0, |e| e * 1e3), shape::has_band(&garment(&std::fs::read(f.path()).unwrap())));
         }
     }
 
@@ -2326,7 +2349,21 @@ mod tests {
         let mut wrong: Vec<String> = Vec::new();
         for name in names.iter().map(|n| &n[..]).filter(|n| only.strip_prefix('=').map_or(n.contains(&only), |o| *n == o)) {
             let clip = read(name);
+            // TOP_PRESS_TOPS: under that top, only told.
             let mut t = soft::Trial::new(&all, Vec::new());
+            let topped = std::env::var("TOP_PRESS_TOPS").ok().map(|top| {
+                let made = garment(&std::fs::read(top).unwrap());
+                let ease = shape::ease_of(&made);
+                let mut cloth = shape::look(&made).1.unwrap();
+                cloth.holds = shape::holds(ease, shape::has_band(&made), 1.0, shape::heavy(&made.points, &made.faces));
+                let cloth = [cloth];
+                let near = all.iter().find(|l| l.places.len() == t.places()).unwrap();
+                let (_, cells, bends) = on_her(near.clone(), &cloth, &[], Some(&super::super::sits::Ways::new(&now, &rest, &[])));
+                let field = near.kept(&Field::solve_for(&cloth[0].cells, 0.0, 1.81, ease), &cells, &bends);
+                t = soft::Trial::new(&all, cells.clone());
+                t.still = near.ways(&field, &cells, &bends);
+                cells
+            });
             let bones = t.bones(&rest, &now);
             let [up, front] = t.axes(&bones);
             let whole = t.whole(&bones);
@@ -2361,9 +2398,23 @@ mod tests {
                 let uppers: [Option<([V; 2], f32)>; 2] = std::array::from_fn(|side| { let (a, b) = (at[2 * PER_SIDE + side], at[side * PER_SIDE]); Some(([[a.x, a.y, a.z], [b.x, b.y, b.z]], 0.045)) });
                 let start = std::time::Instant::now();
                 t.uppers = uppers;
-                t.frame(&bones, hands.clone());
+                let ways = t.frame(&bones, hands.clone()).2;
                 let ms = start.elapsed().as_secs_f32() * 1e3;
                 (slowest, all_ms) = (slowest.max(ms), all_ms + ms);
+                if let Some(cells) = &topped {
+                    let (shown, held, soft, ..) = t.skins();
+                    if f == 10 || f > 40 && f % 40 == 18 {
+                        let (wall, near) = (t.under().2, all.iter().find(|l| l.places.len() == ways.len()).unwrap());
+                        let out: Vec<f32> = ways.iter().zip(&near.places).map(|(w, p)| dot(*w, p.1)).collect();
+                        let through = (0..cells.len()).filter(|&i| cells[i].height.is_some()).map(|i| (out[i] - wall[i]) * 1e3).fold(f32::MIN, f32::max);
+                        let mean = |w: V, of: &dyn Fn(usize) -> bool| { let g: Vec<usize> = (0..held.len()).filter(|&i| of(i)).collect(); g.iter().map(|&i| dot(sub(shown[i], held[i]), w)).sum::<f32>() * 1e3 / g.len().max(1) as f32 };
+                        let tip = held.iter().zip(soft).filter(|(_, s)| **s > 0.6).map(|(p, _)| dot(*p, up)).fold(-9.0f32, f32::max);
+                        let bare = |i: usize| cells[i].height.is_none() && soft[i] > 0.15 && dot(held[i], up) > tip - 0.05;
+                        let under = |i: usize| cells[i].height.is_some() && soft[i] > 0.6;
+                        println!("TOPPED {name} {f}: bare above up {:.0} forward {:.0} mm ({}), covered up {:.0} forward {:.0}, past the wall {through:.1}, size {:.0?} %", mean(up, &bare), mean(front, &bare), (0..held.len()).filter(|&i| bare(i)).count(), mean(up, &under), mean(front, &under), t.gone().iter().zip(&whole).map(|(g, w)| g / w * 100.0).collect::<Vec<_>>());
+                    }
+                    continue;
+                }
                 let (shown, held, soft, left, faces) = t.skins();
                 if f == 5 {
                     for side in [false, true] {
@@ -2629,6 +2680,98 @@ mod tests {
     }
 
     unsafe extern "system" fn filled(_: *const [u64; 3], _: usize, _: usize) {}
+
+    /// With TOP_PRESS_BODY, TOP_PRESS_POSE and TOP_PRESS_TOPS: her breasts swing as in a run inside each of these, as ogc-cloth
+    /// holds them. What is under the cloth stays in it, a tight one lets it move by millimetres, and what is bare swings as bare.
+    #[test]
+    fn her_breasts_live_inside_her_clothes() {
+        let (Ok(dir), Ok(file), Ok(tops)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_POSE"), std::env::var("TOP_PRESS_TOPS")) else { return };
+        let var = |n: &str, or: f32| std::env::var(n).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(or);
+        let (rest, now) = pose(&file);
+        let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
+        let all: Vec<_> = levels(&[own], &[]).into_iter().filter(|l| l.places.len() > 500).collect();
+        let shown = var("TOP_PRESS_FIT", 1.0);
+        let run = |t: &mut soft::Trial, kept: f32| {
+            let bones = t.bones(&rest, &now);
+            let [up, _] = t.axes(&bones);
+            let swinging = t.swinging();
+            for _ in 0..3 { t.frame(&bones, Vec::new()); }
+            let own = t.skins().0;
+            let mut seen = vec![[0.0f32; 2]; own.len()];
+            let mut out = vec![0.0f32; own.len()];
+            let mut ends: [(f32, Vec<V>); 2] = [(f32::MAX, Vec::new()), (f32::MAX, Vec::new())];
+            for f in 0..75 {
+                let by = 0.03 * (1.8 * std::f32::consts::TAU * f as f32 / 30.0).sin();
+                let mut b = bones.clone();
+                swinging.iter().for_each(|&k| (0..3).for_each(|c| b[k].0[3][c] += by * (1.0 - kept) * up[c]));
+                t.kept = [up.map(|v| v * by * kept); 2];
+                let ways = t.frame(&b, Vec::new()).2;
+                if f < 20 { continue }
+                let shown = t.skins().0;
+                let high = (0..own.len()).map(|i| dot(sub(shown[i], own[i]), up)).sum::<f32>();
+                for (end, high) in ends.iter_mut().zip([high, -high]) { if high < end.0 { *end = (high, ways.clone()) } }
+                for i in 0..own.len() {
+                    let v = dot(sub(shown[i], own[i]), up) * 1e3;
+                    seen[i] = [seen[i][0].min(v), seen[i][1].max(v)];
+                    out[i] = out[i].max(dot(ways[i], all.iter().find(|l| l.places.len() == own.len()).unwrap().places[i].1));
+                }
+            }
+            (seen.iter().map(|s| s[1] - s[0]).collect::<Vec<f32>>(), out, ends.map(|e| e.1))
+        };
+        let mut nude = soft::Trial::new(&all, Vec::new());
+        let (free, ..) = run(&mut nude, 0.0);
+        let soft = nude.skins().2.to_vec();
+        let near = all.iter().find(|l| l.places.len() == free.len()).unwrap();
+        for top in tops.split(';') {
+            let name = top.rsplit('/').next().unwrap();
+            let made = garment(&std::fs::read(top).unwrap());
+            let ease = shape::ease_of(&made);
+            let (points, band) = (made.points.clone(), shape::has_band(&made));
+            let made = if shown == 1.0 { made } else { made.sized(shown) };
+            let Some(mut cloth) = shape::look(&made).1 else { println!("LIVE {name}: not over the breasts"); continue };
+            let heavy = shape::heavy(&points, &made.faces);
+            cloth.holds = shape::holds(ease, band, shown, heavy);
+            let holds = cloth.holds;
+            let cloth = [cloth];
+            let (_, cells, bends) = on_her(near.clone(), &cloth, &[], Some(&super::super::sits::Ways::new(&now, &rest, &[])));
+            let field = Field::solve_for(&cloth[0].cells, ((1.0 - shown) / 0.2).clamp(0.0, 2.5), 1.81, ease);
+            let field = near.kept(&field, &cells, &bends);
+            let mut t = soft::Trial::new(&all, cells.clone());
+            t.still = near.ways(&field, &cells, &bends);
+            for _ in 0..2 { let b = t.bones(&rest, &now); t.frame(&b, Vec::new()); }
+            let kept = t.under().0;
+            let (moves, out, ends) = run(&mut t, kept);
+            // LIVE_OUT=folder: her skin at both ends of the swing, for ogc-cloth's replay.
+            if let Ok(dir) = std::env::var("LIVE_OUT") {
+                for (end, how) in ends.iter().zip(["lo", "hi"]) {
+                    let b: Vec<u8> = near.places.iter().zip(end).flat_map(|(p, w)| p.0.into_iter().chain(*w)).flat_map(f32::to_le_bytes).collect();
+                    std::fs::write(format!("{dir}/{name}.{how}"), b).unwrap();
+                }
+            }
+            let mean = |of: &dyn Fn(usize) -> bool, w: &[f32]| { let g: Vec<usize> = (0..w.len()).filter(|&i| soft[i] > 0.6 && of(i)).collect(); (g.iter().map(|&i| w[i]).sum::<f32>() / g.len().max(1) as f32, g.len()) };
+            let under = |i: usize| cells[i].height.is_some();
+            let bare = |i: usize| cells[i].height.is_none() && cells[i].edge > 0.024;
+            let through = (0..out.len()).filter(|&i| under(i)).map(|i| (out[i] - t.under().2[i]) * 1e3).fold(f32::MIN, f32::max);
+            println!("LIVE {name}: heavy {heavy:.2} ease {:.1} holds {holds:.2}, bones less by {:.2} | covered {:.1?} mm, bare there {:.1} | bare {:.1?}, naked {:.1} | past the wall {through:.1} mm, wall {:.1} on average", ease.map_or(-1.0, |e| e * 1e3), t.under().0, mean(&under, &moves), mean(&under, &free).0, mean(&bare, &moves), mean(&bare, &free).0, mean(&under, t.under().2).0 * 1e3);
+            assert!(through < 0.5, "{name}: her skin stays in the cloth, {through:.1} mm");
+            // What a top keeps from the left breast's bones goes to the left breast.
+            if holds >= 0.0 {
+                assert!(rest.0[&crate::bones::joaat32("SEC_L_Mid_Breast")].0[3][0] > 0.03 && rest.0[&crate::bones::joaat32("SEC_R_Mid_Breast")].0[3][0] < -0.03, "her left is at positive x");
+                let bones = t.bones(&rest, &now);
+                for _ in 0..30 { t.kept = [[0.0; 3]; 2]; t.frame(&bones, Vec::new()); }
+                let still = t.skins().0;
+                for _ in 0..10 { t.kept = [[0.0, 0.0, 0.03], [0.0; 3]]; t.frame(&bones, Vec::new()); }
+                let moved = t.skins().0;
+                let sides = t.skins().3.to_vec();
+                    let hers = t.swinging().into_iter().find(|&k| t.bone_name(k) == crate::bones::joaat32("SEC_L_Mid_Breast")).unwrap();
+                    let hers = t.left_bone(hers);
+                    println!("LIVE her left bone holds the skin at negative x: {hers}");
+                    let far = |left: bool| (0..still.len()).filter(|&i| soft[i] > 0.6 && (sides[i] == hers) == left).map(|i| { let d = sub(moved[i], still[i]); dot(d, d).sqrt() * 1e3 }).fold(0.0f32, f32::max);
+                println!("LIVE kept from the left bones: left {:.1} mm, right {:.1}", far(true), far(false));
+                assert!(far(true) > 4.0 * far(false) || far(true) < 0.5, "a top all over her that holds gets none");
+            }
+        }
+    }
 
     /// With TOP_PRESS_BODY (folder of the three files) and TOP_PRESS_TOPS (garments written by tools/export.py, by `;`): her real body under
     /// real tops. The files are the game's, so they are not part of the source.
