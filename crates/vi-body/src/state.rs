@@ -43,6 +43,7 @@ struct RuntimeState {
     npc_overrides: HashMap<(usize, u32), NpcOverride>,
     /// Lucia's and Jason's, see `workout_index`.
     workouts: [Workout; 2],
+    /// Of the settings files; the presets are watched on their own.
     last_fingerprint: u64,
 }
 
@@ -127,7 +128,8 @@ pub fn init() -> PathBuf {
         progress: store.load_workout_progress(slot).now,
         look: None,
     });
-    let fp = store.fingerprint();
+    let fp = store.settings_fingerprint();
+    let watched = (store.clone(), store.presets_fingerprint());
     crate::jiggle::set_config(store.load_physics());
     crate::underwear::set_config(store.load_underwear().unwrap_or_default());
 
@@ -148,6 +150,7 @@ pub fn init() -> PathBuf {
         workouts,
         last_fingerprint: fp,
     }));
+    watch_presets(watched.0, watched.1);
     bump_generation();
     root
 }
@@ -173,7 +176,7 @@ pub fn set_enabled(on: bool) {
         let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
         st.assignments.enabled = on;
         let _ = st.store.save_assignments(&st.assignments);
-        st.last_fingerprint = st.store.fingerprint();
+        st.last_fingerprint = st.store.settings_fingerprint();
     }
     bump_generation();
 }
@@ -189,7 +192,7 @@ pub fn set_apply_to_npcs(on: bool) {
         let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
         st.assignments.apply_to_npcs = on;
         let _ = st.store.save_assignments(&st.assignments);
-        st.last_fingerprint = st.store.fingerprint();
+        st.last_fingerprint = st.store.settings_fingerprint();
     }
     bump_generation();
 }
@@ -204,43 +207,103 @@ pub fn set_jason_body_enabled(on: bool) {
     }
 }
 
-/// Polls disk fingerprint (~0.2 ms) to pick up edits from offline `VI-BodySlide-Studio.exe` live!
+/// Presets read from disk, away from the game's own thread.
+struct Read {
+    /// `PRESETS_SAVED` before the files were looked at: what was saved here since then is not in them.
+    saved: u64,
+    presets: BTreeMap<String, BodyPreset>,
+    face_presets: BTreeMap<String, FacePreset>,
+}
+
+/// How often the preset files are looked at.
+const PRESETS_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// Counts what this mod itself does to preset files.
+static PRESETS_SAVED: AtomicU64 = AtomicU64::new(0);
+static READ: Mutex<Option<Read>> = Mutex::new(None);
+
+/// Looks for changed preset files all the time, on a thread of its own: with many presets that takes most of a frame.
+fn watch_presets(store: BodyStore, mut seen: u64) {
+    let watch = move || loop {
+        std::thread::sleep(PRESETS_EVERY);
+        if let Some(read) = changed_presets(&store, &mut seen) {
+            *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("vi_body presets".into()).spawn(watch) {
+        tracing::warn!("vi_body: new presets are only seen after a restart: {e}");
+    }
+}
+
+/// All presets, if a file of one is not as it was `seen`.
+fn changed_presets(store: &BodyStore, seen: &mut u64) -> Option<Read> {
+    let saved = PRESETS_SAVED.load(Ordering::Acquire);
+    if store.presets_fingerprint() == *seen {
+        return None;
+    }
+    tidy_presets(store);
+    let now = store.presets_fingerprint();
+    let read = Read { saved, presets: store.load_all_presets(), face_presets: store.load_all_face_presets() };
+    // Saved here meanwhile: it is read again the next time.
+    if PRESETS_SAVED.load(Ordering::Acquire) != saved {
+        return None;
+    }
+    *seen = now;
+    Some(read)
+}
+
+/// Takes presets that were read, unless they are what is known already or older than what was saved here since.
+fn take_presets(st: &mut RuntimeState, read: Read) -> bool {
+    if read.saved != PRESETS_SAVED.load(Ordering::Acquire) || (read.presets == st.presets && read.face_presets == st.face_presets) {
+        return false;
+    }
+    (st.presets, st.face_presets) = (read.presets, read.face_presets);
+    true
+}
+
+/// Picks up what other programs changed, such as `VI-BodySlide-Studio.exe`: the settings at once, presets within
+/// a few seconds.
 pub fn poll_hot_reload() -> bool {
     let Some(m) = STATE.get() else { return false };
     let Ok(mut st) = m.try_lock() else { return false };
-    let fp = st.store.fingerprint();
-    if fp == st.last_fingerprint {
+    let read = READ.try_lock().ok().and_then(|mut r| r.take());
+    let presets = read.is_some_and(|r| take_presets(&mut st, r));
+    let fp = st.store.settings_fingerprint();
+    let settings = fp != st.last_fingerprint;
+    if !presets && !settings {
         return false;
     }
-    tidy_presets(&st.store);
-    st.last_fingerprint = st.store.fingerprint();
-    st.presets = st.store.load_all_presets();
-    st.face_presets = st.store.load_all_face_presets();
-    // A file caught half written changes nothing: it is read again when the writer is done.
-    if let Some(a) = st.store.reload_assignments() {
-        st.assignments = a;
-    }
-    st.garment_refit = st.store.load_garment_refit();
-    crate::saved_look::set_keep_empty_slots(st.garment_refit.keep_empty_slots);
-    st.obody_config = st.store.load_obody_config();
-    st.live_preview = st.store.load_live_preview();
-    if let Some(p) = st.store.reload_physics() {
-        crate::jiggle::set_config(p);
-    }
-    if let Some(cfg) = st.store.load_underwear() {
-        crate::underwear::set_config(cfg);
-    }
-    for (i, slot) in WORKOUT_LEADS.into_iter().enumerate() {
-        if !crate::ALONE && let Some(w) = st.store.reload_workout(slot) {
-            st.workouts[i].cfg = w;
+    if settings {
+        st.last_fingerprint = fp;
+        // A file caught half written changes nothing: it is read again when the writer is done.
+        if let Some(a) = st.store.reload_assignments() {
+            st.assignments = a;
         }
+        st.garment_refit = st.store.load_garment_refit();
+        crate::saved_look::set_keep_empty_slots(st.garment_refit.keep_empty_slots);
+        st.obody_config = st.store.load_obody_config();
+        st.live_preview = st.store.load_live_preview();
+        if let Some(p) = st.store.reload_physics() {
+            crate::jiggle::set_config(p);
+        }
+        if let Some(cfg) = st.store.load_underwear() {
+            crate::underwear::set_config(cfg);
+        }
+        for (i, slot) in WORKOUT_LEADS.into_iter().enumerate() {
+            if !crate::ALONE && let Some(w) = st.store.reload_workout(slot) {
+                st.workouts[i].cfg = w;
+            }
+        }
+        ENABLED.store(st.assignments.enabled, Ordering::Release);
+        APPLY_TO_NPCS.store(st.assignments.apply_to_npcs, Ordering::Release);
     }
-    save_preset_list(&st);
-    ENABLED.store(st.assignments.enabled, Ordering::Release);
-    APPLY_TO_NPCS.store(st.assignments.apply_to_npcs, Ordering::Release);
+    if presets {
+        save_preset_list(&st);
+    }
     bump_generation();
     tracing::info!(
-        "vi_body: hot-reloaded {} body presets, {} face presets (live_preview={})",
+        "vi_body: hot-reloaded {}{}: {} body presets, {} face presets (live_preview={})",
+        if settings { "settings " } else { "" },
+        if presets { "presets" } else { "" },
         st.presets.len(),
         st.face_presets.len(),
         st.live_preview.is_some()
@@ -287,7 +350,7 @@ pub fn set_body_physics(cfg: BodyPhysicsConfig) {
     if let Err(e) = st.store.save_physics(&cfg) {
         tracing::warn!("vi_body [physics]: settings not saved: {e}");
     }
-    st.last_fingerprint = st.store.fingerprint();
+    st.last_fingerprint = st.store.settings_fingerprint();
 }
 
 pub fn workout(slot: CharacterSlot) -> WorkoutConfig {
@@ -307,7 +370,7 @@ pub fn set_workout(slot: CharacterSlot, cfg: WorkoutConfig) {
     if let Err(e) = st.store.save_workout(slot, &st.workouts[i].cfg) {
         tracing::warn!("vi_body [workout]: settings not saved: {e}");
     }
-    st.last_fingerprint = st.store.fingerprint();
+    st.last_fingerprint = st.store.settings_fingerprint();
     drop(st);
     bump_generation();
 }
@@ -370,7 +433,7 @@ pub fn save_underwear(cfg: &UnderwearConfig) {
     if let Err(e) = st.store.save_underwear(cfg) {
         tracing::warn!("vi_body [underwear]: not saved: {e}");
     }
-    st.last_fingerprint = st.store.fingerprint();
+    st.last_fingerprint = st.store.settings_fingerprint();
 }
 
 pub fn body_root() -> Option<PathBuf> {
@@ -644,7 +707,7 @@ pub fn assign_preset_slug(slot: CharacterSlot, slug: String) {
         } else {
             tracing::info!("vi_body [saved]: slot={} preset_slug={slug:?}", slot.display_name());
         }
-        st.last_fingerprint = st.store.fingerprint();
+        st.last_fingerprint = st.store.settings_fingerprint();
     }
     bump_generation();
 }
@@ -924,7 +987,8 @@ fn commit_preset(
     if !face {
         save_preset_list(st);
     }
-    st.last_fingerprint = st.store.fingerprint();
+    PRESETS_SAVED.fetch_add(1, Ordering::AcqRel);
+    st.last_fingerprint = st.store.settings_fingerprint();
     Ok(())
 }
 
@@ -1252,7 +1316,7 @@ pub fn assign_face_preset_slug(slot: CharacterSlot, slug: String) {
                 slot.display_name()
             );
         }
-        st.last_fingerprint = st.store.fingerprint();
+        st.last_fingerprint = st.store.settings_fingerprint();
     }
     bump_generation();
 }
@@ -1389,7 +1453,7 @@ pub fn update_obody_config(mut f: impl FnMut(&mut ObodyConfig)) {
         if let Err(e) = st.store.save_obody_config(&st.obody_config) {
             tracing::warn!("vi_body: failed to save obody.json: {e}");
         }
-        st.last_fingerprint = st.store.fingerprint();
+        st.last_fingerprint = st.store.settings_fingerprint();
     }
     bump_generation();
 }
@@ -1547,7 +1611,7 @@ pub fn save_preset_for_target(
         st.store.save_obody_config(&config)?;
         st.obody_config = config;
     }
-    st.last_fingerprint = st.store.fingerprint();
+    st.last_fingerprint = st.store.settings_fingerprint();
     drop(st);
     bump_generation();
     Ok(())
@@ -1989,7 +2053,7 @@ mod tests {
             obody_config: store.load_obody_config(),
             presets: store.load_all_presets(),
             face_presets: store.load_all_face_presets(),
-            last_fingerprint: store.fingerprint(),
+            last_fingerprint: store.settings_fingerprint(),
             store, live_preview: None, ingame_draft: None, obody_preview: None,
             npc_overrides: HashMap::new(),
             workouts: [
@@ -2047,6 +2111,58 @@ mod tests {
         assert_eq!(st.store.load_assignments().face_preset_for(slot), "second");
         assert!(!st.store.load_all_face_presets().contains_key("first"));
         assert!(st.store.load_all_face_presets().contains_key("second"));
+    }
+
+    /// With many presets: the game's own thread asks for the settings alone, and new, changed and deleted presets are still seen.
+    #[cfg(not(feature = "standalone"))]
+    #[test]
+    fn presets_changed_by_others_are_read_away_from_the_game() {
+        let root = std::env::temp_dir().join(format!("preset-watch-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("presets/female")).unwrap();
+        let store = BodyStore::new(root.clone());
+        store.ensure_initialized().unwrap();
+        let text = serde_json::to_string(&BodyPreset::stock("One", BodyGender::Female)).unwrap();
+        (0..200).for_each(|i| std::fs::write(root.join(format!("presets/female/p{i}.json")), &text).unwrap());
+        let time = |f: &dyn Fn() -> u64| (0..3).map(|_| { let t = std::time::Instant::now(); std::hint::black_box(f()); t.elapsed().as_micros() }).min().unwrap();
+        let (all, settings) = (time(&|| store.fingerprint()), time(&|| store.settings_fingerprint()));
+        println!("WATCH all files {all} us, settings alone {settings} us");
+        assert!(settings * 10 < all);
+
+        let mut st = tests_state(&store);
+        let mut seen = store.presets_fingerprint();
+        assert!(changed_presets(&store, &mut seen).is_none(), "nothing changed");
+        std::fs::write(root.join("presets/female/dropped.json"), &text).unwrap();
+        std::fs::remove_file(root.join("presets/female/p5.json")).unwrap();
+        let read = changed_presets(&store, &mut seen).expect("a dropped file is noticed");
+        assert!(take_presets(&mut st, read) && st.presets.contains_key("dropped") && !st.presets.contains_key("p5"));
+        assert!(changed_presets(&store, &mut seen).is_none(), "once");
+
+        // Read before one is saved here: that one is not lost.
+        std::fs::write(root.join("presets/female/other.json"), &text).unwrap();
+        let read = changed_presets(&store, &mut seen).unwrap();
+        commit_preset(&mut st, PresetFile::Body(Some(&BodyPreset::stock("Mine", BodyGender::Female))), None, "mine", None, None).unwrap();
+        assert!(!take_presets(&mut st, read) && st.presets.contains_key("mine"));
+        let read = changed_presets(&store, &mut seen).expect("read again");
+        assert!(take_presets(&mut st, read) && st.presets.contains_key("mine") && st.presets.contains_key("other"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(not(feature = "standalone"))]
+    fn tests_state(store: &BodyStore) -> RuntimeState {
+        RuntimeState {
+            store: store.clone(),
+            presets: store.load_all_presets(),
+            face_presets: store.load_all_face_presets(),
+            assignments: store.load_assignments(),
+            garment_refit: store.load_garment_refit(),
+            obody_config: store.load_obody_config(),
+            live_preview: None,
+            ingame_draft: None,
+            obody_preview: None,
+            npc_overrides: HashMap::new(),
+            workouts: Default::default(),
+            last_fingerprint: store.settings_fingerprint(),
+        }
     }
 
     #[test]

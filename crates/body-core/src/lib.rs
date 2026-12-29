@@ -4953,48 +4953,54 @@ impl BodyStore {
         write_json_atomic(&self.assignments_path(), a)
     }
 
-    /// Computes a lightweight change fingerprint across `assignments.json` and all preset `.json` files
-    /// so the in-game runtime detects external edits from `VI-BodySlide-Studio.exe` in <1 ms.
+    /// A change fingerprint across the settings and all presets.
     pub fn fingerprint(&self) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |v: u64| {
-            h ^= v;
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        };
-        let mut hash_file = |p: &Path| {
-            if let Ok(m) = fs::metadata(p) {
-                p.as_os_str().as_encoded_bytes().iter().for_each(|b| mix(u64::from(*b)));
-                mix(m.len());
-                if let Ok(t) = m.modified() {
-                    if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
-                        mix(d.as_secs());
-                        mix(u64::from(d.subsec_nanos()));
-                    }
-                }
-            }
-        };
-        hash_file(&self.assignments_path());
-        hash_file(&self.live_preview_path());
-        hash_file(&self.garment_refit_path());
-        hash_file(&self.obody_config_path());
-        hash_file(&self.physics_path());
-        hash_file(&self.underwear_path());
-        hash_file(&self.workout_path(CharacterSlot::Lucia));
-        hash_file(&self.workout_path(CharacterSlot::Jason));
-        for p in self.preset_files(&["json", "xml"]) {
-            hash_file(&p);
-        }
-        if let Ok(rd) = fs::read_dir(self.face_presets_dir()) {
-            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
-                    hash_file(&p);
-                }
-            }
-        }
-        h
+        self.settings_fingerprint() ^ self.presets_fingerprint().rotate_left(1)
     }
+
+    /// A change fingerprint across the settings files: a few files, quick enough for the game's own thread.
+    pub fn settings_fingerprint(&self) -> u64 {
+        files_fingerprint([
+            self.assignments_path(),
+            self.live_preview_path(),
+            self.garment_refit_path(),
+            self.obody_config_path(),
+            self.physics_path(),
+            self.underwear_path(),
+            self.workout_path(CharacterSlot::Lucia),
+            self.workout_path(CharacterSlot::Jason),
+        ])
+    }
+
+    /// A change fingerprint across every body and face preset. It asks for each file, 27 ms with 1,700 presets:
+    /// never on the game's own thread.
+    pub fn presets_fingerprint(&self) -> u64 {
+        let mut files = self.preset_files(&["json", "xml"]);
+        if let Ok(rd) = fs::read_dir(self.face_presets_dir()) {
+            let mut faces: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json"))).collect();
+            faces.sort();
+            files.extend(faces);
+        }
+        files_fingerprint(files)
+    }
+}
+
+fn files_fingerprint(files: impl IntoIterator<Item = PathBuf>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for p in files {
+        let Ok(m) = fs::metadata(&p) else { continue };
+        p.as_os_str().as_encoded_bytes().iter().for_each(|b| mix(u64::from(*b)));
+        mix(m.len());
+        if let Some(d) = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+            mix(d.as_secs());
+            mix(u64::from(d.subsec_nanos()));
+        }
+    }
+    h
 }
 
 /// Optional real-time preview file written by `VI-BodySlide-Studio.exe` while Live Sync is enabled.
