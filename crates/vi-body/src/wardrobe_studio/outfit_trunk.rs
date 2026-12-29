@@ -94,27 +94,150 @@ pub(super) fn close_page(now: u64) {
     wardrobe_naked::on_wardrobe_exit(now);
 }
 
-/// The rows on the page now, each as the numbers in its record.
-fn live_rows() -> Vec<Vec<u32>> {
-    let Some((_, root, _)) = resolve_live_shop_root(current_script_ctx()) else { return Vec::new() };
-    read_safe::<usize>(root + 0x110).map(rows_at).unwrap_or_default()
+/// The page's list component. Its rows are not in it but in a list that it points to.
+const LIST_FIELD: usize = 0x110;
+
+/// The way from the page to the list of its rows: the field of the page, then the fields of what is found there.
+type Way = [usize; 3];
+/// No further field.
+const HERE: usize = usize::MAX;
+
+/// The way on which Saved Outfits was seen last. The page keeps its list when it goes from one menu to the next.
+static WAY: Mutex<Option<Way>> = Mutex::new(None);
+/// When all of the page was last searched. That is thousands of reads.
+static SEARCHED: AtomicU64 = AtomicU64::new(0);
+const SEARCH_EVERY_MS: u64 = 150;
+
+fn live_root() -> Option<usize> {
+    // The page belongs to its own script. Where the menu ticks, another one may be running.
+    [0, current_script_ctx()].into_iter().find_map(|ctx| {
+        let (_, root, _) = resolve_live_shop_root(ctx)?;
+        is_valid_ptr(root).then_some(root)
+    })
 }
 
+/// The rows on the page now, each as the numbers in its record.
+fn live_rows() -> Vec<Vec<u32>> {
+    let Some(root) = live_root() else { return Vec::new() };
+    let known = WAY.lock().ok().and_then(|w| *w);
+    let now = crate::now_ms();
+    let all = now.saturating_sub(SEARCHED.load(Ordering::Acquire)) >= SEARCH_EVERY_MS;
+    let (rows, way) = page_rows(root, known, all);
+    if known.is_none() && way.is_none() && all {
+        SEARCHED.store(now, Ordering::Release);
+    }
+    if way.is_some() && way != known {
+        tracing::info!("vi_body [trunk]: the page's rows are at {way:x?}, {} of them", rows.len());
+        if let Ok(mut w) = WAY.lock() {
+            *w = way;
+        }
+    }
+    rows
+}
+
+/// The rows, and the way to them if Saved Outfits is one of them. `all`: look at the whole page if need be.
+fn page_rows(root: usize, known: Option<Way>, all: bool) -> (Vec<Vec<u32>>, Option<Way>) {
+    let has = |rows: &[Vec<u32>]| rows.iter().any(|r| r.contains(&ROW_SAVED));
+    if let Some(way) = known {
+        // Other rows there: another menu of the page.
+        let rows = rows_on(root, way);
+        if !rows.is_empty() {
+            let way = has(&rows).then_some(way);
+            return (rows, way);
+        }
+    }
+    let mut found = None;
+    ways(root, LIST_FIELD, |way, rows| {
+        if has(&rows) {
+            found = Some((rows, Some(way)));
+        }
+        found.is_none()
+    });
+    if known.is_none() && all {
+        for field in (8..0xC00).step_by(8).filter(|f| *f != LIST_FIELD) {
+            if found.is_some() {
+                break;
+            }
+            ways(root, field, |way, rows| {
+                if has(&rows) {
+                    found = Some((rows, Some(way)));
+                }
+                found.is_none()
+            });
+        }
+    }
+    found.unwrap_or_default()
+}
+
+fn rows_on(root: usize, way: Way) -> Vec<Vec<u32>> {
+    let mut at = root;
+    for field in way.into_iter().filter(|f| *f != HERE) {
+        match read_safe::<usize>(at + field).filter(|p| is_valid_ptr(*p)) {
+            Some(p) => at = p,
+            None => return Vec::new(),
+        }
+    }
+    rows_at(at)
+}
+
+/// Every list that hangs on a field of the page, not more than two steps further. `see` says whether to go on.
+fn ways(root: usize, field: usize, mut see: impl FnMut(Way, Vec<Vec<u32>>) -> bool) {
+    let follow = |at: usize| read_safe::<usize>(at).filter(|p| is_valid_ptr(*p));
+    let Some(first) = follow(root + field) else { return };
+    let mut try_one = |way: Way, at: usize| {
+        let rows = rows_at(at);
+        rows.is_empty() || see(way, rows)
+    };
+    if !try_one([field, HERE, HERE], first) {
+        return;
+    }
+    for a in (8..0x48).step_by(8) {
+        let Some(second) = follow(first + a) else { continue };
+        if !try_one([field, a, HERE], second) {
+            return;
+        }
+        for b in (8..0x28).step_by(8) {
+            if follow(second + b).is_some_and(|third| !try_one([field, a, b], third)) {
+                return;
+            }
+        }
+    }
+}
+
+/// What the page has, for the log, when Saved Outfits was not found or did not open. The next try searches anew.
+fn tell_page() {
+    if let Ok(mut w) = WAY.lock() {
+        *w = None;
+    }
+    let Some(root) = live_root() else {
+        tracing::info!("vi_body [trunk]: there is no page");
+        return;
+    };
+    tracing::info!("vi_body [trunk]: page {root:x}, list {:x?}", read_safe::<usize>(root + LIST_FIELD).and_then(read_safe::<[usize; 8]>));
+    ways(root, LIST_FIELD, |way, rows| {
+        let first: Vec<_> = rows.iter().take(6).map(|r| r.iter().take(14).map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" ")).collect();
+        tracing::info!("vi_body [trunk]: {way:x?} has {} rows: {}", rows.len(), first.join(" | "));
+        true
+    });
+}
+
+/// A list: its kind, the array, how many are in it, for how many there is room.
 fn rows_at(list: usize) -> Vec<Vec<u32>> {
     let read = || {
         let (at, n, room) =
             (read_safe::<usize>(list + 8)?, read_safe::<u32>(list + 0x10)?, read_safe::<u32>(list + 0x14)?);
-        if !(1..=256).contains(&n) || room < n || room > 512 {
+        if !(1..=256).contains(&n) || room < n || room > 512 || !is_valid_ptr(at) {
             return None;
         }
         // The array has a head of its own, with its length twice.
         let head = |x: usize| read_safe::<u32>(at + x).is_some_and(|x| x >= n && x <= 512);
         let first = if head(8) && head(0xC) { at + 0x28 } else { at };
         let row = |i: usize| {
-            let at = read_safe::<usize>(first + i * 8)?;
+            let at = read_safe::<usize>(first + i * 8).filter(|p| is_valid_ptr(*p))?;
             Some(read_safe::<[u32; 64]>(at).map_or_else(|| read_safe::<[u32; 16]>(at).unwrap_or_default().to_vec(), |w| w.to_vec()))
         };
-        Some((0..n as usize).map(|i| row(i).unwrap_or_default()).collect())
+        let rows: Vec<_> = (0..n as usize).map(|i| row(i).unwrap_or_default()).collect();
+        rows.iter().any(|r| !r.is_empty()).then_some(rows)
     };
     read().unwrap_or_default()
 }
@@ -127,6 +250,8 @@ pub(super) trait Page {
     fn wears(&self, look: &Look) -> bool;
     fn forget_button(&self);
     fn button(&self) -> u32;
+    /// Saved Outfits was not found or did not open: writes down what is there instead.
+    fn not_found(&self) {}
 }
 
 /// The one in the game. `wears` is known to the menu.
@@ -147,6 +272,9 @@ impl<F: Fn(&Look) -> bool> Page for Live<F> {
     }
     fn button(&self) -> u32 {
         BUTTON.load(Ordering::Acquire)
+    }
+    fn not_found(&self) {
+        tell_page();
     }
 }
 
@@ -219,7 +347,10 @@ impl Run {
                     page.send(EV_ITEM_SELECTED, row, 0);
                     self.go(Step::Open(row), now);
                 }
-                None if waited > FIND_MS => return Some(End::Failed("the wardrobe's page shows no saved outfits")),
+                None if waited > FIND_MS => {
+                    page.not_found();
+                    return Some(End::Failed("the wardrobe's page shows no saved outfits"));
+                }
                 None => {}
             },
             Step::Open(_) => {
@@ -230,6 +361,7 @@ impl Run {
                     }
                     self.look_at(by_item.unwrap_or(self.row), page, now);
                 } else if waited > OPEN_MS {
+                    page.not_found();
                     return Some(End::Failed("the wardrobe did not open its saved outfits"));
                 }
             }
@@ -400,5 +532,43 @@ mod tests {
         let read = rows_at(list.as_ptr() as usize);
         assert_eq!((read.len(), read[1].contains(&ROW_SAVED), read[0].contains(&ROW_SAVED)), (2, true, false));
         assert!(rows_at(8).is_empty());
+    }
+
+    /// As the game's script has it: the page's list component is no list, it points to one, and to the names of the rows.
+    #[test]
+    fn rows_are_found_behind_the_pages_list_component() {
+        let list_of = |rows: &[[u32; 64]]| {
+            let at: Vec<u64> = rows.iter().map(|r| r.as_ptr() as u64).collect();
+            let n = rows.len() as u64;
+            let array = [&[0u64, n | n << 32, 0, 0, 0][..], &at].concat();
+            let list = vec![0u64, array.as_ptr() as u64, n | 8 << 32, 0, 0, 0, 0, 0];
+            (list, array)
+        };
+        let mut saved = [[7u32; 64]; 3];
+        saved[1][3] = ROW_SAVED;
+        let (mut list, _a) = list_of(&saved);
+        let names = [1u64; 16];
+        let part = [0u64, 0, list.as_ptr() as u64, names.as_ptr() as u64, 0, 0, 0, 0, 0, 0];
+        let mut page = vec![0u64; 0xC00 / 8];
+        page[LIST_FIELD / 8] = part.as_ptr() as u64;
+        let root = page.as_ptr() as usize;
+        assert!(rows_at(part.as_ptr() as usize).is_empty(), "what the menu read until now");
+        let (rows, way) = page_rows(root, None, false);
+        assert_eq!((rows.len(), way), (3, Some([LIST_FIELD, 0x10, HERE])));
+        assert_eq!(rows.iter().position(|r| r.contains(&ROW_SAVED)), Some(1));
+        // The page goes to the outfits: the same place has other rows.
+        let outfits = [[9u32; 64]; 2];
+        let (inside, _b) = list_of(&outfits);
+        list.copy_from_slice(&inside);
+        let (rows, none) = page_rows(root, way, false);
+        assert_eq!((rows.len(), none, rows[0][0]), (2, None, 9));
+        assert!(page_rows(root, None, true).0.is_empty(), "no other list is taken for it");
+        // Somewhere else on the page: found when all of it is searched.
+        let (list, _c) = list_of(&saved);
+        page[LIST_FIELD / 8] = 0;
+        page[0x200 / 8] = list.as_ptr() as u64;
+        let root = page.as_ptr() as usize;
+        assert!(page_rows(root, None, false).1.is_none());
+        assert_eq!(page_rows(root, None, true).1, Some([0x200, HERE, HERE]));
     }
 }
