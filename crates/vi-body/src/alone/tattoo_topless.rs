@@ -31,4 +31,4 @@ pub(crate) fn goes(_: u32, _: u32, _: Option<[u32; 2]>) -> bool {
 
 pub(crate) fn note_signs(_: Signs) {}
 
-pub(crate) fn tick(_: Option<usize>, _: bool, _: u64) {}
+pub(crate) fn tick(_: Option<usize>, _: bool, _: bool, _: u64) {}

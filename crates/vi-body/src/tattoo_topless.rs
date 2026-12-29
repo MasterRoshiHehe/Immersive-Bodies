@@ -44,6 +44,11 @@ pub(crate) struct Signs {
 }
 
 impl Signs {
+    /// Each time she sat down it began with a cutscene. Another camera or a scenario alone came for moments in between.
+    fn begins(self) -> bool {
+        self.inside && self.cutscene
+    }
+
     fn taken_over(self) -> bool {
         self.inside && (self.other_camera || self.cutscene || self.scenario)
     }
@@ -99,6 +104,57 @@ fn artist_close(her: usize) -> bool {
     close
 }
 
+/// Another mod that dresses her piece by piece once she is up from the chair (Immersive Undress; user, 2026-12-29).
+#[derive(Clone, Copy, Debug, Default)]
+struct Dresser {
+    on: bool,
+    /// When it asked last what is left.
+    asked_ms: u64,
+    /// It wants the rest on at once.
+    at_once: bool,
+}
+
+/// It asks four times a second. Silent for this long, it is not doing it.
+const DRESSER_SILENT_MS: u64 = 5_000;
+/// Without another piece on for this long it is stuck.
+const DRESSER_STUCK_MS: u64 = 60_000;
+
+static DRESSER: Mutex<Dresser> = Mutex::new(Dresser { on: false, asked_ms: 0, at_once: false });
+static WAITING: Mutex<Vec<[u32; 3]>> = Mutex::new(Vec::new());
+
+/// Another mod dresses her after the tattoo shop (1), or does not any more (0). Script thread, like the two below.
+#[unsafe(no_mangle)]
+pub extern "C" fn vi_body_tattoo_dresser(on: u8) {
+    let mut d = DRESSER.lock().unwrap_or_else(|e| e.into_inner());
+    if d.on != (on != 0) {
+        tracing::info!("vi_body [tattoo topless]: another mod dresses her after the shop: {}", on != 0);
+    }
+    d.on = on != 0;
+}
+
+/// The pieces that wait for her to put them on, three words each: item, variant, slot. Returns how many there are, also
+/// when that is more than `max`; none before the shop's page is closed.
+///
+/// # Safety
+/// `out` is null or has room for `max` times three words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vi_body_tattoo_clothes(out: *mut u32, max: u32) -> u32 {
+    DRESSER.lock().unwrap_or_else(|e| e.into_inner()).asked_ms = crate::now_ms();
+    let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if !out.is_null() {
+        for (i, word) in waiting.iter().take(max as usize).flatten().enumerate() {
+            unsafe { out.add(i).write_unaligned(*word) };
+        }
+    }
+    waiting.len() as u32
+}
+
+/// All that is left goes on at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn vi_body_tattoo_dress_now() {
+    DRESSER.lock().unwrap_or_else(|e| e.into_inner()).at_once = true;
+}
+
 /// She sits down: from when the game takes her over until the page is up. After that the page alone says how long, so that
 /// she is dressed again when she gets up.
 #[derive(Default)]
@@ -108,8 +164,8 @@ struct Sit {
 }
 
 impl Sit {
-    fn sits(&mut self, taken_over: bool, page: bool, now: u64) -> bool {
-        if !taken_over {
+    fn sits(&mut self, begins: bool, taken_over: bool, page: bool, now: u64) -> bool {
+        if !taken_over || (self.since.is_none() && !begins) {
             *self = Self { since: None, over: page };
             return false;
         }
@@ -131,6 +187,11 @@ struct State {
     asked_ms: u64,
     /// The page shows a figure in her place.
     figure: bool,
+    /// The shop's own page was up in this visit: another mod may dress her afterwards.
+    shop: bool,
+    /// Since when she waits for the next piece from that mod.
+    waits_ms: Option<u64>,
+    began_ms: u64,
 }
 
 impl State {
@@ -147,6 +208,12 @@ impl State {
         self.known = true;
         self.asks = 0;
         if !self.off.is_empty() {
+            // Half dressed: what is on again by now belongs to it too.
+            for w in worn.iter().filter(|w| goes(w.item, w.slot, self.chosen)) {
+                if !self.off.iter().any(|o| o.item == w.item) {
+                    self.off.push(*w);
+                }
+            }
             return;
         }
         let picked = choose(worn).and_then(|item| worn.iter().find(|w| w.item == item && w.slot == UNDIES));
@@ -155,7 +222,38 @@ impl State {
     }
 
     /// The changes to ask for now, from what she wears.
+    #[cfg(test)]
     fn steps(&mut self, ped: usize, worn: &[WornPiece], want: bool, now: u64) -> Vec<Step> {
+        self.steps_with(ped, worn, want, Dresser::default(), now)
+    }
+
+    /// Whether another mod is dressing her, from after the page until all is on or that mod is not at it any more.
+    fn is_dressed_by(&mut self, dresser: Dresser, worn: &[WornPiece], now: u64) -> bool {
+        if !self.shop || !dresser.on || dresser.at_once {
+            self.shop = false;
+            self.waits_ms = None;
+            return false;
+        }
+        let left = self.off.len();
+        self.off.retain(|o| !worn.iter().any(|w| w.item == o.item));
+        let first = self.waits_ms.is_none();
+        if first || self.off.len() < left {
+            self.waits_ms = Some(now);
+        }
+        if first {
+            self.began_ms = now;
+        }
+        let silent = now.saturating_sub(dresser.asked_ms.max(self.began_ms)) >= DRESSER_SILENT_MS;
+        if silent || now.saturating_sub(self.waits_ms.unwrap_or(now)) >= DRESSER_STUCK_MS {
+            tracing::warn!("vi_body [tattoo topless]: the other mod does not dress her (silent {silent}), {} pieces go on at once", self.off.len());
+            self.shop = false;
+            self.waits_ms = None;
+            return false;
+        }
+        true
+    }
+
+    fn steps_with(&mut self, ped: usize, worn: &[WornPiece], want: bool, dresser: Dresser, now: u64) -> Vec<Step> {
         if ped != self.ped {
             *self = Self { ped, ..Default::default() };
         }
@@ -164,12 +262,24 @@ impl State {
         } else if self.known {
             (self.known, self.asks) = (false, 0);
         }
+        if want {
+            self.waits_ms = None;
+        } else if dresser.at_once {
+            self.shop = false;
+        }
         if worn.is_empty() || now.saturating_sub(self.asked_ms) < AGAIN_MS {
+            return Vec::new();
+        }
+        let gone = now.saturating_sub(self.wanted_ms);
+        if !want && self.shop && dresser.on && !dresser.at_once && gone < GONE_MS {
+            return Vec::new();
+        }
+        if !want && !self.off.is_empty() && gone >= GONE_FIGURE_MS && self.is_dressed_by(dresser, worn, now) {
             return Vec::new();
         }
         let steps = if want {
             bare(worn, self.chosen.filter(|_| self.asks < MOST_ASKS))
-        } else if now.saturating_sub(self.wanted_ms) >= if self.figure { GONE_FIGURE_MS } else { GONE_MS } {
+        } else if gone >= if self.figure { GONE_FIGURE_MS } else { GONE_MS } {
             // What is on again is forgotten.
             self.off.retain(|o| !worn.iter().any(|w| w.item == o.item));
             if self.asks >= MOST_ASKS {
@@ -229,7 +339,9 @@ fn figures(all: impl Iterator<Item = usize>, now: u64) {
 }
 
 /// Script thread. `lucia`: the Lucia being played, or nothing when somebody else is.
-pub(crate) fn tick(lucia: Option<usize>, want: bool, now: u64) {
+/// `shop`: its page with the tattoos is up. `menu`: RaceMenu's is.
+pub(crate) fn tick(lucia: Option<usize>, shop: bool, menu: bool, now: u64) {
+    let want = shop || menu;
     static STATE: Mutex<Option<State>> = Mutex::new(None);
     static SIT: Mutex<(Sit, u64)> = Mutex::new((Sit { since: None, over: false }, 0));
     let sits = {
@@ -241,8 +353,9 @@ pub(crate) fn tick(lucia: Option<usize>, want: bool, now: u64) {
                 note_signs(Signs::default());
             }
         }
-        let over = by_artist() && SIGNS.lock().unwrap_or_else(|e| e.into_inner()).taken_over();
-        sit.0.sits(over && !crate::wardrobe_studio::race_menu::is_open(), want, now)
+        let signs = *SIGNS.lock().unwrap_or_else(|e| e.into_inner());
+        let hers = by_artist() && !crate::wardrobe_studio::race_menu::is_open();
+        sit.0.sits(hers && signs.begins(), hers && signs.taken_over(), want, now)
     };
     let want = want || sits;
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,6 +363,7 @@ pub(crate) fn tick(lucia: Option<usize>, want: bool, now: u64) {
     let Some(ped) = lucia else {
         WANTED.store(false, Ordering::Release);
         UNDRESSED.store(0, Ordering::Release);
+        WAITING.lock().unwrap_or_else(|e| e.into_inner()).clear();
         return;
     };
     let worn = if want || !state.off.is_empty() { wardrobe_naked::complete_worn_pieces(ped) } else { Vec::new() };
@@ -268,7 +382,24 @@ pub(crate) fn tick(lucia: Option<usize>, want: bool, now: u64) {
         state.figure = !shown.is_empty();
         figures(shown.into_iter(), now);
     }
-    let steps = state.steps(ped, &worn, want, now);
+    state.shop |= want && shop;
+    let dresser = {
+        let mut d = DRESSER.lock().unwrap_or_else(|e| e.into_inner());
+        let now_is = *d;
+        d.at_once = false;
+        now_is
+    };
+    let steps = state.steps_with(ped, &worn, want, dresser, now);
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.clear();
+        if state.waits_ms.is_some() {
+            waiting.extend(state.off.iter().map(|o| [o.item, wardrobe_naked::swatch(o.variant), o.slot]));
+        }
+    }
+    if state.off.is_empty() && !want {
+        (state.shop, state.waits_ms) = (false, None);
+    }
     UNDRESSED.store(if want || !state.off.is_empty() { ped } else { 0 }, Ordering::Release);
     if steps.is_empty() {
         return;
@@ -285,13 +416,14 @@ mod tests {
     #[test]
     fn it_comes_off_when_she_sits_down_and_only_the_page_keeps_it_off() {
         let mut s = Sit::default();
-        assert!(!s.sits(false, false, 0));
-        assert!(s.sits(true, false, 1_000) && s.sits(true, false, 6_000), "down in the chair");
-        assert!(!s.sits(true, true, 6_300), "the page is up");
-        assert!(!s.sits(true, false, 60_000), "gone again: she gets up, and is dressed");
-        assert!(!s.sits(false, false, 63_000));
-        assert!(s.sits(true, false, 70_000), "another one");
-        assert!(!s.sits(true, false, 70_001 + LONGEST_SIT_MS), "that was something else");
+        assert!(!s.sits(false, false, false, 0));
+        assert!(!s.sits(false, true, false, 500), "another camera or a scenario alone is not sitting down");
+        assert!(s.sits(true, true, false, 1_000) && s.sits(false, true, false, 6_000), "down in the chair");
+        assert!(!s.sits(true, true, true, 6_300), "the page is up");
+        assert!(!s.sits(true, true, false, 60_000), "gone again: she gets up, and is dressed");
+        assert!(!s.sits(false, false, false, 63_000));
+        assert!(s.sits(true, true, false, 70_000), "another one");
+        assert!(!s.sits(true, true, false, 70_001 + LONGEST_SIT_MS), "that was something else");
         let at = |inside, scenario| Signs { inside, scenario, ..Default::default() }.taken_over();
         assert!(at(true, true) && !at(true, false) && !at(false, true));
         assert!(crate::char_people::PEOPLE.iter().filter(|p| p.0.starts_with(ARTISTS)).count() > 15);
@@ -330,6 +462,48 @@ mod tests {
         s.figure = true;
         assert_eq!(names(&s.steps(7, &[hair], false, 9_401)), [(9, true), (5, true)], "back at once behind a figure");
         assert!(s.steps(8, &[hair], false, 12_000).is_empty(), "another body gets nothing of hers");
+    }
+
+    #[test]
+    fn another_mod_dresses_her_piece_by_piece() {
+        let (tee, jeans, shoes, hair) = (w(2, 0xB717_4333), w(3, 0x1D4C_528A), w(4, 0xD7C6_BADD), w(7, 0x1234));
+        let all = [tee, jeans, shoes, hair];
+        let at = |asked_ms| Dresser { on: true, asked_ms, at_once: false };
+        let visit = |shop| {
+            let mut s = State::default();
+            s.meet(7, &all, NOTHING_CHOSEN);
+            (s.shop, s.figure) = (shop, true);
+            assert_eq!(s.steps_with(7, &all, true, at(0), 1_000).len(), 3);
+            s
+        };
+        let mut s = visit(true);
+        assert!(s.steps_with(7, &[hair], false, at(1_200), 1_500).is_empty() && s.waits_ms.is_none(), "not sure yet that the page is gone");
+        assert!(s.steps_with(7, &[hair], false, at(2_000), 2_100).is_empty() && s.waits_ms.is_some());
+        assert!(s.steps_with(7, &[jeans, hair], false, at(50_000), 50_100).is_empty());
+        assert_eq!(s.off.len(), 2, "the jeans are on");
+        assert!(s.steps_with(7, &[jeans, hair], false, at(100_000), 100_100).is_empty(), "counted from the last piece");
+        // She sits down again half dressed: all of it is still what she came in with.
+        s.meet(7, &[jeans, hair], NOTHING_CHOSEN);
+        assert_eq!(names(&s.steps_with(7, &[jeans, hair], true, at(100_200), 100_200)), [(3, false)]);
+        assert!(s.waits_ms.is_none() && s.off.len() == 3);
+        assert!(s.steps_with(7, &[hair], false, at(102_000), 102_000).is_empty() && s.waits_ms.is_some());
+        // The skip.
+        assert_eq!(s.steps_with(7, &[hair], false, Dresser { at_once: true, ..at(102_100) }, 102_100).len(), 3);
+        s.asked_ms = 102_100;
+        assert_eq!(s.steps_with(7, &[hair], false, at(102_200), 102_600).len(), 3, "until all is on");
+        assert!(s.steps_with(7, &all, false, at(103_000), 103_100).is_empty() && s.off.is_empty());
+
+        let mut s = visit(true);
+        assert!(s.steps_with(7, &[hair], false, at(0), 2_100).is_empty());
+        assert!(s.steps_with(7, &[hair], false, at(0), 7_000).is_empty());
+        assert_eq!(s.steps_with(7, &[hair], false, at(0), 7_100).len(), 3, "it never asked");
+        let mut s = visit(true);
+        assert!(s.steps_with(7, &[hair], false, at(2_100), 2_100).is_empty());
+        assert_eq!(s.steps_with(7, &[hair], false, at(62_000), 62_100).len(), 3, "stuck");
+        let mut s = visit(true);
+        assert_eq!(s.steps_with(7, &[hair], false, Dresser::default(), 1_500).len(), 3, "no other mod");
+        let mut s = visit(false);
+        assert_eq!(s.steps_with(7, &[hair], false, at(1_500), 1_500).len(), 3, "RaceMenu's page");
     }
 
     #[test]

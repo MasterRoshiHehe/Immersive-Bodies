@@ -785,9 +785,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
     // Topless while tattoos are chosen.
     {
         let lucia = rva::local_player_ped().filter(|&p| rva::identify_ped(p) == Some(CharacterSlot::Lucia));
-        let want = hair_makeup::is_tattoo_parlor_catalog(wardrobe_studio::active_shop_catalog())
-            || wardrobe_studio::race_menu::on_tattoos();
-        tattoo_topless::tick(lucia, want, now);
+        let shop = hair_makeup::is_tattoo_parlor_catalog(wardrobe_studio::active_shop_catalog());
+        tattoo_topless::tick(lucia, shop, wardrobe_studio::race_menu::on_tattoos(), now);
     }
 
     // 2b. Track Safehouse Wardrobe open/close transitions at 60 Hz on the script thread so
