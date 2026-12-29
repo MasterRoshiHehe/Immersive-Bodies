@@ -481,6 +481,23 @@ fn other_womans_skin(tier: u32, is_upper: bool) -> Option<&'static FlexTex31266>
     })
 }
 
+/// Every set but the smooth one, which each woman's pieces have themselves.
+fn womans_skin(tier: u32, is_upper: bool) -> Option<&'static FlexTex31266> {
+    Some(match (tier, is_upper) {
+        (TIER_ATHLETIC, true) => &FEM_UPPER_ATHLETIC,
+        (TIER_ATHLETIC, false) => &FEM_LOWER_ATHLETIC,
+        (TIER_MAX_MUSCLE, true) => &FEM_UPPER_MAX_MUSCLE,
+        (TIER_MAX_MUSCLE, false) => &FEM_LOWER_MAX_MUSCLE,
+        (TIER_RIPPED, true) => &FEM_UPPER_RIPPED,
+        (TIER_RIPPED, false) => &FEM_LOWER_RIPPED,
+        (TIER_BODYBUILDER, true) => &FEM_UPPER_BODYBUILDER,
+        (TIER_BODYBUILDER, false) => &FEM_LOWER_BODYBUILDER,
+        (TIER_HEAVY, true) => &FEM_UPPER_HEAVY,
+        (TIER_HEAVY, false) => &FEM_LOWER_HEAVY,
+        _ => return other_womans_skin(tier, is_upper),
+    })
+}
+
 /// Hook on `0x143E495E0(variant, piece_id, bodytype_tag, store)` for native normal/cavity map definition.
 unsafe extern "system" fn hook_lookup_flex31266(
     variant: u32,
@@ -571,6 +588,17 @@ unsafe extern "system" fn hook_lookup_flex31266(
             }
             return res;
         }
+        // Her body pieces for a bare chest or bare hips carry the smooth set only: the record itself, as for the other
+        // women's skins. A smooth pick falls through to that own set.
+        if slot == CharacterSlot::Lucia && let Some(out) = womans_skin(tier, LUCIA_BODYUPPERS.contains(&piece_id)) {
+            if unsafe { orig(variant, piece_id, bodytype_tag, store) } == 0 {
+                return 0;
+            }
+            if FLEX_LOG_BUDGET.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                tracing::info!("vi_body [flex31266]: slot=Lucia piece={piece_id:#010x} has no {new_tag:#010x} -> the set itself (tier={tier})");
+            }
+            return std::ptr::from_ref(out) as usize;
+        }
         // If an alternate cutout piece lacks Lv4/Lv5 tag, gracefully fall back to SixPackAbs before vanilla.
         if matches!(new_tag, TAG_RIPPED | TAG_BODYBUILDER) {
             let fb = unsafe { orig(variant, piece_id, TAG_MAX_MUSCLE, store) };
@@ -600,22 +628,7 @@ unsafe extern "system" fn hook_lookup_flex31266(
     };
 
     let tier = DESIRED_TIER[slot_idx(slot)].load(Ordering::Acquire);
-    let out: *const FlexTex31266 = match (is_upper, tier) {
-        (true, TIER_ATHLETIC) => &FEM_UPPER_ATHLETIC,
-        (true, TIER_MAX_MUSCLE) => &FEM_UPPER_MAX_MUSCLE,
-        (true, TIER_RIPPED) => &FEM_UPPER_RIPPED,
-        (true, TIER_BODYBUILDER) => &FEM_UPPER_BODYBUILDER,
-        (true, TIER_HEAVY) => &FEM_UPPER_HEAVY,
-        (false, TIER_ATHLETIC) => &FEM_LOWER_ATHLETIC,
-        (false, TIER_MAX_MUSCLE) => &FEM_LOWER_MAX_MUSCLE,
-        (false, TIER_RIPPED) => &FEM_LOWER_RIPPED,
-        (false, TIER_BODYBUILDER) => &FEM_LOWER_BODYBUILDER,
-        (false, TIER_HEAVY) => &FEM_LOWER_HEAVY,
-        _ => match other_womans_skin(tier, is_upper) {
-            Some(out) => out,
-            None => return res,
-        },
-    };
+    let Some(out) = womans_skin(tier, is_upper) else { return res };
     if FLEX_LOG_BUDGET
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
         .is_ok()
@@ -625,7 +638,7 @@ unsafe extern "system" fn hook_lookup_flex31266(
             slot.display_name(),
         );
     }
-    out as usize
+    std::ptr::from_ref(out) as usize
 }
 
 pub fn install(base_addr: usize) {
@@ -660,6 +673,39 @@ pub fn install(base_addr: usize) {
 mod tests {
     use super::*;
     use body_core::BodyGender;
+
+    /// The game's lookup: her usual pieces have every set, the bare ones only the smooth set.
+    unsafe extern "system" fn game_lookup(_: u32, piece: u32, tag: u32, _: u32) -> usize {
+        match (piece, tag) {
+            (0x492E_EE75 | 0x07D2_7AF3, _) => tag as usize,
+            (_, 0x07A6_CB53 | TAG_SMOOTH) => 1,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn every_skin_map_reaches_her_bare_pieces_too() {
+        ORIG_LOOKUP_FLEX31266.store(game_lookup as *const () as usize, Ordering::Release);
+        let look = |piece: u32, tier: u32| {
+            DESIRED_TIER[slot_idx(CharacterSlot::Lucia)].store(tier, Ordering::Release);
+            unsafe { hook_lookup_flex31266(0, piece, 0x07A6_CB53, 0) }
+        };
+        if !state::is_enabled() {
+            return assert_eq!(look(0x6675_A3A8, TIER_HEAVY), 1);
+        }
+        let picks = [TIER_ATHLETIC, TIER_MAX_MUSCLE, TIER_RIPPED, TIER_BODYBUILDER, TIER_HEAVY, TIER_RAINA, TIER_HEAVY_WOMEN];
+        for (piece, upper) in [(0x6675_A3A8, true), (0x06BE_D6F8, false)] {
+            let mut seen = std::collections::HashSet::new();
+            for tier in picks {
+                let got = look(piece, tier);
+                assert_eq!(got, std::ptr::from_ref(womans_skin(tier, upper).unwrap()) as usize, "{tier}");
+                assert!(seen.insert(got));
+            }
+            assert_eq!(look(piece, TIER_SMOOTH), 1);
+        }
+        assert_eq!(look(0x492E_EE75, TIER_RIPPED), TAG_RIPPED as usize, "a piece with the set keeps the game's own");
+        DESIRED_TIER[slot_idx(CharacterSlot::Lucia)].store(TIER_PASSTHROUGH, Ordering::Release);
+    }
 
     #[test]
     fn face_or_bone_edits_leave_native_muscle_and_auto_normals_alone() {
