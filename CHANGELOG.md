@@ -3,7 +3,13 @@
 All builds are on top of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxceless. Each build is one commit, newest first.
 All of it is vibecoded with Claude.
 
-- **78**: A top in a small size presses her breasts in, together and up. Less skin through tops while running. Goes with Immersive Clothing 0.3.12. Tested outside the game only so far.
+- **84**: A towel after a shower counts as dressed, for Immersive Showers 0.3.0. Not played yet.
+- **83**: In the tattoo shop she wears only the chosen lower underwear, or nothing. Not played yet.
+- **82**: Open jackets hold nothing. With a jacket over a top, only the inner top's size counts. Bounce Inside Top means the same in every top. A new outfit is read at once. Not played yet.
+- **81**: Undressed before the tattoo page opens, no flash of her bra.
+- **80**: Loose shirts hang freely again. Goes with Immersive Clothing 0.3.14 or newer.
+- **79**: Breasts and top move together, new sliders Cleavage Bounce and Bounce Inside Top, small tops lie closer, undressed in the tattoo shop.
+- **78**: A top in a small size presses her breasts in, together and up. Less skin through tops while running. Goes with Immersive Clothing 0.3.12.
 - **77**: Less skin through moving tops, jackets lie open as in the game, bare upper breasts bounce more. Goes with Immersive Clothing 0.3.10.
 - **76**: A top can go back to the current body preset.
 - **75**: Twelve muscles instead of five groups. Older builds can't read `workout_progress.json` after this one.

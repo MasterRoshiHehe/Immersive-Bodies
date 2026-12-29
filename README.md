@@ -16,8 +16,9 @@ A changed version of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxcele
 - **Runs on VISE**, without the BBC Mods loader, and next to Leonida Outfitters.
 - **Body physics**: bounce, weight, sag and settling for breasts and butt, each with its own slider. Her hands push them.
 - **Soft breasts** (off until you turn it on): a firm ball in soft flesh. They rest on crossed arms, give way to a hand,
-  move inside her clothes and keep their size.
+  move inside her clothes and keep their size. Sliders set how much they bounce in a top and above it.
 - **Tops press in**: a tight top dents the skin and lets it bulge at the edge. A smaller top does it more.
+- **Tattoo shop**: she wears only the lower underwear you chose there, or nothing, and gets her clothes back when she leaves.
 - **Workout body**: Lucia and Jason grow from their default body towards a muscular and a heavy preset, by the strength and weight the game
   itself keeps, and her skin gets the muscle detail that fits. Off until you turn it on.
 - **Underwear**: hide what the game puts on by itself, or choose what is worn below every outfit.
@@ -33,11 +34,11 @@ Everything VICBBE does itself is described in [its own page](docs/VICBBE-README.
 | What | Version |
 |---|---|
 | Leonida, Xbox Series version, running on PC through a runtime | **1.0.2.1** |
-| [VISE](https://github.com/letilav0/VISE) | **1.0.0** or **1.2.0** |
+| [VISE](https://github.com/letilav0/VISE) | played on **1.0.0**, **1.2.0** and **1.2.1** |
 | For soft breasts and tops that press in: [Python](https://www.python.org/downloads/) with numpy, and [vicerpf](https://github.com/0x000NULL/vicerpf) | tried with Python 3.10 and vicerpf **0.12.0** |
 
-Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.22.5** (character editor and outfit menu),
-[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.12** (keeps clothes out of her body), Leonida Outfitters.
+Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.22.6** (character editor and outfit menu),
+[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.15** (keeps clothes out of her body), Leonida Outfitters.
 
 **Not together with** BBC Mods, the original `vi_body.dll` or Modmee Character Editor. They change the same body.
 
@@ -76,8 +77,9 @@ Don't share the files this makes: they contain game data. Without them everythin
 - The race menu and outfit menu need [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) as well. The size of a
   top is set in its outfit menu.
 - Use the newest Immersive Clothing with it. The two work out together where cloth and skin meet; with an older one, skin shows through moving tops.
-- Without a gym training mod the game's highest strength level is the full muscular preset. More Jacked's levels 5 to 10 are no longer read.
-- What is new in build 78, how small tops press in and less skin while running, is tested outside the game only so far.
+- Without [Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training) the game's highest strength level is the full muscular preset. More Jacked's levels 5 to 10 are no longer read.
+- Builds 82 to 84 (open jackets, the new meaning of **Bounce Inside Top**, underwear in the tattoo shop, towels) are tested outside the game only so far.
+- Don't quit or load a save while she is in the tattoo shop: her clothes might not come back.
 - Back up `workout_progress.json` before you go to build 75 or newer: older builds can't read it afterwards.
 - Known gaps: in the tightest tops with crossed arms a breast can lose up to 10 % of its size. A faint line at her waist can show.
 - Something wrong? Look in `logs\vi-body.log`. To remove the mod, delete `plugins\vi_body.asi` and `mods\stream\top_press`.
@@ -85,6 +87,29 @@ Don't share the files this makes: they contain game data. Without them everythin
 ## Build
 
 `cargo build --release -p vi-body --target x86_64-pc-windows-msvc`, then rename `vi_body.dll` to `vi_body.asi`. `cargo test` runs the tests.
+
+## Works together with
+
+- **[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing)**: They work out together where cloth and skin meet, and how a top in another size fits. Immersive Clothing needs Immersive Bodies. Update both together.
+- **[Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port)**: The sliders, presets and outfits of the menu are the ones of Immersive Bodies. Open RaceMenu Port needs it for now.
+- **[Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training)**: What she trains decides which muscles grow on her body. Immersive Gym Training needs Immersive Bodies.
+- **[Immersive Hair Growth](https://github.com/MasterRoshiHehe/Immersive-Hair-Growth)**: Pubic hair grows on the body of Immersive Bodies. Head hair grows without it. Optional.
+- **[Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers)**: After a shower she stays undressed or in her towel, and her old clothes are not put back on. Optional.
+
+## My other Leonida mods
+
+- [Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing): keeps clothes out of her body and out of each other
+- [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port): a character editor and outfit menu
+- [More Outfit Slots](https://github.com/MasterRoshiHehe/More-Outfit-Slots): more places to save outfits, on the phone
+- [Immersive Keep Outfit](https://github.com/MasterRoshiHehe/Immersive-Keep-Outfit): she keeps her outfit after loading and after missions
+- [Immersive Hair Growth](https://github.com/MasterRoshiHehe/Immersive-Hair-Growth): hair that grows with time
+- [Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training): each exercise trains its own muscles
+- [Immersive Needs](https://github.com/MasterRoshiHehe/Immersive-Needs): hunger and thirst
+- [Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers): a free camera in the shower, and a towel afterwards
+- [Immersive Shop Hours](https://github.com/MasterRoshiHehe/Immersive-Shop-Hours): shops close at night
+- [Immersive Mod Wheel](https://github.com/MasterRoshiHehe/Immersive-Mod-Wheel): a MODS tab in the game's own wheel
+- [Immersive Skate](https://github.com/MasterRoshiHehe/Immersive-Skate): Skate 3 skateboarding, with the board as a weapon too
+- [Immersive OStim](https://github.com/MasterRoshiHehe/Immersive-OStimLeonida): OStimGTA with the game's own look and controls (adults only)
 
 ## Credits
 
