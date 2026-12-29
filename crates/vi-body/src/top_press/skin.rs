@@ -1265,6 +1265,19 @@ pub fn known_along() -> Vec<Arc<Along>> {
     guard.iter().flat_map(|s| &s.along).map(|r| r.mesh.clone()).collect()
 }
 
+/// The points of the small meshes this moves, for ogc-cloth: two writers of one mesh undo each other.
+static MOVES: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+
+fn tell_moves(along: &[along::Rider]) {
+    let all = along.iter().map(|r| r.mesh.points).chain(std::iter::repeat(0));
+    MOVES.iter().zip(all).for_each(|(m, points)| m.store(points, Ordering::Relaxed));
+}
+
+/// Whether the mesh whose points are there is one that lies on her skin and goes along with it here.
+pub fn moves(points: usize) -> bool {
+    points != 0 && MOVES.iter().any(|m| m.load(Ordering::Relaxed) == points)
+}
+
 /// Script thread: an outfit was read. `found`: meshes of hers with what lies over each of their places. `along`: what lies
 /// on them and is skin too.
 pub fn wear(ped: usize, worn: &[Piece], found: Vec<OnHer>, along: &[Arc<Along>], field: Option<&Field>) {
@@ -1324,6 +1337,7 @@ impl State {
             });
         }
         along.iter().for_each(|a| along::Rider::add(&mut self.along, a));
+        tell_moves(&self.along);
         // How high the roll is, one of them tells for all.
         let all = self.shown.iter().any(|m| m.due);
         self.shown.iter_mut().for_each(|m| {
@@ -1451,6 +1465,7 @@ impl State {
     /// stays known, for it can come back with our shape in it.
     fn check(&mut self) {
         self.along.retain_mut(along::Rider::check);
+        tell_moves(&self.along);
         let fresh = &self.fresh;
         self.shown.retain_mut(|m| {
             if !m.level.there() {
@@ -1927,6 +1942,11 @@ mod tests {
         let Ok(dir) = std::env::var("TOP_PRESS_EASES") else { return };
         for f in std::fs::read_dir(dir).unwrap().flatten() {
             let ease = shape::ease_of(&garment(&std::fs::read(f.path()).unwrap()));
+            if std::env::var_os("TOP_PRESS_MAP").is_some() && let shape::Over::Cloth(c) = shape::cells(&garment(&std::fs::read(f.path()).unwrap())) {
+                let name = f.file_name().to_string_lossy().into_owned();
+                for (p, c) in super::super::data::LEFT.iter().zip(&c[0]) { println!("MAP {name} {:.3} {:.3} {:.3} {} {:.3} {:.2} {:.2} {:.3}", p.0[0], p.0[1], p.0[2], u8::from(c.height.is_some()), c.edge.min(1.0), shape::lower(*c), c.wide, c.hang) }
+            }
+            if let shape::Over::Cloth(c) = shape::cells(&garment(&std::fs::read(f.path()).unwrap())) { println!("OPENS {} {:.2} {:.2}", f.file_name().to_string_lossy(), shape::opens_below(&c[0], &super::super::data::LEFT), shape::opens_below(&c[1], &super::super::data::RIGHT)) }
             println!("EASE {} {:.1} band {}", f.file_name().to_string_lossy(), ease.map_or(-1.0, |e| e * 1e3), shape::has_band(&garment(&std::fs::read(f.path()).unwrap())));
         }
     }
@@ -2760,8 +2780,12 @@ mod tests {
             let holds = cloth.holds;
             let cloth = [cloth];
             let (_, cells, bends) = on_her(near.clone(), &cloth, &[], Some(&super::super::sits::Ways::new(&now, &rest, &[])));
-            let field = Field::solve_for(&cloth[0].cells, ((1.0 - shown) / 0.2).clamp(0.0, 2.5), 1.81, ease);
+            let field = Field::solve_for(&cloth[0].cells, ((1.0 - shown) / 0.2).clamp(0.0, 2.5), 1.81, ease.map(|e| shape::ease_in(e, shown)));
+            println!("LIVE {name}: bones go {:?} PU {:.1} {:.1} {:.1}", field.press(1.81).way.map(|w| w.map(|v| (v * 1e4).round() / 10.0)), { let w = field.press(1.81).way[0]; let t = shape::to_parent()[0]; let b = |k: usize| (0..3).map(|r| t[r][k] * w[r]).sum::<f32>() * 1e3; -b(0) }, { let w = field.press(1.81).way[0]; let t = shape::to_parent()[0]; (0..3).map(|r| t[r][1] * w[r]).sum::<f32>() * 1e3 }, { let w = field.press(1.81).way[0]; let t = shape::to_parent()[0]; (0..3).map(|r| t[r][2] * w[r]).sum::<f32>() * 1e3 });
+            // As the game does it.
+            let field = { let mut f = field; f.swell(near.spots_of(&cells, &bends)); f };
             let field = near.kept(&field, &cells, &bends);
+            println!("LIVE {name}: swells {:.3?}", field.swells());
             let mut t = soft::Trial::new(&all, cells.clone());
             t.still = near.ways(&field, &cells, &bends);
             for _ in 0..2 { let b = t.bones(&rest, &now); t.frame(&b, Vec::new()); }
@@ -2770,7 +2794,7 @@ mod tests {
             // LIVE_OUT=folder: her skin at both ends of the swing, for ogc-cloth's replay.
             if let Ok(dir) = std::env::var("LIVE_OUT") {
                 for (end, how) in ends.iter().zip(["lo", "hi"]) {
-                    let b: Vec<u8> = near.places.iter().zip(end).flat_map(|(p, w)| p.0.into_iter().chain(*w)).flat_map(f32::to_le_bytes).collect();
+                    let b: Vec<u8> = near.places.iter().zip(end).zip(&t.still).flat_map(|((p, w), s)| p.0.into_iter().chain((0..3).map(|c| w[c] + s[c]).collect::<Vec<f32>>())).flat_map(f32::to_le_bytes).collect();
                     std::fs::write(format!("{dir}/{name}.{how}"), b).unwrap();
                 }
             }

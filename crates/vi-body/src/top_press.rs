@@ -587,7 +587,7 @@ impl Watch {
             self.press = cells.map_or(Press::default(), |(c, tight)| {
                 let (tight, size) = (tight as f32 / 40.0, of.1 as f32 / 40.0);
                 // The closest of them carries her. Where nothing lifts the cloth onto her she stays as she is.
-                let ease = self.found.as_ref().filter(|_| !of.2).and_then(|f| f.eases.iter().flatten().copied().reduce(f32::min));
+                let ease = self.found.as_ref().filter(|_| !of.2).and_then(|f| f.eases.iter().zip(&f.shown).filter_map(|(e, s)| Some(shape::ease_in((*e)?, s.1.unwrap_or(1.0)))).reduce(f32::min));
                 let mut field = Field::solve_for(&c, tight, size, ease).alone(of.2);
                 if let Some(found) = &self.found {
                     match found.own.iter().find(|o| o.0.middle && o.0.places.len() == o.1.len()) {
@@ -639,6 +639,13 @@ pub extern "C" fn vi_body_top_ease(drawable: u64) -> f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn vi_body_top_press() -> *const skin::TopPress {
     skin::block()
+}
+
+/// For ogc-cloth: 1 when the mesh whose points are there lies on her skin and is moved with it from here. It has to leave
+/// that one alone.
+#[unsafe(no_mangle)]
+pub extern "C" fn vi_body_moves(points: u64) -> u32 {
+    skin::moves(points as usize).into()
 }
 
 #[cfg(test)]
@@ -800,6 +807,27 @@ mod tests {
         skirt.points.iter_mut().for_each(|p| p[2] -= 0.4);
         assert_eq!(shape::cells(&skirt), Over::Nothing);
         assert_eq!(Field::solve(&c, 0.0, 1.8).press(1.8), Press::default());
+    }
+
+    /// A top that ends on the breasts and leaves them bare below holds them higher and further out; one that covers them, one
+    /// that leaves the front bare, and a hanging one do not.
+    #[test]
+    fn a_top_open_below_holds_them_up_and_to_the_side() {
+        let above = |off: f32, from: f32| {
+            let all = shell(off, f32::MAX);
+            Mesh { faces: all.faces.iter().filter(|f| f.iter().all(|&i| SKIN[i as usize].0[2] > from)).copied().collect(), ..all }
+        };
+        let goes = |mesh: &Mesh| {
+            let cloth = shape::look(mesh).1.expect("cloth");
+            let press = Field::solve(&cloth.cells, 0.0, 1.8).press(1.8);
+            [(&press.way[0], &data::TO_PARENT_L), (&press.way[1], &data::TO_PARENT_R)].map(|(w, t)| std::array::from_fn::<f32, 3, _>(|k| (0..3).map(|r| w[r] * t[r][k]).sum()))
+        };
+        let [left, right] = goes(&above(0.003, 0.232));
+        assert!((0.008..0.015).contains(&left[2]) && (0.005..0.011).contains(&(left[0] * data::LEFT[0].0[0].signum())), "{left:?}");
+        assert!((left[2] - right[2]).abs() < 1e-3 && (left[0] + right[0]).abs() < 1e-3, "both alike: {left:?} {right:?}");
+        for other in [shell(0.003, f32::MAX), above(0.003, 0.270), above(0.030, 0.232), shell(0.003, middle())] {
+            assert_eq!(goes(&other), [[0.0; 3]; 2]);
+        }
     }
 
     /// Where the breasts go under this top: how much goes in, and how much comes out above, at the sides, below.

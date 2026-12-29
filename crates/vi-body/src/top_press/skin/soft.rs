@@ -135,8 +135,8 @@ pub(crate) fn keeps_back(breast: usize, way: V) {
 /// lies this much deeper (as shown) than what the clothes are laid over, so they keep her shape. At an edge of the cloth it is
 /// the second, or the edge would be buried in what swells beside it, and the bare skin comes up from there to where it belongs.
 /// `TUCKS`: how far in from the edge it is all of it, and how far out nothing.
-const TUCK: (f32, f32) = (0.011, 0.005);
-const TUCKS: (f32, f32) = (0.020, 0.014);
+const TUCK: (f32, f32) = (0.020, 0.008);
+const TUCKS: (f32, f32) = (0.036, 0.020);
 
 /// How much deeper a place lies in the mesh under this.
 fn tuck(c: &Cell) -> f32 {
