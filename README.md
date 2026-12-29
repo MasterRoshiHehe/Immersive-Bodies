@@ -109,6 +109,7 @@ The version is the one it is played with. Others may work too. Close the game be
 - **[Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training)**: What she trains decides which muscles grow on her body. Immersive Gym Training needs Immersive Bodies.
 - **[Immersive Hair Growth](https://github.com/MasterRoshiHehe/Immersive-Hair-Growth)**: Pubic hair grows on the body of Immersive Bodies. Head hair grows without it. Optional.
 - **[Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers)**: After a shower she stays undressed or in her towel, and her old clothes are not put back on. Optional.
+- **[Immersive Undress](https://github.com/MasterRoshiHehe/Immersive-Undress)**: After the tattoo chair she gets dressed piece by piece, and Immersive Bodies does not put clothes back on that you took off. Optional.
 
 ## My other Leonida mods
 
@@ -120,6 +121,7 @@ The version is the one it is played with. Others may work too. Close the game be
 - [Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training): each exercise trains its own muscles
 - [Immersive Needs](https://github.com/MasterRoshiHehe/Immersive-Needs): hunger and thirst
 - [Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers): a free camera in the shower, her own spoken lines, and a towel afterwards
+- [Immersive Undress](https://github.com/MasterRoshiHehe/Immersive-Undress): clothes off and on in layers from the wheel, with animations
 - [Immersive Shop Hours](https://github.com/MasterRoshiHehe/Immersive-Shop-Hours): shops close at night
 - [Immersive Mod Wheel](https://github.com/MasterRoshiHehe/Immersive-Mod-Wheel): a MODS tab in the game's own wheel
 - [Immersive Skate](https://github.com/MasterRoshiHehe/Immersive-Skate): Skate 3 skateboarding, with the board as a weapon too
