@@ -736,7 +736,7 @@ impl Level {
         let mut way: Vec<f32> = (0..n).map(|i| {
             let way = most(i, field.level(self.held[i], cells[i], edge[i], roll[i], lower[i]));
             let (out, less) = field.spread((self.places[i].0, faces(i)), self.held[i], cells[i]);
-            way * (1.0 - less) + out - field.settle(self.held[i], cells[i], to_the_wall(self.places[i].0, faces(i)).max(ease((-faces(i)[2] - 0.1) / 0.5)))
+            way * (1.0 - less) + out + field.filled((self.places[i].0, faces(i)), self.held[i]) - field.settle(self.held[i], cells[i], to_the_wall(self.places[i].0, faces(i)).max(ease((-faces(i)[2] - 0.1) / 0.5)))
         }).collect();
         // Bare skin is one round shape, however ragged the edge beside it. The first millimetres stay as they are: the roll
         // is steep there.
@@ -2273,6 +2273,81 @@ mod tests {
         }
     }
 
+    /// With TOP_PRESS_TOPS (files, parted by `:`): how far her skin goes up and down while she runs, bare and in each of them, with the
+    /// settings of `hers_now`: what is bare above the cloth, and what is under it.
+    #[test]
+    fn bare_skin_above_a_top_bounces_as_without_it() {
+        use crate::rva::Vec3;
+        let (Ok(dir), Ok(file), Ok(tops)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_POSE"), std::env::var("TOP_PRESS_TOPS")) else { return };
+        let (rest, now) = pose(&file);
+        let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
+        let all: Vec<_> = levels(&[own], &[]).into_iter().filter(|l| l.places.len() > 500).collect();
+        let hers = crate::jiggle::hers_now();
+        let near = all.iter().max_by_key(|l| l.places.len()).unwrap().clone();
+        let mut free: Vec<Vec<f32>> = Vec::new();
+        for top in std::iter::once("").chain(tops.split(':')) {
+            let mut t = soft::Trial::new(&all, Vec::new());
+            let near = all.iter().find(|l| l.places.len() == t.places()).unwrap_or(&near).clone();
+            if !top.is_empty() {
+                let made = garment(&std::fs::read(top).unwrap());
+                let ease = shape::ease_of(&made);
+                let mut cloth = shape::look(&made).1.unwrap();
+                cloth.holds = shape::holds(ease, shape::has_band(&made), 0.5, shape::heavy(&made.points, &made.faces));
+                let cloth = [cloth];
+                let (_, cells, bends) = on_her(near.clone(), &cloth, &[], Some(&super::super::sits::Ways::new(&now, &rest, &[])));
+                let field = near.kept(&Field::solve_for(&cloth[0].cells, 2.5, 2.12, ease), &cells, &bends);
+                t = soft::Trial::new(&all, cells.clone());
+                t.still = near.ways(&field, &cells, &bends);
+            }
+            t.amount = 0.5;
+            let bones = t.bones(&rest, &now);
+            let [up, front] = t.axes(&bones);
+            let vec = |v: V| Vec3::new(v[0], v[1], v[2]);
+            let targets: Vec<Vec3> = (0..150).map(|f| vec(up.map(|v| v * 0.035 * (f as f32 / 30.0 * 2.8 * std::f32::consts::TAU).sin()))).collect();
+            let ways = crate::jiggle::swings_along(&targets, &vec![vec(front); 150], &hers, 1.0);
+            let swinging = t.swinging();
+            for _ in 0..5 { t.frame(&bones, Vec::new()); }
+            let (first, soft) = { let s = t.skins(); (s.0, s.2.to_vec()) };
+            let (keeps, cells) = { let k = t.keeps(); (k.0, k.1.to_vec()) };
+            let zone: Vec<usize> = (0..first.len()).map(|i| {
+                let p = near.places[i].0;
+                if soft[i] < 0.5 || p[0].abs() > 0.14 || p[1] > -0.06 { 9 } else if cells.get(i).is_some_and(|c| c.height.is_some()) { 2 } else if cells.get(i).is_some_and(|c| c.edge < 0.025) { 1 } else if p[2] > 0.255 && p[2] < 0.35 { 0 } else { 9 }
+            }).collect();
+            let mut line = [[0.0f32; 2]; 4];
+            let mut nude = [[0.0f32; 2]; 3];
+            // How much shorter and longer the edges of her mesh get there.
+            let (faces, mut drawn) = (t.skins().4.to_vec(), [1.0f32; 2]);
+            let mut worst = String::new();
+            for (f, w) in ways.iter().enumerate() {
+                let w = [w.x, w.y, w.z];
+                t.kept = [w.map(|v| v * keeps); 2];
+                t.swung = ([w; 2], 1.0);
+                let mut b = bones.clone();
+                for &k in &swinging { (0..3).for_each(|c| b[k].0[3][c] += w[c] * (1.0 - keeps)); }
+                t.frame(&b, Vec::new());
+                let shown = t.shown();
+                if top.is_empty() { free.push((0..first.len()).map(|i| dot(sub(shown[i], first[i]), up) * 1e3).collect()); }
+                if f < 60 { continue }
+                for z in 0..3 {
+                    let bare: Vec<f32> = (0..first.len()).filter(|i| zone[*i] == z).map(|i| free[f][i]).collect();
+                    let m = bare.iter().sum::<f32>() / bare.len().max(1) as f32;
+                    nude[z] = [nude[z][0].max(m), nude[z][1].min(m)];
+                    let mine: Vec<f32> = (0..first.len()).filter(|i| zone[*i] == z).map(|i| dot(sub(shown[i], first[i]), up) * 1e3).collect();
+                    if mine.is_empty() { continue }
+                    let m = mine.iter().sum::<f32>() / mine.len() as f32;
+                    line[z] = [line[z][0].max(m), line[z][1].min(m)];
+                }
+                for f in faces.iter().filter(|f| f.iter().all(|i| zone.get(*i as usize).is_some_and(|z| *z < 2))) {
+                    let far = |of: &[V], a: u32, b: u32| { let d = sub(of[a as usize], of[b as usize]); dot(d, d).sqrt() };
+                    for (a, b) in [(f[0], f[1]), (f[1], f[2])] { if far(&first, a, b) > 0.003 { let r = far(&shown, a, b) / far(&first, a, b); if r < drawn[0] { worst = format!("{:.3?} {:.3?} zones {} {} cell {:.3} went {:.3?} {:.3?} way {:.3?} {:.3?}", near.places[a as usize].0, near.places[b as usize].0, zone[a as usize], zone[b as usize], cells.get(a as usize).map_or(0.0, |c| c.edge), sub(shown[a as usize], first[a as usize]), sub(shown[b as usize], first[b as usize]), t.at(a as usize).3, t.at(b as usize).3); } drawn = [drawn[0].min(r), drawn[1].max(r)]; } }
+                }
+                let m = dot(w, up) * 1e3;
+                line[3] = [line[3][0].max(m), line[3][1].min(m)];
+            }
+            println!("BOUNCE {}: keeps {keeps:.2} bare {:.0?} (nude {:.0?}) beside {:.0?} (nude {:.0?}) under {:.0?} (nude {:.0?}) spring {:.0?} edges {drawn:.2?} {worst}", top.rsplit('/').next().unwrap().split("_fr1").next().unwrap(), line[0], nude[0], line[1], nude[1], line[2], nude[2], line[3]);
+        }
+    }
+
     /// With TOP_PRESS_POSES too (`dance*.spine`: how the spine bone her breasts hang from turns and goes in the game's own dances,
     /// 30 a second): her breast bones swing by that with the settings of physics.json. How far her skin goes with it to each
     /// side, how much later than the bones, and that each breast is always as large as it is.
@@ -2751,6 +2826,7 @@ mod tests {
                 let mut b = bones.clone();
                 swinging.iter().for_each(|&k| (0..3).for_each(|c| b[k].0[3][c] += by * (1.0 - kept) * up[c]));
                 t.kept = [up.map(|v| v * by * kept); 2];
+                t.swung = ([up.map(|v| v * by); 2], 1.0);
                 let ways = t.frame(&b, Vec::new()).2;
                 if f < 20 { continue }
                 let shown = t.skins().0;

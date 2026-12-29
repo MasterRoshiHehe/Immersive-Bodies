@@ -60,6 +60,9 @@ pub struct Motion {
     pub left_right: Option<f32>,
     /// How heavy the breasts feel (`jiggle::WEIGHT_RANGE`, 1 = as before).
     pub weight: Option<f32>,
+    /// How far what a top leaves bare bounces, and what is in it (`jiggle::TOPS_RANGE`, 1 = as the top holds them).
+    pub cleavage: Option<f32>,
+    pub in_top: Option<f32>,
 }
 
 const HERS: Motion =
@@ -74,6 +77,8 @@ const HERS: Motion =
         back: None,
         left_right: None,
         weight: None,
+        cleavage: None,
+        in_top: None,
     };
 
 pub const NONE: Room = Room { breasts: 1.0, butt: 1.0, layered: false, support: 0.0, motion: HERS, press: Press { way: [[0.0; 3]; 2] } };

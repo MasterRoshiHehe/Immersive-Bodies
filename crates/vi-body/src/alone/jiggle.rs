@@ -10,6 +10,7 @@ const MAX_BONES: i32 = 4096;
 
 pub const SWING_RANGE: (f32, f32) = BodyPhysicsConfig::SWING_RANGE;
 pub const WEIGHT_RANGE: (f32, f32) = BodyPhysicsConfig::WEIGHT_RANGE;
+pub const TOPS_RANGE: (f32, f32) = BodyPhysicsConfig::TOPS_RANGE;
 pub const SAG_RANGE: (f32, f32) = BodyPhysicsConfig::SAG_RANGE;
 
 pub fn config() -> BodyPhysicsConfig {

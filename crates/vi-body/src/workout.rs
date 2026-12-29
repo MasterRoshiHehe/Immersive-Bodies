@@ -888,18 +888,23 @@ pub(crate) mod tests {
 
     const START: i64 = 2_000_000_000;
 
+    /// The pace these tests count with, whatever the default is.
+    fn two_weeks() -> WorkoutConfig {
+        WorkoutConfig { days: 14.0, ..Default::default() }
+    }
+
     /// A lead at `START`, past the first minute, on the way to `goal`.
     fn settled(now: WorkoutProgress, goal: WorkoutProgress) -> Growth {
         let mut g = Growth { save: WorkoutSave { now, ..Default::default() }, ..Default::default() };
         g.set_goal(Some(goal), false, 0);
-        assert_eq!(g.step(&WorkoutConfig::default(), Some(START), SETTLE_MS, 100), Event::None);
+        assert_eq!(g.step(&two_weeks(), Some(START), SETTLE_MS, 100), Event::None);
         assert_eq!((g.save.clock, g.save.now), (START, now));
         g
     }
 
     /// Lets the clock run awake for `hours`, a minute at a time, then sleeps for `sleep` hours.
     fn live(g: &mut Growth, ms: &mut u64, hours: i64, sleep: i64) {
-        let cfg = WorkoutConfig::default();
+        let cfg = two_weeks();
         for _ in 0..hours * 60 {
             *ms += 2_000;
             assert_eq!(g.step(&cfg, Some(g.save.clock + 60), *ms, 100), Event::None);
@@ -944,7 +949,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_loaded_save_is_not_a_night() {
-        let cfg = WorkoutConfig::default();
+        let cfg = two_weeks();
         let goal = WorkoutProgress { muscle: 1.0, ..Default::default() };
         let mut g = settled(WorkoutProgress { muscle: 0.2, ..Default::default() }, goal);
         let mut ms = SETTLE_MS;
@@ -985,7 +990,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_way_to_sleep_counts() {
-        let cfg = WorkoutConfig::default();
+        let cfg = two_weeks();
         let goal = WorkoutProgress { muscle: 1.0, ..Default::default() };
         // The date moves on in one go, only the time is set, and time runs fast for a few seconds.
         for (steps, each) in [(1, 7 * 3_600), (1, 7 * 3_600 - DAY), (14, 1_800)] {
@@ -1017,7 +1022,7 @@ pub(crate) mod tests {
         let goal = WorkoutProgress { muscle: 1.0, ..Default::default() };
         let mut g = settled(WorkoutProgress::default(), goal);
         for _ in 0..48 * 60 {
-            g.step(&WorkoutConfig::default(), None, 0, 1_000);
+            g.step(&two_weeks(), None, 0, 1_000);
         }
         assert!((g.save.now.muscle - 1.0 / 14.0).abs() < 1e-3, "a day is 48 minutes");
         let by_minutes = WorkoutConfig { days: 0.0, minutes: 10.0, ..Default::default() };
@@ -1034,7 +1039,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_trained_group_grows_alone_and_an_older_save_takes_it_back() {
-        let cfg = WorkoutConfig::default();
+        let cfg = two_weeks();
         let level = WorkoutProgress { muscle: 0.2, ..Default::default() };
         let mut g = settled(level, level);
         let mut ms = SETTLE_MS;
@@ -1138,7 +1143,7 @@ pub(crate) mod tests {
         let goal = WorkoutProgress { muscle: 2.0 / 9.0, ..Default::default() };
         let mut g = Growth { fresh: true, ..Default::default() };
         g.set_goal(Some(goal), false, 0);
-        let cfg = WorkoutConfig::default();
+        let cfg = two_weeks();
         g.step(&cfg, Some(START), SETTLE_MS - 1, 100);
         assert_eq!(g.save.now, WorkoutProgress::default(), "the record is not trusted yet");
         g.step(&cfg, Some(START), SETTLE_MS, 100);

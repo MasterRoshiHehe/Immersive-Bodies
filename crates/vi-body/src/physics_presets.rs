@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use body_core::BodyPhysicsConfig;
 use serde_json::{Map, Value};
 
-use crate::breast_support::{BACK, BOUNCE, DOWN, FORWARD, LEFT_RIGHT, SAG, SETTLING, SOFTNESS, UP, WEIGHT};
+use crate::breast_support::{BACK, BOUNCE, DOWN, FORWARD, LEFT_RIGHT, SAG, SETTLING, SOFTNESS, UP, WEIGHT, CLEAVAGE, IN_TOP};
 
 const FILE: &str = "physics_presets.json";
 const HEIGHT: &str = "height_mm";
@@ -30,11 +30,13 @@ pub(crate) type Values = BTreeMap<&'static str, f32>;
 /// A setting of physics.json by its name in a preset.
 type Field = (&'static str, fn(&mut BodyPhysicsConfig) -> &mut f32);
 
-const BREASTS: [Field; 10] = [
+const BREASTS: [Field; 12] = [
     (BOUNCE, |c| &mut c.breast),
     (SOFTNESS, |c| &mut c.softness),
     (SETTLING, |c| &mut c.settling),
     (WEIGHT, |c| &mut c.breast_weight),
+    (CLEAVAGE, |c| &mut c.cleavage_bounce),
+    (IN_TOP, |c| &mut c.top_bounce),
     (SAG, |c| &mut c.sag),
     (UP, |c| &mut c.swing_up),
     (DOWN, |c| &mut c.swing_down),

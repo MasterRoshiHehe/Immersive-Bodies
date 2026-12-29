@@ -65,6 +65,8 @@ pub(super) const SHAPE: [(&str, &str, WardrobeRowKind); breast_support::SLIDERS.
     (breast_support::SOFTNESS, "Breast Bounce Softness", WardrobeRowKind::BreastSoftness),
     (breast_support::SETTLING, "Breast Bounce Settling", WardrobeRowKind::BreastSettling),
     (breast_support::WEIGHT, "Breast Weight", WardrobeRowKind::BreastWeight),
+    (breast_support::CLEAVAGE, "Cleavage Bounce", WardrobeRowKind::CleavageBounce),
+    (breast_support::IN_TOP, "Bounce Inside Top", WardrobeRowKind::TopBounce),
     (breast_support::UP, "Breast Swing Up", WardrobeRowKind::BreastUp),
     (breast_support::DOWN, "Breast Swing Down", WardrobeRowKind::BreastDown),
     (breast_support::FORWARD, "Breast Swing Forward", WardrobeRowKind::BreastForward),
@@ -2671,7 +2673,7 @@ mod tests {
         do_it(m, "pick\tb00000065\t0");
         assert_eq!((at(m, 1), at(m, 2), preset(m, "b00000065")), (0.0, 0.25, "Not saved".to_owned()));
         // Back to her body's own sliders, whatever the top had when the list was opened. It keeps its size.
-        do_it(m, "set\ts00000065.18\t0.7");
+        do_it(m, &format!("set\ts00000065.{TOP_SIZE}\t0.7"));
         do_it(m, "pick\tb00000065\t1");
         assert!(list(m, "b00000065").starts_with("b00000065\t1\t"));
         do_it(m, "pick\tb00000065\t2");

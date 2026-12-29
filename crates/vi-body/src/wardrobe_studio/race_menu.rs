@@ -391,7 +391,7 @@ fn heading(row: WardrobeRowKind) -> Option<&'static str> {
         W::WaistBone => "Waist",
         W::ThighBone | W::CalfBone => "Legs",
         W::PenisLength | W::PenisGirth | W::PenisHead | W::ScrotumSize => "Anatomy",
-        W::BreastBounce | W::BreastSoftness | W::BreastSettling | W::BreastWeight | W::SoftTissue | W::BreastSag | W::BreastUp | W::BreastDown
+        W::BreastBounce | W::BreastSoftness | W::BreastSettling | W::BreastWeight | W::CleavageBounce | W::TopBounce | W::SoftTissue | W::BreastSag | W::BreastUp | W::BreastDown
         | W::BreastForward | W::BreastBack | W::BreastLeftRight | W::ButtBounce | W::ButtSoftness | W::ButtSettling | W::ButtHeight => "Motion",
         W::Uncapped => "Limits",
         W::NormalTier | W::Cellulite | W::StretchmarksStyle | W::Stretchmarks | W::TanlinesStyle | W::Tanlines
@@ -545,6 +545,8 @@ fn motion(row: WardrobeRowKind, c: &mut BodyPhysicsConfig) -> Option<(&mut f32, 
         W::BreastSoftness => (&mut c.softness, 0.0, 1.0),
         W::BreastSettling => (&mut c.settling, 0.0, 1.0),
         W::BreastWeight => (&mut c.breast_weight, jiggle::WEIGHT_RANGE.0, jiggle::WEIGHT_RANGE.1),
+        W::CleavageBounce => (&mut c.cleavage_bounce, jiggle::TOPS_RANGE.0, jiggle::TOPS_RANGE.1),
+        W::TopBounce => (&mut c.top_bounce, jiggle::TOPS_RANGE.0, jiggle::TOPS_RANGE.1),
         W::SoftTissue => (&mut c.soft_tissue, 0.0, 1.0),
         W::BreastSag => (&mut c.sag, jiggle::SAG_RANGE.0, jiggle::SAG_RANGE.1),
         W::BreastUp => (&mut c.swing_up, jiggle::SWING_RANGE.0, jiggle::SWING_RANGE.1),

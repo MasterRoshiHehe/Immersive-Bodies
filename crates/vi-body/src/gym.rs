@@ -19,7 +19,7 @@ const GROUPS: [&str; MuscleGroup::COUNT] = [
 const FIRST: [&str; 5] = ["legs", "chest", "arms", "back", "waist"];
 /// A group keeps everything for this many days after it was trained.
 const REST_DAYS: f32 = 3.0;
-const DEFAULT_FADE_DAYS: f32 = 60.0;
+const DEFAULT_FADE_DAYS: f32 = 30.0;
 /// Shares of a workout the game counted: for the groups that were trained most, and for those that were not at all.
 const MOST: f32 = 1.5;
 const LEAST: f32 = 0.5;

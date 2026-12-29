@@ -101,15 +101,9 @@ const OVER: f32 = 1.5;
 /// Cloth all over her breasts keeps this share of the swing of the bones it hangs on: a loose one, which then goes about as far
 /// as the flesh in it, and a tight one.
 const KEEPS_BACK: (f32, f32) = (0.5, 0.75);
-/// Where a top holds them from below, what is bare above it takes what the cloth stops and swings by this share more than it
-/// would without clothes. By how much of the lower front of a breast is under cloth: an open jacket alone holds nothing.
-const LIVELY: f32 = 0.35;
-/// The flesh beside the cloth is held back by that under it: near the edge it takes this many times as much more, to so far away.
-const BESIDE_MORE: f32 = 3.0;
-const BESIDE_TO: (f32, f32) = (0.02, 0.07);
+/// A top holds them from below when this much of the lower front of a breast is under cloth: an open jacket alone does not.
 const HELD_BELOW: (f32, f32) = (0.55, 0.80);
 const LOWER: ((f32, f32), (f32, f32)) = ((0.03, 0.13), (0.19, 0.24));
-const UPPER: (f32, f32) = (0.20, 0.26);
 /// Such a top leaves some of them bare.
 const HELD_ALL: f32 = 1.3;
 /// Cloth over her that ogc-cloth keeps outside her skin as it is now: it is told of every shape of that.
@@ -120,15 +114,39 @@ pub(super) fn told_there(cells: &[Cell]) -> bool {
 /// How much is kept of it now, and how far each breast (left, right) would be further now without that (`f32` bits).
 static HELD_BACK: AtomicU32 = AtomicU32::new(0);
 static KEPT: [[AtomicU32; 3]; 2] = [const { [const { AtomicU32::new(0) }; 3] }; 2];
+/// The whole swing of each breast, and how far what is bare above a top goes with it (`jiggle::TOPS_RANGE`).
+static SWUNG: [[AtomicU32; 3]; 2] = [const { [const { AtomicU32::new(0) }; 3] }; 2];
+static CLEAVAGE: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// A top holds them in full from this much soft tissue on: less of that is a firmer breast, not a looser top.
+const HOLDS_FROM: f32 = 0.5;
+/// What a top leaves bare bounces this many times as far as without clothes: what it presses together has only that way to go. It is
+/// drawn along further up her chest than bones alone take it, and next to cloth it stays so
+/// far from its edge, and goes this much further for each metre from there.
+const CLEAVAGE_MORE: f32 = 2.4;
+const CLEAVAGE_EVENS: usize = 6;
+const CLEAVAGE_ROOM: (f32, f32) = (0.002, 0.50);
+/// A top that keeps back less than this of the swing leaves it as it is.
+const HOLDS_SOME: f32 = 0.15;
 
 /// Share of a breast's swing that its bones do not make.
 pub(crate) fn held_back() -> f32 {
     f32::from_bits(HELD_BACK.load(Ordering::Relaxed))
 }
 
-/// `jiggle` says how much that is now, in the space of her skeleton.
-pub(crate) fn keeps_back(breast: usize, way: V) {
-    KEPT[breast].iter().zip(way).for_each(|(k, w)| k.store(w.to_bits(), Ordering::Relaxed));
+/// The same with the slider for what is in the top: 1 as the top holds it.
+pub(crate) fn kept_of(holds: f32, in_top: f32) -> f32 {
+    holds + ((1.0 - (1.0 - holds) * in_top).clamp(0.0, 1.0) - holds) * (holds / HOLDS_SOME).clamp(0.0, 1.0)
+}
+
+/// `jiggle` says how much that is now, in the space of her skeleton, the whole swing, and how far bare skin above a top goes.
+pub(crate) fn keeps_back(breast: usize, way: V, all: V, cleavage: f32) {
+    KEPT[breast].iter().zip(way).chain(SWUNG[breast].iter().zip(all)).for_each(|(k, w)| k.store(w.to_bits(), Ordering::Relaxed));
+    CLEAVAGE.store(cleavage.to_bits(), Ordering::Relaxed);
+}
+
+/// Share of the swing that a top of this hold keeps back with so much soft tissue.
+fn holds_with(holds: f32, amount: f32) -> f32 {
+    holds * (amount / HOLDS_FROM).clamp(0.0, 1.0)
 }
 
 /// Cloth is always a moment behind her skin, and what swings under it came through. Nobody sees how deep covered skin lies: it
@@ -151,6 +169,8 @@ pub(super) fn tucked(level: &Level, way: &[V], tucks: &[f32]) -> Vec<V> {
 
 /// How far out a place can go before the cloth over it, or at the edge beside it, holds it. `out`: how far out the top has it already.
 fn wall(c: &Cell, out: f32) -> f32 {
+    #[cfg(test)]
+    if std::env::var("NOWALL").is_ok() { return f32::MAX }
     if c.holds < 0.0 {
         return f32::MAX;
     }
@@ -209,6 +229,8 @@ pub(super) struct Body {
     pub(super) left: Vec<bool>,
     /// How far each place is from skin that stays.
     stays: Vec<f32>,
+    /// How much of each place the bones of each breast (left, right) take along.
+    swings: Vec<[f32; 2]>,
 }
 
 impl Body {
@@ -264,7 +286,9 @@ impl Body {
             let side = ease((p[0].abs() - HER_SIDE.0) / HER_SIDE.1);
             stays + (stays.min((BACK.0 - p[1]).max(0.0) * BACK.1) - stays) * side
         }).collect();
-        Some(Body { level, others, flesh, bones, holds, breast, soft, left, stays })
+        let of = |k: u16| SWINGING.iter().position(|s| crate::bones::joaat32(s) == bones[k as usize]).map(|at| at / 2);
+        let swings = holds.iter().map(|h| h.iter().filter(|h| h.1 > 0.0).fold([0.0; 2], |mut a, (k, share)| { if let Some(side) = of(*k) { a[side] += share } a })).collect();
+        Some(Body { level, others, flesh, bones, holds, breast, soft, left, stays, swings })
     }
 
     /// Her ribs under the breasts as a plane through the skin around them: how far forward, by across and up.
@@ -306,6 +330,8 @@ struct Look {
     amount: f32,
     /// How far each breast (left, right) would be further without the top that holds it.
     kept: [V; 2],
+    /// Their whole swing, and how far what is bare above a top goes with it.
+    swung: ([V; 2], f32),
     /// What each mesh shows without this, the near one first, and what lies over the near one.
     still: Vec<Vec<V>>,
     cells: Arc<Vec<Cell>>,
@@ -478,11 +504,13 @@ impl Tissue {
             let taken = self.taken(body);
             (0..2).for_each(|s| self.fat.taken[s] += (taken[s] - self.fat.taken[s]) * (1.0 - (-TAKEN * seconds).exp()));
         }
-        let way = self.fat.step(body, &look.bones, (&parts, &look.uppers), [&x, &self.held], &face, (&self.free, &self.shows, &self.swings_on(body, look)), look.kept, look.amount, seconds, jumped);
+        let way = self.fat.step(body, &look.bones, (&parts, &look.uppers), [&x, &self.held], &face, (&self.free, &self.shows, &self.swings_on(look)), look.kept, look.amount, seconds, jumped);
         self.held.clone_from(&x);
         self.way = if way.is_empty() { vec![[0.0; 3]; n] } else { way.into_iter().enumerate().map(|(i, w)| body.rooted(i, w)).collect() };
+        let bounces = self.bounces(body, look);
+        self.way.iter_mut().zip(&bounces).enumerate().for_each(|(i, (w, b))| *w = body.rooted(i, add(*w, *b, 1.0)));
         x.iter_mut().zip(&self.way).for_each(|(x, w)| *x = add(*x, *w, 1.0));
-        if self.fat.moves {
+        if self.fat.moves || !bounces.is_empty() {
             // The flesh turned the skin with it.
             face.iter_mut().for_each(|f| *f = [0.0; 3]);
             for f in l.faces.iter().filter(|f| f.iter().all(|i| (*i as usize) < n)) {
@@ -682,7 +710,7 @@ impl Tissue {
             (deepest, out, fastest) = (deepest.max(-up), out.max(up), fastest.max(long(self.v[i])));
         }
         self.face = face;
-        self.moves = deepest.max(out) > UNSEEN || fastest > 0.002 || self.fat.moves || !hands.is_empty();
+        self.moves = deepest.max(out) > UNSEEN || fastest > 0.002 || self.fat.moves || !bounces.is_empty() || !hands.is_empty();
         (deepest, out)
     }
 
@@ -729,19 +757,43 @@ impl Tissue {
         all.map(|(held, all)| ease((held / all.max(1.0) - HELD_BELOW.0) / (HELD_BELOW.1 - HELD_BELOW.0)))
     }
 
-    /// How far each place goes with what is kept back: all the way (1) where it is bare or the cloth hangs loose, and further
-    /// where it is bare above what holds the breast.
-    fn swings_on(&self, body: &Body, look: &Look) -> Vec<f32> {
+    /// How far the flesh goes with what is kept back: all the way (1) where the cloth hangs loose. What is bare: see `bounces`.
+    fn swings_on(&self, look: &Look) -> Vec<f32> {
         let n = self.free.len();
         if look.cells.len() != n || look.kept == [[0.0; 3]; 2] { return vec![0.0; n] }
-        // What is kept is a share of the swing already, the most of it under a tight top.
-        let more = Self::under(body, &look.cells).map(|m| m * LIVELY / KEEPS_BACK.1);
-        look.cells.iter().zip(&body.level.places).zip(&body.left).map(|((c, p), left)| {
+        look.cells.iter().map(|c| {
             let bare = if c.height.is_some() { 0.0 } else { ease((c.edge - BESIDE.0) / (BESIDE.1 - BESIDE.0)) };
-            let upper = ease((p.0[2] - UPPER.0) / (UPPER.1 - UPPER.0));
-            let close = 1.0 + (BESIDE_MORE - 1.0) * (1.0 - ease((c.edge - BESIDE_TO.0) / (BESIDE_TO.1 - BESIDE_TO.0)));
-            bare * (1.0 + more[usize::from(*left)] * upper * close) + (1.0 - bare) * (1.0 - c.holds.clamp(0.0, 1.0))
+            (1.0 - bare) * (1.0 - c.holds.clamp(0.0, 1.0))
         }).collect()
+    }
+
+    /// How far what is bare above a top goes on its own: the swing that the top keeps from it, and more. Empty: nothing swings, or
+    /// no top holds them.
+    fn bounces(&self, body: &Body, look: &Look) -> Vec<V> {
+        let (all, cleavage) = look.swung;
+        let kept = [0, 1].map(|s| long(look.kept[s]) / long(all[s]).max(1e-6));
+        if look.cells.len() != self.free.len() || kept[0].max(kept[1]) < 0.01 || long(all[0]).max(long(all[1])) < UNSEEN { return Vec::new() }
+        let below = Self::under(body, &look.cells);
+        // The nearer to the cloth, the less it can go from it.
+        let room = |c: &super::super::shape::Cell, way: V| {
+            let far = long(way);
+            way.map(|v| v * held(far, (CLEAVAGE_ROOM.1 * cleavage.clamp(1.0, 1.5) * (c.edge - CLEAVAGE_ROOM.0)).max(0.0)) / far.max(1e-9))
+        };
+        let mut goes: Vec<V> = look.cells.iter().zip(&body.swings).map(|(c, share)| {
+            if c.height.is_some() || c.edge <= CLEAVAGE_ROOM.0 { return [0.0; 3] }
+            // Its bones give the rest.
+            let way = (0..2).fold([0.0; 3], |a, s| {
+                let goes = share[s] + ((1.0 - (1.0 - share[s].min(1.0)).powi(2)) * CLEAVAGE_MORE - share[s]) * below[s];
+                add(a, all[s], (goes * cleavage - share[s] * (1.0 - kept[s])) * (kept[s] / HOLDS_SOME).min(1.0))
+            });
+            room(c, way)
+        }).collect();
+        for axis in 0..3 {
+            let mut one: Vec<f32> = goes.iter().map(|g| g[axis]).collect();
+            body.level.even(&mut one, CLEAVAGE_EVENS, |i, v| if look.cells[i].height.is_some() { 0.0 } else { v });
+            goes.iter_mut().zip(one).for_each(|(g, v)| g[axis] = v);
+        }
+        goes.iter().zip(look.cells.iter()).map(|(g, c)| if c.height.is_some() { *g } else { room(c, *g) }).collect()
     }
 
     /// The way of each place in the mesh as made.
@@ -985,7 +1037,7 @@ impl State {
             Ok(result) => {
                 soft.busy = false;
                 GIVES.store((amount * result.bare).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-                HELD_BACK.store((held_back() + (amount.min(1.0) * result.holds - held_back()) * 0.2).to_bits(), Ordering::Relaxed);
+                HELD_BACK.store((held_back() + (holds_with(result.holds, amount) - held_back()) * 0.2).to_bits(), Ordering::Relaxed);
                 // What was worked out before something else shaped her is of no use.
                 if !soft.afresh {
                     self.put(&result, now, base, renderer);
@@ -1017,7 +1069,8 @@ impl State {
                 let (afresh, changed) = (std::mem::take(&mut soft.afresh), std::mem::take(&mut self.reshaped));
                 let on_her: Vec<Arc<Along>> = self.along.iter().filter(|r| r.mesh.stuck.is_some() && r.mesh.is_worn(&self.worn)).map(|r| r.mesh.clone()).collect();
                 let stuck = on_her.into_iter().filter_map(|a| { let bones = soft.stand(&a.stuck.as_ref()?.bones)?; Some((a, bones)) }).collect();
-                soft.busy = soft.looks.send(Look { seconds, bones, hands, uppers, amount, kept: [0, 1].map(|b: usize| [0, 1, 2].map(|c: usize| f32::from_bits(KEPT[b][c].load(Ordering::Relaxed)))), still, cells, afresh, changed, tucks: super::super::other::knows_tucked(), stuck }).is_ok();
+                let all = |of: &[[AtomicU32; 3]; 2]| [0, 1].map(|b: usize| [0, 1, 2].map(|c: usize| f32::from_bits(of[b][c].load(Ordering::Relaxed))));
+                soft.busy = soft.looks.send(Look { seconds, bones, hands, uppers, amount, kept: all(&KEPT), swung: (all(&SWUNG), f32::from_bits(CLEAVAGE.load(Ordering::Relaxed))), still, cells, afresh, changed, tucks: super::super::other::knows_tucked(), stuck }).is_ok();
             }
         }
         if now >= soft.told {
@@ -1096,6 +1149,7 @@ pub(super) struct Trial {
     cells: Arc<Vec<Cell>>,
     pub(super) amount: f32,
     pub(super) kept: [V; 2],
+    pub(super) swung: ([V; 2], f32),
     /// What a top does to her skin in the near mesh.
     pub(super) still: Vec<V>,
     pub(super) uppers: [Option<([V; 2], f32)>; 2],
@@ -1105,7 +1159,7 @@ pub(super) struct Trial {
 #[cfg(test)]
 impl Trial {
     pub(super) fn new(levels: &[Arc<Level>], cells: Vec<Cell>) -> Trial {
-        Trial { body: Body::new(levels).unwrap(), tissue: Tissue::default(), cells: Arc::new(cells), amount: 1.0, kept: [[0.0; 3]; 2], still: Vec::new(), uppers: [None; 2], seconds: 1.0 / 30.0 }
+        Trial { body: Body::new(levels).unwrap(), tissue: Tissue::default(), cells: Arc::new(cells), amount: 1.0, kept: [[0.0; 3]; 2], swung: ([[0.0; 3]; 2], 1.0), still: Vec::new(), uppers: [None; 2], seconds: 1.0 / 30.0 }
     }
 
     pub(super) fn bones(&self, rest: &Rest, now: &Now) -> Vec<Place> {
@@ -1131,7 +1185,7 @@ impl Trial {
     pub(super) fn frame(&mut self, bones: &[Place], hands: Vec<Option<([V; 2], f32)>>) -> (f32, f32, Vec<V>) {
         let mut still: Vec<Vec<V>> = std::iter::once(&self.body.level).chain(self.body.others.iter().map(|o| &o.0)).map(|l| vec![[0.0; 3]; l.places.len()]).collect();
         if !self.still.is_empty() { still[0].clone_from(&self.still) }
-        let look = Look { seconds: self.seconds, bones: bones.to_vec(), hands, uppers: self.uppers, amount: self.amount, kept: self.kept, still, cells: self.cells.clone(), afresh: false, changed: false, tucks: false, stuck: Vec::new() };
+        let look = Look { seconds: self.seconds, bones: bones.to_vec(), hands, uppers: self.uppers, amount: self.amount, kept: self.kept, swung: self.swung, still, cells: self.cells.clone(), afresh: false, changed: false, tucks: false, stuck: Vec::new() };
         let (deep, out) = self.tissue.step(&self.body, &look);
         let ways = if self.tissue.moves { self.tissue.ways(&self.body, bones) } else { vec![[0.0; 3]; self.body.level.places.len()] };
         (deep, out, ways)
@@ -1144,7 +1198,7 @@ impl Trial {
         let still: Vec<Vec<V>> = std::iter::once(&body.level).chain(body.others.iter().map(|o| &o.0)).map(|l| vec![[0.0; 3]; l.places.len()]).collect();
         let ((ask, looks), (send, got)) = (mpsc::channel(), mpsc::channel());
         for stuck in [stuck, stuck, &[], &[]] {
-            ask.send(Look { seconds: 1.0 / 30.0, bones: bones.to_vec(), hands: Vec::new(), uppers: [None; 2], amount: 1.0, kept: [[0.0; 3]; 2], still: still.clone(), cells: Arc::default(), afresh: true, changed: false, tucks: false, stuck: stuck.to_vec() }).unwrap();
+            ask.send(Look { seconds: 1.0 / 30.0, bones: bones.to_vec(), hands: Vec::new(), uppers: [None; 2], amount: 1.0, kept: [[0.0; 3]; 2], swung: ([[0.0; 3]; 2], 1.0), still: still.clone(), cells: Arc::default(), afresh: true, changed: false, tucks: false, stuck: stuck.to_vec() }).unwrap();
         }
         drop(ask);
         work(&body, &looks, &send);
@@ -1156,6 +1210,9 @@ impl Trial {
     pub(super) fn fat_around(&self, bones: &[Place]) -> [[f32; 4]; 2] {
         self.body.flesh.fat_around(bones, &self.tissue.held, &self.body.breast, &self.body.left)
     }
+
+    /// Share of the swing that her bones leave to the tissue, and the cells of the cloth over her.
+    pub(super) fn keeps(&self) -> (f32, &[Cell]) { (holds_with(self.tissue.holds, self.amount), &self.cells) }
 
     pub(super) fn meets(&self) -> [[super::fat::Meets; 2]; 2] {
         self.tissue.fat.meets()

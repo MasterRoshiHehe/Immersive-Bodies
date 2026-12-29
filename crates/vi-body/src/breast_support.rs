@@ -77,7 +77,7 @@ pub(crate) fn size(body: Option<&BodyPreset>) -> f32 {
 }
 
 /// The breast sliders of the body menu, by the names they have in the file.
-pub const SLIDERS: [&str; 18] = [
+pub const SLIDERS: [&str; 20] = [
     "gcbreasts",
     "gcbreastheight",
     "gcbreastspacing",
@@ -91,6 +91,8 @@ pub const SLIDERS: [&str; 18] = [
     SOFTNESS,
     SETTLING,
     WEIGHT,
+    CLEAVAGE,
+    IN_TOP,
     UP,
     DOWN,
     FORWARD,
@@ -112,6 +114,9 @@ const BACK_FORTH: &str = "swing_back_forth";
 pub const LEFT_RIGHT: &str = "swing_left_right";
 /// Read once it is in `SLIDERS` (with its row in the outfit menu's `SHAPE`).
 pub const WEIGHT: &str = "weight";
+/// How far what the top leaves bare bounces, and what is in it.
+pub const CLEAVAGE: &str = "cleavage_bounce";
+pub const IN_TOP: &str = "top_bounce";
 
 type Sliders = BTreeMap<&'static str, f32>;
 
@@ -244,6 +249,8 @@ impl Fit {
             back: at(BACK),
             left_right: at(LEFT_RIGHT),
             weight: at(WEIGHT),
+            cleavage: at(CLEAVAGE),
+            in_top: at(IN_TOP),
         }
     }
 }

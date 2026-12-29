@@ -137,6 +137,7 @@ const DOWN: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 };
 /// Of the three swing-range sliders and physics.json.
 pub const SWING_RANGE: (f32, f32) = BodyPhysicsConfig::SWING_RANGE;
 pub const WEIGHT_RANGE: (f32, f32) = BodyPhysicsConfig::WEIGHT_RANGE;
+pub const TOPS_RANGE: (f32, f32) = BodyPhysicsConfig::TOPS_RANGE;
 /// Narrowest range the spring is made for (a stiffer one would need smaller steps); below it that way is held still.
 const MIN_RANGE: f32 = 0.05;
 /// The middle bone of each breast.
@@ -201,19 +202,21 @@ const FOLLOWERS: [(u32, usize, f32); 39] = [
 
 /// Breast, butt, breast softness and settling, butt height in mm, butt softness and settling, hand contact (1/0),
 /// forearm contact (1/0), hand push in mm, hand grip, hang, how much tops shape the breasts (`f32` bits). Read on the posing thread without a lock.
-static CONFIG: [AtomicU32; 23] = [const { AtomicU32::new(0) }; 23];
+static CONFIG: [AtomicU32; 25] = [const { AtomicU32::new(0) }; 25];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
 /// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), 1 for two layers over the chest, and
 /// how much the clothes hold the breasts up (`breast_support`, `f32` bits), then the bounce, softness, settling and sag of
 /// the worn top (not a number: none of its own), for each of `SKELS`.
-static ROOMS: [[AtomicU32; 14]; MAX_SETS] = [const {
+static ROOMS: [[AtomicU32; 16]; MAX_SETS] = [const {
     const NAN: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
     [
         AtomicU32::new(0x3F80_0000),
         AtomicU32::new(0x3F80_0000),
         AtomicU32::new(0),
         AtomicU32::new(0),
+        NAN,
+        NAN,
         NAN,
         NAN,
         NAN,
@@ -271,6 +274,8 @@ pub fn config() -> BodyPhysicsConfig {
         swing_back: v(20),
         arm_room: v(21) != 0.0,
         soft_tissue: v(22),
+        cleavage_bounce: v(23),
+        top_bounce: v(24),
         ..BodyPhysicsConfig::default()
     }
 }
@@ -302,6 +307,8 @@ pub fn set_config(cfg: BodyPhysicsConfig) {
         c.swing_back,
         flag(c.arm_room),
         c.soft_tissue,
+        c.cleavage_bounce,
+        c.top_bounce,
     ];
     for (cell, v) in CONFIG.iter().zip(all) {
         cell.store(v.to_bits(), Ordering::Relaxed);
@@ -736,6 +743,10 @@ pub(crate) fn swings_along(targets: &[Vec3], points: &[Vec3], cfg: &BodyPhysicsC
 
 #[cfg(test)]
 pub(crate) fn hers_now() -> BodyPhysicsConfig {
+    // What was tried 12-29 in the morning.
+    if std::env::var("HERS").is_ok_and(|v| v == "high") {
+        return BodyPhysicsConfig { breast: 1.5, softness: 0.45, settling: 0.0, sag: 0.535, swing_up: 3.0, swing_down: 0.0, swing_forward: 0.673, swing_back: 0.26, swing_left_right: 1.0, breast_weight: 1.0, ..BodyPhysicsConfig::default() };
+    }
     // Hers of 12-29, calmer already.
     if std::env::var("HERS").is_ok_and(|v| v == "calm") {
         return BodyPhysicsConfig { breast: 1.0, softness: 0.25, settling: 0.0, sag: 0.535, swing_up: 2.05117, swing_down: 0.0, swing_forward: 0.67347, swing_back: 0.26028, swing_left_right: 1.0, breast_weight: 2.31143, ..BodyPhysicsConfig::default() };
@@ -1756,9 +1767,11 @@ impl Set {
             }
             // What a tight top keeps of the swing goes to the skin that is bare beside it.
             if i < 2 {
-                let kept = crate::top_press::skin::soft::held_back();
-                let swing = if swung.len() > most { swung.scale(most / swung.len()) } else { swung }.scale(kept);
-                crate::top_press::skin::soft::keeps_back(i, [swing.x, swing.y, swing.z]);
+                use crate::top_press::skin::soft;
+                let kept = soft::kept_of(soft::held_back(), own.in_top.unwrap_or(cfg.top_bounce));
+                let all = if swung.len() > most { swung.scale(most / swung.len()) } else { swung };
+                let swing = all.scale(kept);
+                soft::keeps_back(i, [swing.x, swing.y, swing.z], [all.x, all.y, all.z], own.cleavage.unwrap_or(cfg.cleavage_bounce));
                 off = off.sub(swing);
             }
             let shown = off.len();
@@ -1866,6 +1879,8 @@ pub fn on_pose(skel: usize) {
         back: own(11),
         left_right: own(12),
         weight: own(13),
+        cleavage: own(14),
+        in_top: own(15),
     };
     let way: [f32; 6] = std::array::from_fn(|n| f32::from_bits(PRESSES[i][n].load(Ordering::Relaxed)));
     let press = Press { way: [[way[0], way[1], way[2]], [way[3], way[4], way[5]]] };
@@ -1944,7 +1959,7 @@ fn refresh_with(skels: &[(usize, Room)], index_of: impl Fn(usize, u32) -> Option
             at.store(v.to_bits(), Ordering::Relaxed);
         }
         let m = room.motion;
-        let all = [m.bounce, m.softness, m.settling, m.sag, m.up, m.down, m.forward, m.back, m.left_right, m.weight];
+        let all = [m.bounce, m.softness, m.settling, m.sag, m.up, m.down, m.forward, m.back, m.left_right, m.weight, m.cleavage, m.in_top];
         let motion = all.iter().zip(&ROOMS[i][4..]).fold(false, |new, (v, at)| {
             let bits = v.unwrap_or(f32::NAN).to_bits();
             at.swap(bits, Ordering::Relaxed) != bits || new
@@ -3851,6 +3866,23 @@ mod tests {
                 spent += start.elapsed();
             }
             eprintln!("inner {inner}: {:.2} us a pose", spent.as_secs_f64() * 1e6 / runs as f64);
+        }
+    }
+}
+#[cfg(test)]
+mod amp {
+    use super::*;
+    /// Up and down of a free breast while she runs, mm, for some settings.
+    #[test]
+    fn amp_up_down() {
+        let n = 30 * 8;
+        let to: Vec<Vec3> = (0..n).map(|k| { let t = k as f32 / 30.0; Vec3::new(0.0, 0.0, 0.035 * (std::f32::consts::TAU * 2.8 * t).sin()) }).collect();
+        let at: Vec<Vec3> = (0..n).map(|_| Vec3::new(0.0, -0.12, 0.0)).collect();
+        let c = |bounce: f32, soft: f32, up: f32, down: f32, weight: f32| BodyPhysicsConfig { breast: bounce, softness: soft, settling: 0.0, sag: 0.535, swing_up: up, swing_down: down, swing_forward: 0.67, swing_back: 0.26, swing_left_right: 1.0, breast_weight: weight, ..Default::default() };
+        for (b, s, u, d, w) in [(1.0,0.25,3.0,0.0,2.311),(1.0,0.25,1.0,0.0,2.311),(1.0,0.25,3.0,1.0,2.311),(1.0,0.25,3.0,1.0,1.0),(1.5,0.45,2.0,1.0,1.5),(1.5,0.45,3.0,1.0,1.5),(1.5,0.45,3.0,0.5,1.0),(2.0,0.45,3.0,1.0,1.0),(1.5,0.25,3.0,0.0,2.311),(1.5,0.25,3.0,0.0,1.0),(1.5,0.45,3.0,0.0,1.0),(1.5,0.45,1.0,3.0,1.0)] {
+            let o = swings_along(&to, &at, &c(b, s, u, d, w), 1.0);
+            let z: Vec<f32> = o[n / 2..].iter().map(|p| p.z * 1e3).collect();
+            println!("AMP bounce {b} soft {s} up {u} down {d} weight {w}: up {:.0} down {:.0}", z.iter().fold(0.0f32, |a, b| a.max(*b)), z.iter().fold(0.0f32, |a, b| a.min(*b)));
         }
     }
 }

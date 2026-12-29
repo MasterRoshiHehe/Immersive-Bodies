@@ -54,6 +54,12 @@ pub(crate) fn chosen_bare() -> bool {
     BARE.load(Ordering::Acquire)
 }
 
+/// For a mod that takes clothes off piece by piece: bare is what was chosen, no shower. The first garment ends it.
+#[unsafe(no_mangle)]
+pub extern "C" fn vi_body_chosen_bare() {
+    BARE.store(true, Ordering::Release);
+}
+
 /// What she wears now: once nothing is taken off any more, a garment means something dressed her, and that stays.
 pub(crate) fn note_worn(has_garment: bool, now: u64) {
     if has_garment && BARE.load(Ordering::Acquire) && !stripping(now) {

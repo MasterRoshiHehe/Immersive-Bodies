@@ -3962,6 +3962,9 @@ pub struct BodyPhysicsConfig {
     /// How heavy the breasts feel when they bounce ([`Self::WEIGHT_RANGE`], 1 = as before). Heavier swings as fast, drops
     /// hard and rises less; lighter is quicker and smaller. The swing ranges stay the limit.
     pub breast_weight: f32,
+    /// How far what a top leaves bare of her breasts bounces ([`Self::TOPS_RANGE`]), and how far what is in the top does.
+    pub cleavage_bounce: f32,
+    pub top_bounce: f32,
     /// How soft the tissue of her bare breasts is: it gives under her hands, bulges beside them and wobbles. 0 switches it off.
     pub soft_tissue: f32,
 }
@@ -3992,6 +3995,8 @@ impl Default for BodyPhysicsConfig {
             swing_forward: 1.0,
             swing_back: 1.0,
             breast_weight: 1.0,
+            cleavage_bounce: 1.0,
+            top_bounce: 1.0,
             soft_tissue: 0.0,
         }
     }
@@ -4004,6 +4009,8 @@ impl BodyPhysicsConfig {
     pub const SWING_RANGE: (f32, f32) = (0.0, 3.0);
     /// Of the breasts' weight: a quarter to four times as heavy.
     pub const WEIGHT_RANGE: (f32, f32) = (0.25, 4.0);
+    /// Of the bounce above a top and in it: none, as the top holds them, up to three times that.
+    pub const TOPS_RANGE: (f32, f32) = (0.0, 3.0);
     /// 2: the sag is what shows. Before, the game's bra that she always has on below held 0.8 of it up.
     const VERSION: u32 = 2;
     const SHOWN_BEFORE_2: f32 = 0.2;
@@ -4046,6 +4053,8 @@ impl BodyPhysicsConfig {
             swing_forward: swing(self.swing_forward, back_forth),
             swing_back: swing(self.swing_back, back_forth),
             breast_weight: fix(self.breast_weight, Self::WEIGHT_RANGE.0, Self::WEIGHT_RANGE.1, 1.0),
+            cleavage_bounce: fix(self.cleavage_bounce, Self::TOPS_RANGE.0, Self::TOPS_RANGE.1, 1.0),
+            top_bounce: fix(self.top_bounce, Self::TOPS_RANGE.0, Self::TOPS_RANGE.1, 1.0),
             soft_tissue: fix(self.soft_tissue, 0.0, 1.0, 0.0),
         }
     }
@@ -4130,7 +4139,7 @@ impl Default for WorkoutConfig {
             fat_preset: String::new(),
             muscular_fat_preset: String::new(),
             default_breasts: 0.25,
-            days: 14.0,
+            days: 30.0,
             minutes: 30.0,
             skin_maps: SkinMaps::default(),
         }

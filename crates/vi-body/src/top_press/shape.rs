@@ -664,11 +664,14 @@ pub fn opens_below(cells: &[Cell; N], points: &[MadePoint; N]) -> f32 {
     ease((front - OPEN_FRONT.0) / OPEN_FRONT.1) * ease((below - OPEN_BELOW.0) / OPEN_BELOW.1)
 }
 
-/// How much a top this tight pushes a breast up, 0 to 1: only one that covers all of it, front and underside.
-fn pushes(cells: &[Cell; N], points: &[MadePoint; N], tight: f32) -> f32 {
+/// How much a top this tight pushes a breast up, 0 to 1: only one that covers all of it, front and underside. And how much it brings
+/// it to her body: any that covers some of its front.
+fn pushes(cells: &[Cell; N], points: &[MadePoint; N], tight: f32) -> [f32; 3] {
     let (over, all) = points.iter().zip(cells).filter(|((p, ..), _)| p[1] < -0.06 && (0.02..0.14).contains(&p[0].abs()) && (PUSHED.0..PUSHED.1).contains(&p[2]))
         .fold((0.0, 0.0), |(sum, all), (p, c)| (sum + if c.height.is_some() { p.2 * c.wide } else { 0.0 }, all + p.2));
-    ease((over / f32::max(all, 1e-9) - PUSH_COVERS.0) / PUSH_COVERS.1) * ((tight - PUSH_TIGHT.0) / PUSH_TIGHT.1).clamp(0.0, 1.0)
+    #[cfg(test)]
+    if std::env::var("COVERS").is_ok() { let any = points.iter().zip(cells).filter(|((p, ..), _)| p[1] < -0.06 && (0.02..0.14).contains(&p[0].abs()) && (PUSHED.0..PUSHED.1).contains(&p[2])).map(|(p, c)| if c.height.is_some() { p.2 } else { 0.0 }).sum::<f32>(); println!("LIVE covers {:.2} any {:.2} tight {tight:.2}", over / all, any / all) }
+    [PUSH_COVERS, BRINGS_FROM, FLAT_FROM].map(|(from, over_so_much)| ease((over / f32::max(all, 1e-9) - from) / over_so_much) * ((tight - PUSH_TIGHT.0) / PUSH_TIGHT.1).clamp(0.0, 1.0))
 }
 
 /// Two garments over one place: the closer cloth counts, and a bare place has the nearer edge.
@@ -1012,6 +1015,12 @@ pub struct Field {
     /// How much it pushes them up, 0..1: a small top that covers all of a breast presses it to the body, in from the side, and what
     /// finds no room there stands high and round above.
     pushes: [f32; 2],
+    /// How much it brings them to her body, 0..1: every small top does.
+    brings: [f32; 2],
+    /// By how much of her front is under it: a few triangles of cloth press her flat hardly at all.
+    flat: [f32; 2],
+    /// How far she comes out where there is room for what that takes: above, and beside when nothing presses her there.
+    fills: [f32; 2],
 }
 
 impl Field {
@@ -1019,7 +1028,8 @@ impl Field {
     pub fn solve(cells: &Cells, tight: f32, size: f32) -> Field {
         let size = size.clamp(0.5, 4.0);
         let tight = tight.clamp(0.0, MOST_TIGHT);
-        let mut out = Field { way: [[0.0; N]; 2], high: [(OVER_EDGE * tight).min(ROLL_MOST); 2], goes_in: [1.0; 2], closed: [0.0; 2], less: [0.0; 2], spread: [0.0; 2], meets: [0.0; 2], between: [0.0; 2], settles: [0.0; 2], rises: [1.0; 2], tight, size, alone: false, carries: 0.0, pushes: [pushes(&cells[0], &LEFT, tight), pushes(&cells[1], &RIGHT, tight)], opens: (opens_below(&cells[0], &LEFT) + opens_below(&cells[1], &RIGHT)) / 2.0 };
+        let [left, right] = [(&cells[0], &LEFT), (&cells[1], &RIGHT)].map(|(c, p)| { pushes(c, p, tight) });
+        let mut out = Field { way: [[0.0; N]; 2], high: [(OVER_EDGE * tight).min(ROLL_MOST); 2], goes_in: [1.0; 2], closed: [0.0; 2], less: [0.0; 2], spread: [0.0; 2], meets: [0.0; 2], between: [0.0; 2], settles: [0.0; 2], rises: [1.0; 2], tight, size, alone: false, carries: 0.0, pushes: [left[0], right[0]], brings: [left[1], right[1]], flat: [left[2], right[2]], fills: [0.0; 2], opens: (opens_below(&cells[0], &LEFT) + opens_below(&cells[1], &RIGHT)) / 2.0 };
         for (side, points) in [&LEFT, &RIGHT].into_iter().enumerate() {
             let cells = &cells[side];
             let deep = deep(tight, size);
@@ -1263,16 +1273,18 @@ impl Field {
         let with = |v: [f32; 2]| {
             let mut f = self;
             for side in 0..2 {
-                f.high[side] = least + (most - least).max(0.0) * v[side].max(0.0);
+                f.high[side] = least + (most - least).max(0.0) * v[side].clamp(0.0, 1.0);
+                f.fills[side] = FILLS / f.size.max(1.0) * (v[side] - 1.0).max(0.0);
                 f.settles[side] = SETTLES * (-v[side]).max(0.0);
             }
             f
         };
-        let (mut low, mut high) = ([-1.0f32; 2], [1.0f32; 2]);
+        let (mut low, mut high) = ([-1.0f32; 2], self.brings.map(|b| if b > 0.0 && !self.alone { 2.0f32 } else { 1.0 }));
+        let taken = [0, 1].map(|s| self.taken(s));
         for _ in 0..KEEP_ROUNDS {
             let mid = std::array::from_fn(|s| (low[s] + high[s]) / 2.0);
             let grown = grows(&with(mid));
-            (0..2).for_each(|s| if grown[s] < 0.0 { low[s] = mid[s] } else { high[s] = mid[s] });
+            (0..2).for_each(|s| if grown[s] < taken[s] { low[s] = mid[s] } else { high[s] = mid[s] });
         }
         self = with(std::array::from_fn(|s| (low[s] + high[s]) / 2.0));
         self
@@ -1281,6 +1293,21 @@ impl Field {
     /// How far bare skin goes back here, for the roll beside the cloth to be made of her own volume.
     pub fn settle(&self, held: Held, cell: Cell, inner: f32) -> f32 {
         if cell.height.is_some() { 0.0 } else { self.settles[held.side] * held.gives * ease((cell.edge - SETTLES_FROM) / SETTLES_OVER) * (1.0 - inner) }
+    }
+
+    /// How much of her there is less in front for being brought to her body (as made, cubic metres).
+    fn taken(&self, side: usize) -> f32 {
+        if self.alone { return 0.0 }
+        let by = BRINGS_BACK * self.brings[side] * self.flat[side] * (self.size - ROLL_NONE).clamp(0.0, 1.0) / self.size.max(1.0);
+        [&LEFT, &RIGHT][side].iter().map(|p| gives(p.3) * p.2 * (-p.1[1]).max(0.0) * by).sum()
+    }
+
+    /// How far any place comes out for that.
+    pub fn filled(&self, (at, faces): (V, V), held: Held) -> f32 {
+        let most = self.fills[held.side];
+        if most <= 0.0 { return 0.0 }
+        let beside = ease((faces[0] * at[0].signum() - 0.25) / 0.4) * (1.0 - self.pushes[held.side]);
+        most * held.swells * above(at).max(beside).max(inner(at, faces) * PUSH_BETWEEN)
     }
 
     /// How much of the way to the other breast this one is pressed.
@@ -1326,10 +1353,11 @@ impl Field {
             // The middle of the skin moves this far; the bone holds only a share of that skin.
             let w = mul(sum, size / held.max(all * 0.2));
             let push = if self.alone { 0.0 } else { self.pushes[side] * big };
+            let bring = if self.alone { 0.0 } else { self.brings[side] * big };
             let aside = (OPEN_ASIDE * open - PUSH_IN * push) * points[0].0[0].signum();
             let w = mul(w, (MOST_BONE / len(w).max(1e-9)).min(1.0));
             // Pushed to the middle they are not let out to the sides by what presses there.
-            let w = add([w[0] * (1.0 - push), w[1], w[2]], [aside, PUSH_BACK * push, (LIFTS * self.carries * big).max(OPEN_LIFTS * open).max(PUSH_LIFTS * push)]);
+            let w = add([w[0] * (1.0 - push), w[1], w[2]], [aside, BRINGS_BACK * bring, (LIFTS * self.carries * big).max(OPEN_LIFTS * open).max(PUSH_LIFTS * push)]);
             way[side] = [dot(turn[0], w), dot(turn[1], w), dot(turn[2], w)];
         }
         Press { way }
@@ -1359,9 +1387,13 @@ const PUSH_TIGHT: (f32, f32) = (0.90, 0.85);
 /// out above, there, and so much of it between them.
 const PUSH_LIFTS: f32 = 0.055;
 const PUSH_IN: f32 = 0.016;
-const PUSH_BACK: f32 = 0.034;
+/// A small top of any kind brings them so far to her body: one that covers this share of the front, over so much more all the way.
+const BRINGS_BACK: f32 = 0.058;
+const BRINGS_FROM: (f32, f32) = (0.02, 0.10);
+const FLAT_FROM: (f32, f32) = (0.05, 0.35);
+const FILLS: f32 = 0.045;
 const PUSH_UP: [f32; 4] = [0.275, 0.035, 0.375, 0.045];
-const PUSH_BETWEEN: f32 = 0.5;
+const PUSH_BETWEEN: f32 = 0.8;
 const PUSH_MORE: f32 = 0.040;
 const PUSH_ROUND: f32 = 0.032;
 /// The breast bones go no further than this for a top.
