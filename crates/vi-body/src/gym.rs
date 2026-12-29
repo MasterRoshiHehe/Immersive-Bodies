@@ -8,17 +8,24 @@
 use body_core::{GymSeen, MuscleGroups, WorkoutProgress, WorkoutSave};
 use serde_json::Value;
 
+use crate::workout::IN_SHAPE;
+
 /// In the order of `WORKOUT_LEADS` and `MuscleGroup::ALL`, as the script spells them.
 const LEADS: [&str; 2] = ["lucia", "jason"];
 const GROUPS: [&str; 5] = ["legs", "chest", "arms", "back", "waist"];
 /// A group keeps everything for this many days after it was trained.
 const REST_DAYS: f32 = 3.0;
 const DEFAULT_FADE_DAYS: f32 = 60.0;
+/// Shares of a workout the game counted: for the groups that were trained most, and for those that were not at all.
+const MOST: f32 = 1.5;
+const LEAST: f32 = 0.5;
+/// Closer than this is the same.
+const NEAR: f32 = 1e-4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Feed {
     pub on: bool,
-    /// Days from full to nothing. 0: nothing fades.
+    /// Days from full back to in shape. 0: nothing fades.
     pub fade_days: f32,
     pub totals: [[f32; 5]; 2],
 }
@@ -35,8 +42,11 @@ pub(crate) fn parse(text: &str) -> Option<Feed> {
     })
 }
 
-/// Takes over what was trained since the last look. `level` is how far the game's own strength is (`0.0..=1.0`).
-/// Returns whether something changed that is worth a line in the log.
+/// Takes over what was trained since the last look. `level` is how far the game's own strength takes the body
+/// (`0.0..=IN_SHAPE`). Returns whether something changed that is worth a line in the log.
+///
+/// Until the game's strength is full its workouts build the body: the groups that were trained since the last one get the
+/// most of it, the others a third of that. From then on each exercise sculpts its own groups, up to the full preset.
 pub(crate) fn take(save: &mut WorkoutSave, on: bool, totals: [f32; 5], level: f32) -> bool {
     if !on {
         return save.now.groups.as_mut().is_some_and(|g| std::mem::take(&mut g.on));
@@ -46,47 +56,68 @@ pub(crate) fn take(save: &mut WorkoutSave, on: bool, totals: [f32; 5], level: f3
     let muscle = save.now.muscle;
     let groups = save.now.groups.get_or_insert(MuscleGroups { on: true, shown: [muscle; 5], trained: [level; 5], idle: [0.0; 5] });
     groups.on = true;
-    let seen = save.gym.get_or_insert(GymSeen { totals, level, reported: false });
+    let seen = save.gym.get_or_insert(GymSeen { totals, level, since: [0.0; 5] });
     if began {
         seen.level = level;
+        seen.since = [0.0; 5];
     }
     let mut changed = began;
+    // An exercise that filled the game's strength up still belongs to that workout.
+    let sculpts = seen.level >= IN_SHAPE - NEAR;
     for i in 0..5 {
         // Smaller than before: the script's own file was deleted.
         let gain = totals[i] - seen.totals[i];
         if gain > 0.0 {
-            groups.trained[i] = (groups.trained[i] + gain).min(1.0);
+            if sculpts {
+                groups.trained[i] = (groups.trained[i] + gain * (1.0 - IN_SHAPE)).min(1.0);
+            } else {
+                seen.since[i] += gain;
+            }
             groups.idle[i] = 0.0;
-            seen.reported = true;
             changed = true;
         }
     }
     seen.totals = totals;
-    // The game counted a workout nobody told us about: there is no telling what was trained, so everything gets it.
-    let rise = level - seen.level;
-    if rise > 1e-4 {
-        if !seen.reported {
-            for i in 0..5 {
-                groups.trained[i] = (groups.trained[i] + rise).min(1.0);
-                groups.idle[i] = 0.0;
-            }
+    let change = level - seen.level;
+    if change > NEAR {
+        let most = seen.since.iter().fold(0.0, |a: f32, &b| a.max(b));
+        for (trained, since) in groups.trained.iter_mut().zip(seen.since) {
+            // Nobody told us what was trained: everything gets the same.
+            let share = if most > 0.0 { LEAST + (MOST - LEAST) * since / most } else { 1.0 };
+            *trained = trained.max((*trained + change * share).min(IN_SHAPE));
         }
-        seen.reported = false;
+    } else if change < -NEAR {
+        // The game takes its workouts back. A group below its level keeps its distance, sculpted muscle stays on top.
+        for trained in &mut groups.trained {
+            *trained = (*trained + change * (*trained / seen.level).min(1.0)).max(0.0);
+        }
+    }
+    if change.abs() > NEAR {
+        seen.since = [0.0; 5];
         changed = true;
     }
     seen.level = level;
     changed
 }
 
-/// `days` went by.
-pub(crate) fn fade(now: &mut WorkoutProgress, fade_days: f32, days: f32) {
-    let Some(g) = now.groups.as_mut().filter(|g| g.on) else { return };
+/// `days` went by. A group that is as far as the game's strength never falls below it here: the game takes that part back
+/// by itself. One that lags behind it can fade all the way, but only once the game's strength is full.
+pub(crate) fn fade(save: &mut WorkoutSave, fade_days: f32, days: f32) {
+    let Some(level) = save.gym.map(|s| s.level) else { return };
+    let Some(g) = save.now.groups.as_mut().filter(|g| g.on) else { return };
     for (trained, idle) in g.trained.iter_mut().zip(&mut g.idle) {
         let before = *idle;
         *idle = (before + days).min(1_000.0);
+        let floor = if *trained >= level - NEAR {
+            level.min(*trained)
+        } else if level >= IN_SHAPE - NEAR {
+            0.0
+        } else {
+            continue;
+        };
         if fade_days > 0.0 {
             let over = (*idle - before.max(REST_DAYS)).max(0.0);
-            *trained = (*trained - over / fade_days).max(0.0);
+            *trained = (*trained - over * (1.0 - IN_SHAPE) / fade_days).max(floor);
         }
     }
 }
@@ -129,66 +160,107 @@ mod tests {
         }
     }
 
+    fn trained(s: &WorkoutSave) -> [f32; 5] {
+        s.now.groups.unwrap().trained
+    }
+
     #[test]
-    fn an_exercise_only_trains_its_own_groups() {
-        let mut s = WorkoutSave { now: WorkoutProgress { muscle: 0.2, ..Default::default() }, ..Default::default() };
+    fn up_to_the_games_best_every_workout_goes_mostly_to_what_was_trained() {
+        let mut s = WorkoutSave { now: WorkoutProgress { muscle: 0.1, ..Default::default() }, ..Default::default() };
         let mut totals = [5.0, 0.0, 0.0, 0.0, 0.0];
-        assert!(take(&mut s, true, totals, 0.3));
-        let g = s.now.groups.unwrap();
-        near(g.shown, [0.2; 5]);
-        near(g.trained, [0.3; 5]);
-        assert!(!take(&mut s, true, totals, 0.3), "nothing new");
+        assert!(take(&mut s, true, totals, 0.2));
+        near(s.now.groups.unwrap().shown, [0.1; 5]);
+        near(trained(&s), [0.2; 5]);
+        assert!(!take(&mut s, true, totals, 0.2), "nothing new");
 
         totals[0] += 0.05;
         totals[4] += 0.025;
-        assert!(take(&mut s, true, totals, 0.3));
-        near(s.now.groups.unwrap().trained, [0.35, 0.3, 0.3, 0.3, 0.325]);
-        // The game counts the same exercise: it is not given twice.
-        assert!(take(&mut s, true, totals, 0.34));
-        near(s.now.groups.unwrap().trained, [0.35, 0.3, 0.3, 0.3, 0.325]);
-        // A workout nobody reported goes to everything.
-        assert!(take(&mut s, true, totals, 0.38));
-        near(s.now.groups.unwrap().trained, [0.39, 0.34, 0.34, 0.34, 0.365]);
-        // The game's level going down takes nothing by itself, and a deleted file neither gives nor takes.
-        take(&mut s, true, [0.0; 5], 0.1);
-        near(s.now.groups.unwrap().trained, [0.39, 0.34, 0.34, 0.34, 0.365]);
-        totals = [0.0, 9.0, 0.0, 0.0, 0.0];
-        take(&mut s, true, totals, 0.1);
-        assert_eq!(s.now.groups.unwrap().trained[1], 1.0, "never more than full");
+        assert!(take(&mut s, true, totals, 0.2));
+        near(trained(&s), [0.2; 5]);
+        assert!(take(&mut s, true, totals, 0.24));
+        near(trained(&s), [0.26, 0.22, 0.22, 0.22, 0.24]);
+        // The next one has nothing to do with that exercise.
+        assert!(take(&mut s, true, totals, 0.28));
+        near(trained(&s), [0.30, 0.26, 0.26, 0.26, 0.28]);
+        // Never past in shape, however much one group was trained.
+        totals[0] += 0.05;
+        take(&mut s, true, totals, 0.4);
+        near(trained(&s), [0.4, 0.32, 0.32, 0.32, 0.34]);
+        // A deleted file neither gives nor takes.
+        assert!(!take(&mut s, true, [0.0; 5], 0.4));
+    }
+
+    #[test]
+    fn past_the_games_best_each_exercise_sculpts_its_own_groups() {
+        let mut s = WorkoutSave::default();
+        take(&mut s, true, [0.0; 5], 0.4);
+        assert!(take(&mut s, true, [0.05, 0.0, 0.0, 0.0, 0.025], 0.4));
+        near(trained(&s), [0.43, 0.4, 0.4, 0.4, 0.415]);
+        take(&mut s, true, [1.0, 0.0, 0.0, 0.0, 0.025], 0.4);
+        near(trained(&s), [1.0, 0.4, 0.4, 0.4, 0.415]);
+        take(&mut s, true, [9.0, 0.0, 0.0, 0.0, 0.025], 0.4);
+        assert_eq!(trained(&s)[0], 1.0, "never more than full");
+    }
+
+    #[test]
+    fn what_the_game_takes_back_goes_from_every_group_and_leaves_the_sculpted_part() {
+        let mut s = WorkoutSave::default();
+        take(&mut s, true, [0.0; 5], 0.4);
+        s.now.groups.as_mut().unwrap().trained = [0.8, 0.4, 0.2, 0.0, 0.5];
+        take(&mut s, true, [0.0; 5], 0.3);
+        near(trained(&s), [0.7, 0.3, 0.15, 0.0, 0.4]);
+        // No sculpting below the game's best.
+        take(&mut s, true, [0.05, 0.0, 0.0, 0.0, 0.0], 0.3);
+        near(trained(&s), [0.7, 0.3, 0.15, 0.0, 0.4]);
+        take(&mut s, true, [0.05, 0.0, 0.0, 0.0, 0.0], 0.4);
+        near(trained(&s), [0.7, 0.35, 0.2, 0.05, 0.4]);
+        for level in [0.3, 0.2, 0.1, 0.0] {
+            take(&mut s, true, [0.05, 0.0, 0.0, 0.0, 0.0], level);
+        }
+        near(trained(&s), [0.3, 0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
     fn switched_off_it_keeps_what_was_trained() {
         let mut s = WorkoutSave::default();
-        assert!(!take(&mut s, false, [1.0; 5], 0.5));
+        assert!(!take(&mut s, false, [1.0; 5], 0.4));
         assert_eq!(s, WorkoutSave::default(), "nothing is written before it was ever used");
-        take(&mut s, true, [0.0; 5], 0.5);
-        take(&mut s, true, [0.1, 0.0, 0.0, 0.0, 0.0], 0.5);
-        assert!(take(&mut s, false, [0.1, 0.0, 0.0, 0.0, 0.0], 0.5));
+        take(&mut s, true, [0.0; 5], 0.2);
+        take(&mut s, true, [0.1, 0.0, 0.0, 0.0, 0.0], 0.2);
+        assert!(take(&mut s, false, [0.1, 0.0, 0.0, 0.0, 0.0], 0.2));
         assert!(!s.now.groups.unwrap().on);
         // What the level gained meanwhile is not given to the groups.
-        take(&mut s, true, [0.1, 0.0, 0.0, 0.0, 0.0], 0.8);
-        near(s.now.groups.unwrap().trained, [0.6, 0.5, 0.5, 0.5, 0.5]);
+        take(&mut s, true, [0.1, 0.0, 0.0, 0.0, 0.0], 0.4);
+        near(trained(&s), [0.2; 5]);
     }
 
     #[test]
-    fn a_group_fades_after_its_rest() {
+    fn a_group_fades_after_its_rest_but_only_back_to_in_shape() {
         let mut s = WorkoutSave::default();
-        take(&mut s, true, [0.0; 5], 0.5);
+        take(&mut s, true, [0.0; 5], 0.4);
+        s.now.groups.as_mut().unwrap().trained = [1.0, 0.7, 0.4, 0.2, 0.7];
         for _ in 0..30 {
-            fade(&mut s.now, 60.0, 0.1);
+            fade(&mut s, 60.0, 0.1);
         }
-        near(s.now.groups.unwrap().trained, [0.5; 5]);
-        fade(&mut s.now, 60.0, 2.0);
-        near(s.now.groups.unwrap().trained, [0.5 - 2.0 / 60.0; 5]);
-        take(&mut s, true, [0.05, 0.0, 0.0, 0.0, 0.0], 0.5);
-        fade(&mut s.now, 60.0, 4.0);
-        let g = s.now.groups.unwrap().trained;
-        assert!((g[0] - (0.55 - 3.0 / 60.0)).abs() < 1e-5 && (g[1] - (0.5 - 6.0 / 60.0)).abs() < 1e-5, "{g:?}");
-        let before = s.now.groups.unwrap().trained;
-        fade(&mut s.now, 0.0, 50.0);
-        assert_eq!(s.now.groups.unwrap().trained, before, "0 days: nothing fades");
-        fade(&mut s.now, 60.0, 500.0);
-        near(s.now.groups.unwrap().trained, [0.0; 5]);
+        near(trained(&s), [1.0, 0.7, 0.4, 0.2, 0.7]);
+        fade(&mut s, 60.0, 10.0);
+        near(trained(&s), [0.9, 0.6, 0.4, 0.1, 0.6]);
+        take(&mut s, true, [0.0, 0.0, 0.0, 0.0, 0.05], 0.4);
+        fade(&mut s, 60.0, 5.0);
+        near(trained(&s), [0.85, 0.55, 0.4, 0.05, 0.61]);
+        let before = trained(&s);
+        fade(&mut s, 0.0, 50.0);
+        assert_eq!(trained(&s), before, "0 days: nothing fades");
+        fade(&mut s, 60.0, 500.0);
+        near(trained(&s), [0.4, 0.4, 0.4, 0.0, 0.4]);
+    }
+
+    #[test]
+    fn below_the_games_best_only_sculpted_muscle_fades_here() {
+        let mut s = WorkoutSave::default();
+        take(&mut s, true, [0.0; 5], 0.2);
+        s.now.groups.as_mut().unwrap().trained = [0.5, 0.2, 0.1, 0.0, 0.3];
+        fade(&mut s, 60.0, 500.0);
+        near(trained(&s), [0.2, 0.2, 0.1, 0.0, 0.2]);
     }
 }
