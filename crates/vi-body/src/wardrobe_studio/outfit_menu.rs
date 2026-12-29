@@ -398,6 +398,9 @@ pub(super) struct Menu {
     save: Option<(Job, u64)>,
     job: Option<(u32, Job, u64)>,
     trunk: Option<Run>,
+    glance: Option<trunk::Glance>,
+    /// The game's page was asked what is in the trunk.
+    glanced: bool,
     in_trunk: HashMap<u32, bool>,
     leaving: Option<(Leaving, u64)>,
     told_game: bool,
@@ -598,6 +601,8 @@ impl Menu {
             save: None,
             job: None,
             trunk: None,
+            glance: None,
+            glanced: false,
             in_trunk: HashMap::new(),
             leaving: None,
             told_game: false,
@@ -1003,10 +1008,13 @@ impl Menu {
                 self.page = None;
                 self.try_on(None);
             }
-            ("page", Some(Row::Saved | Row::Bought | Row::Games)) => {
+            ("page", Some(Row::Saved | Row::Trunk | Row::Bought | Row::Games)) => {
                 self.try_on(None);
                 (self.tab, self.page) = (0, row);
                 self.search.clear();
+                if matches!(row, Some(Row::Saved | Row::Trunk)) {
+                    self.look_into_trunk(now);
+                }
             }
             ("page", Some(Row::Shape(item))) if self.shaped(item).is_some() => {
                 self.try_on(None);
@@ -1240,6 +1248,11 @@ impl Menu {
         outfits::free_number(&taken, label)
     }
 
+    /// The game's page is in use, and its stand-in with it.
+    fn is_at_page(&self) -> bool {
+        self.trunk.is_some() || self.glance.is_some()
+    }
+
     fn is_busy(&self) -> bool {
         self.save.is_some() || self.job.is_some() || self.trunk.is_some()
     }
@@ -1255,7 +1268,8 @@ impl Menu {
             self.from = Some(slot);
             return None;
         }
-        if self.is_busy() {
+        // To save or to rename does not need the page, so that need not wait for the look into the trunk.
+        if self.is_busy() || (what == "trunk" && self.is_at_page()) {
             return Some("One moment, the last one is not done yet.".to_owned());
         }
         if what == "save" {
@@ -1422,10 +1436,39 @@ impl Menu {
         }
         self.name_ahead();
         let mut said = self.tick_trunk(now);
+        said = self.tick_glance(now).or(said);
         said = self.tick_dress(now).or(said);
         said = self.tick_save(now).or(said);
         self.tick_leave(in_wardrobe, now);
         said
+    }
+
+    /// Asks the game's page, once, which saved outfits are in the trunk. If that fails, the next time a page is opened again.
+    fn look_into_trunk(&mut self, now: u64) {
+        if self.glanced || self.away || self.is_busy() || self.is_at_page() || self.is_leaving() {
+            return;
+        }
+        let item = |slot: u32| SAVED_SLOTS.iter().find(|(s, _)| *s == slot).map(|(_, i)| *i);
+        let rows = data::outfit_rows(&self.saved).into_iter().filter(|s| s.look.is_some());
+        let wanted: Vec<_> = rows.map(|s| (s.slot, item(s.slot), s.label)).collect();
+        if !wanted.is_empty() {
+            (self.glanced, self.glance) = (true, Some(trunk::Glance::new(wanted, now)));
+        }
+    }
+
+    fn tick_glance(&mut self, now: u64) -> Option<String> {
+        let mut glance = self.glance.take()?;
+        let Some(known) = glance.tick(&trunk::Live(|_: &Look| false), now) else {
+            self.glance = Some(glance);
+            return None;
+        };
+        self.stand_in.start_over();
+        self.glanced = known.is_some();
+        match known {
+            Some(known) => self.in_trunk.extend(known),
+            None => return Some("The wardrobe did not say what is in the trunk.".to_owned()),
+        }
+        None
     }
 
     fn tick_trunk(&mut self, now: u64) -> Option<String> {
@@ -1469,7 +1512,7 @@ impl Menu {
         }
         // The page dresses its stand-in itself while the trunk is filled.
         let stand_in = clothes::wardrobe_preview_ped();
-        if let Some(ped) = stand_in.filter(|_| self.trunk.is_none()) {
+        if let Some(ped) = stand_in.filter(|_| !self.is_at_page()) {
             let look = self.trial.as_ref().unwrap_or(&self.want);
             // What cannot be shown on trial is no news: the player hears of it when it is chosen.
             refused = self.stand_in.tick(ped, look, &goes, now).filter(|_| self.trial.is_none());
@@ -1539,7 +1582,7 @@ impl Menu {
     fn tick_leave(&mut self, in_wardrobe: bool, now: u64) {
         let Some((how, since)) = self.leaving else { return };
         let late = now.saturating_sub(since) > CLOSE_MS + SAVE_MS;
-        if !late && (self.trunk.is_some() || self.save.is_some() || self.job.is_some()) {
+        if !late && (self.is_at_page() || self.save.is_some() || self.job.is_some()) {
             return;
         }
         if how == Leaving::WithPage && in_wardrobe && !self.away {
@@ -1646,6 +1689,7 @@ impl Menu {
         put("find", &self.search);
         put("page", match self.open_page() {
             Some(Row::Saved) => SAVED_OUTFITS,
+            Some(Row::Trunk) => TRUNK_OUTFITS,
             Some(Row::Bought) => BOUGHT_OUTFITS,
             Some(Row::Games) => GAMES_OUTFITS,
             Some(_) => BREAST_SHAPE,
@@ -1665,6 +1709,8 @@ impl Menu {
             "Asking the wardrobe about the trunk"
         } else if self.save.is_some() || self.job.is_some() {
             "Saving"
+        } else if self.glance.is_some() {
+            "Looking into the trunk"
         } else {
             ""
         };
@@ -1708,6 +1754,11 @@ impl Menu {
                 match page {
                     Row::Bought => self.bought_rows(&mut out),
                     Row::Games => self.games_rows(&mut out),
+                    // No order of its own: outfits come and go here.
+                    Row::Trunk => {
+                        self.trunk_rows(&mut out);
+                        return out;
+                    }
                     _ => self.saved_rows(&mut out),
                 }
                 self.put_in_order(page, &mut out);
@@ -1946,6 +1997,15 @@ impl Menu {
         }
     }
 
+    fn trunk_slots(&self) -> impl Iterator<Item = &Saved> {
+        data::outfit_rows(&self.saved).into_iter().filter(|s| s.look.is_some() && self.in_trunk.get(&s.slot) == Some(&true))
+    }
+
+    /// The page of what is in the trunk.
+    fn trunk_rows(&self, out: &mut Vec<Line>) {
+        out.extend(self.trunk_slots().map(|s| self.outfit_row(s, TRUNK_OUTFITS)));
+    }
+
     fn kit_row(&self, kit: u32, heading: &str) -> Line {
         let worn = self.worn_kit() == Some(kit);
         let (value, flags) = if worn { ("Worn", "wk") } else { ("", "k") };
@@ -2039,7 +2099,11 @@ impl Menu {
         let saved = data::outfit_rows(&self.saved).iter().filter(|s| s.look.is_some()).count();
         let bought = self.kit_groups().flat_map(|c| self.stock[c].iter().copied()).chain(self.single_kits()).filter(|k| self.has(*k));
         let bought = bought.collect::<HashSet<_>>().len();
-        for (row, name, n) in [(Row::Saved, SAVED_OUTFITS, saved), (Row::Bought, BOUGHT_OUTFITS, bought), (Row::Games, GAMES_OUTFITS, 0)] {
+        let in_trunk = self.trunk_slots().count();
+        for (row, name, n) in [(Row::Saved, SAVED_OUTFITS, saved), (Row::Trunk, TRUNK_OUTFITS, in_trunk), (Row::Bought, BOUGHT_OUTFITS, bought), (Row::Games, GAMES_OUTFITS, 0)] {
+            if row == Row::Trunk && self.away {
+                continue; // only the wardrobe's page knows
+            }
             out.push(Line::new(row, 0, heading, name, if n == 0 { String::new() } else { n.to_string() }, 'p', ""));
         }
     }
@@ -2104,6 +2168,7 @@ impl Menu {
 }
 
 const SAVED_OUTFITS: &str = "Saved Outfits";
+const TRUNK_OUTFITS: &str = "In the Trunk";
 const BOUGHT_OUTFITS: &str = "Purchased Outfits";
 const GAMES_OUTFITS: &str = "Game Outfits";
 const BREAST_SHAPE: &str = "Breast Shape";
@@ -2180,6 +2245,8 @@ enum Row {
     Outfit(u32),
     /// The pages of the saved outfits, of the ready-made ones that the lead has, and of the game's own rows.
     Saved,
+    /// The saved outfits that are in the car's trunk.
+    Trunk,
     Bought,
     Games,
     /// A ready-made outfit.
@@ -2208,6 +2275,7 @@ impl Row {
             Self::PhysicsOver(p, i) => format!("u{}{i:08x}", part_id(p)),
             Self::Outfit(s) => format!("o{s:08x}"),
             Self::Saved => "psaved".to_owned(),
+            Self::Trunk => "ptrunk".to_owned(),
             Self::Bought => "pbought".to_owned(),
             Self::Games => "pgames".to_owned(),
             Self::Kit(k) => format!("k{k:08x}"),
@@ -2244,6 +2312,7 @@ impl Row {
             "u" => Self::SaveOver(hex()?),
             "o" => Self::Outfit(hex()?),
             "p" if rest == "saved" => Self::Saved,
+            "p" if rest == "trunk" => Self::Trunk,
             "p" if rest == "bought" => Self::Bought,
             "p" if rest == "games" => Self::Games,
             "p" => Self::Shape(hex()?),
@@ -2365,7 +2434,7 @@ mod tests {
 
     #[test]
     fn rows_have_ids_that_come_back() {
-        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::Bridge(4), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Physics(Part::Breasts, 0xFF00_0001), Row::Physics(Part::Butt, BODY), Row::SavePhysics(Part::Butt, BODY), Row::PhysicsOver(Part::Breasts, 9), Row::Outfit(SLOT), Row::Saved, Row::Bought, Row::Games, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
+        for row in [Row::Category(3), Row::Wear(0xAB), Row::Style(1), Row::Shape(0xFF00_0001), Row::Slider(0xFF00_0001, 11), Row::Bridge(4), Row::HerOwn(5), Row::Preset(6), Row::SavePreset(7), Row::SaveOver(8), Row::Physics(Part::Breasts, 0xFF00_0001), Row::Physics(Part::Butt, BODY), Row::SavePhysics(Part::Butt, BODY), Row::PhysicsOver(Part::Breasts, 9), Row::Outfit(SLOT), Row::Saved, Row::Trunk, Row::Bought, Row::Games, Row::Kit(7), Row::Mask(SLOT), Row::Act(Act::New)] {
             assert_eq!(Row::from_id(&row.id()), Some(row));
         }
         assert_eq!((Row::from_id(""), Row::from_id("é"), Row::from_id("a19"), Row::from_id("xnot"), Row::from_id("pnot"), Row::from_id("s000000c8.99"), Row::from_id("s000000c8")), (None, None, None, None, None, None, None));
@@ -2422,6 +2491,33 @@ mod tests {
         do_it(m, "act\th000000c8\t");
         assert_eq!(m.open_page(), None, "this one is only known from the file");
         assert!(m.undo.is_empty(), "clothes only");
+    }
+
+    #[test]
+    fn the_trunk_has_a_page() {
+        let _g = alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        do_it(m, "page\tptrunk");
+        assert!(m.glance.is_some() && do_it(m, &format!("act\to{SLOT:08x}\ttrunk")).unwrap().starts_with("One moment") && state(m).contains("\npage\tIn the Trunk\norder\t\n"));
+        assert!(m.rows().is_empty());
+        // No page in this process: it says so, and asks again the next time.
+        assert_eq!(m.tick_glance(1_000), None);
+        assert!(m.tick_glance(9_000).unwrap().contains("did not say"));
+        assert!(!m.is_at_page() && !m.glanced);
+        do_it(m, "page\tpsaved");
+        assert!(m.glance.take().is_some());
+        do_it(m, "page\tptrunk");
+        assert!(m.glance.is_none(), "once");
+        m.in_trunk = HashMap::from([(SLOT, true), (FREE, false)]);
+        assert_eq!(line(m, "oe251a9c6"), "r\toe251a9c6\t0\tIn the Trunk\tOutfit 1\t2 pieces, in the trunk\tf\tt");
+        assert_eq!(m.rows().len(), 1);
+        do_it(m, "tab\t0");
+        assert!(line(m, "ptrunk").contains("\tIn the Trunk\t1\t"));
+        (m.away, m.glanced) = (true, false);
+        assert!(line(m, "ptrunk").is_empty());
+        do_it(m, "page\tpsaved");
+        assert!(m.glance.is_none(), "no page to ask");
     }
 
     #[test]
@@ -2772,7 +2868,7 @@ mod tests {
         assert_eq!(m.tabs(), ["Outfits", "Tops", "Accessories", "Wearing"]);
         let rows = |m: &Menu| m.rows().iter().map(|l| (l.name.clone(), l.kind)).collect::<Vec<_>>();
         let own = |all: &[(&str, char)]| all.iter().map(|(n, k)| ((*n).to_owned(), *k)).collect::<Vec<_>>();
-        assert_eq!(rows(m), own(&[("Naked", 'a'), ("Saved Outfits", 'p'), ("Purchased Outfits", 'p'), ("Game Outfits", 'p')]));
+        assert_eq!(rows(m), own(&[("Naked", 'a'), ("Saved Outfits", 'p'), ("In the Trunk", 'p'), ("Purchased Outfits", 'p'), ("Game Outfits", 'p')]));
         assert!(line(m, "pbought").contains("\tPurchased Outfits\t1\t"));
         do_it(m, "page\tpbought");
         assert!(state(m).contains("\npage\tPurchased Outfits\norder\t1\n"));
@@ -2797,7 +2893,7 @@ mod tests {
         assert_eq!(rows(m), own(&[("Outfit 1", 'f'), ("Empty", 'f')]));
         assert!(line(m, "ofd375f91").contains("\tEmpty\tSave Current Outfit\tf\te"));
         do_it(m, "tab\t0");
-        assert_eq!(rows(m).len(), 4);
+        assert_eq!(rows(m).len(), 5);
         do_it(m, "act\txbare\t");
         assert!(m.want.0.is_empty());
     }

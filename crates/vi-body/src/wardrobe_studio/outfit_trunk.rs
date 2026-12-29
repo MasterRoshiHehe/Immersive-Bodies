@@ -399,6 +399,147 @@ impl Run {
     }
 }
 
+/// The picture on a row whose outfit is in the trunk.
+const ICON_TRUNK: u64 = 0x948D_29E7_E9AB_BCDF;
+/// The pictures for wanted clothes. A row has room for one of the two, and the page shows this one then.
+const ICONS_HEAT: [u64; 2] = [0x778C_9852_D963_32E3, 0x079E_C200_2BB7_BB4F];
+/// All rows are there at once. This is for what the page still puts on them.
+const SETTLE_MS: u64 = 120;
+
+fn has_icon(row: &[u32], icon: u64) -> bool {
+    row.windows(2).any(|w| w == [icon as u32, (icon >> 32) as u32])
+}
+
+/// An outfit that is looked for in Saved Outfits: its slot, the wardrobe's item for it, and its name.
+pub(super) type Wanted = (u32, Option<u32>, u32);
+
+/// The row of each: by its item, else by its name, else by its place among them.
+fn rows_of(wanted: &[Wanted], rows: &[Vec<u32>]) -> Vec<Option<usize>> {
+    let find = |x: u32, from: usize| (from..rows.len()).find(|&r| x != 0 && rows[r].contains(&x));
+    let by_item: Vec<_> = wanted.iter().map(|w| w.1.and_then(|i| find(i, 0))).collect();
+    if by_item.iter().any(Option::is_some) {
+        return by_item;
+    }
+    let mut next = 0;
+    let mut by_name = Vec::new();
+    for w in wanted {
+        let at = find(w.2, next);
+        next = at.map_or(next, |a| a + 1);
+        by_name.push(at);
+    }
+    if by_name.iter().any(Option::is_some) {
+        return by_name;
+    }
+    (0..wanted.len()).map(|i| (i < rows.len()).then_some(i)).collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Glancing {
+    Find,
+    Open,
+    /// What the button says about the first of these rows, whose picture does not tell.
+    Ask(Vec<(u32, usize)>),
+    Back,
+}
+
+/// Reads which saved outfits are in the trunk, off the page's own rows. It changes nothing.
+pub(super) struct Glance {
+    wanted: Vec<Wanted>,
+    step: Glancing,
+    since: u64,
+    /// The slots, and whether the outfit is in the trunk.
+    known: Vec<(u32, bool)>,
+}
+
+impl Glance {
+    pub(super) fn new(wanted: Vec<Wanted>, now: u64) -> Self {
+        Self { wanted, step: Glancing::Find, since: now, known: Vec::new() }
+    }
+
+    fn go(&mut self, step: Glancing, now: u64) {
+        (self.step, self.since) = (step, now);
+    }
+
+    fn ask(&mut self, open: Vec<(u32, usize)>, page: &impl Page, now: u64) {
+        if let Some((_, row)) = open.first() {
+            page.forget_button();
+            page.send(EV_ITEM_FOCUSED, *row, 0);
+            self.go(Glancing::Ask(open), now);
+        } else {
+            page.send(EV_ITEM_SELECTED, 0, HK_BACK_LO);
+            self.go(Glancing::Back, now);
+        }
+    }
+
+    fn read(&mut self, rows: &[Vec<u32>]) -> Vec<(u32, usize)> {
+        let at = rows_of(&self.wanted, rows);
+        let mut open = Vec::new();
+        for ((slot, ..), row) in self.wanted.iter().zip(&at) {
+            let Some(row) = *row else { continue };
+            let is_in = has_icon(&rows[row], ICON_TRUNK);
+            if !is_in && ICONS_HEAT.iter().any(|i| has_icon(&rows[row], *i)) {
+                open.push((*slot, row));
+            } else {
+                self.known.push((*slot, is_in));
+            }
+        }
+        let marked: Vec<_> = (0..rows.len()).filter(|&r| has_icon(&rows[r], ICON_TRUNK)).collect();
+        tracing::info!("vi_body [trunk]: {} rows, in the trunk: {marked:?}, to ask: {open:x?}, the outfits' rows: {at:?}", rows.len());
+        open
+    }
+
+    /// Every tick, until it is through. `None` in the answer: the page could not be read.
+    pub(super) fn tick(&mut self, page: &impl Page, now: u64) -> Option<Option<Vec<(u32, bool)>>> {
+        let waited = now.saturating_sub(self.since);
+        let rows = page.rows();
+        let saved = rows.iter().position(|r| r.contains(&ROW_SAVED));
+        match self.step.clone() {
+            Glancing::Find => match saved {
+                Some(row) => {
+                    page.send(EV_ITEM_FOCUSED, row, 0);
+                    page.send(EV_ITEM_SELECTED, row, 0);
+                    self.go(Glancing::Open, now);
+                }
+                None if waited > FIND_MS => {
+                    page.not_found();
+                    return Some(None);
+                }
+                None => {}
+            },
+            Glancing::Open => {
+                if saved.is_none() && !rows.is_empty() {
+                    if waited >= SETTLE_MS {
+                        let open = self.read(&rows);
+                        self.ask(open, page, now);
+                    }
+                } else if waited > OPEN_MS {
+                    page.not_found();
+                    return Some(None);
+                }
+            }
+            Glancing::Ask(mut open) => {
+                let says = match page.button() {
+                    TXT_TAKE_OUT => Some(true),
+                    TXT_PUT_IN => Some(false),
+                    _ => None,
+                };
+                if says.is_some() || waited > ANSWER_MS {
+                    let (slot, row) = open.remove(0);
+                    tracing::info!("vi_body [trunk]: row {row}, {slot:08x}: the button says {says:?}");
+                    self.known.extend(says.map(|is_in| (slot, is_in)));
+                    self.ask(open, page, now);
+                }
+            }
+            Glancing::Back => {
+                if saved.is_some() || waited > BACK_MS {
+                    return Some(Some(std::mem::take(&mut self.known)));
+                }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -487,6 +628,58 @@ mod tests {
         assert_eq!(p.0.borrow().trunk, [13, 11]);
         let (end, _) = run(&p, Run::new(1, look(12), 0, None, 0));
         assert_eq!((end, p.0.borrow().trunk.clone()), (End::Done(Some(true)), vec![13, 11, 12]));
+    }
+
+    /// Saved Outfits with pictures on its rows, and a button that says for a row looked at what it would do.
+    struct Pictures(RefCell<(bool, u32, Vec<(u32, usize, u32)>)>, Vec<Vec<u32>>);
+
+    impl Page for Pictures {
+        fn rows(&self) -> Vec<Vec<u32>> {
+            if self.0.borrow().0 { self.1.clone() } else { vec![vec![5], vec![6, ROW_SAVED]] }
+        }
+        fn send(&self, kind: u32, row: usize, button: u32) {
+            let mut f = self.0.borrow_mut();
+            f.2.push((kind, row, button));
+            match (kind, button) {
+                (EV_ITEM_SELECTED, 0) => f.0 = true,
+                (EV_ITEM_SELECTED, HK_BACK_LO) => f.0 = false,
+                (EV_ITEM_FOCUSED, _) if f.0 => f.1 = if self.1[row][0] == 77 { TXT_TAKE_OUT } else { TXT_PUT_IN },
+                _ => {}
+            }
+        }
+        fn wears(&self, _: &Look) -> bool {
+            false
+        }
+        fn forget_button(&self) {
+            self.0.borrow_mut().1 = 0;
+        }
+        fn button(&self) -> u32 {
+            self.0.borrow().1
+        }
+    }
+
+    fn glance(p: &Pictures, wanted: &[Wanted]) -> Option<Vec<(u32, bool)>> {
+        let mut g = Glance::new(wanted.to_vec(), 0);
+        (0..60_000).step_by(16).find_map(|now| g.tick(p, now)).unwrap()
+    }
+
+    #[test]
+    fn the_rows_tell_which_outfits_are_in_the_trunk() {
+        let half = |i: u64| [i as u32, (i >> 32) as u32];
+        let row = |first: u32, name: u32, icon: u64| [&[first, name, 0][..], &half(icon), &[0, 0]].concat();
+        let rows = vec![row(1, 50, 0), row(1, 50, ICON_TRUNK), row(77, 60, ICONS_HEAT[0]), row(1, 50, ICONS_HEAT[1]), row(1, 40, 0)];
+        let p = Pictures(RefCell::default(), rows);
+        let wanted = [(0xA, None, 50), (0xB, None, 50), (0xC, None, 60), (0xD, None, 50)];
+        let mut known = glance(&p, &wanted).unwrap();
+        known.sort_unstable();
+        assert_eq!(known, [(0xA, false), (0xB, true), (0xC, true), (0xD, false)]);
+        let sent = p.0.borrow().2.clone();
+        assert!(!p.0.borrow().0 && sent.iter().all(|e| e.2 != HK_TRUNK), "back again, and nothing pressed");
+        assert_eq!(sent.len(), 5, "only the two rows with the other picture were looked at");
+        // By the item, whatever the order; by the place, if a row has neither.
+        assert_eq!(rows_of(&[(1, Some(9), 0), (2, Some(8), 0)], &[vec![0, 8], vec![0, 9]]), [Some(1), Some(0)]);
+        assert_eq!(rows_of(&[(1, Some(9), 3), (2, None, 0)], &[vec![0]]), [Some(0), None]);
+        assert_eq!(rows_of(&[(1, None, 7), (2, None, 6)], &[vec![1], vec![6]]), [None, Some(1)]);
     }
 
     #[test]
