@@ -361,6 +361,8 @@ pub(super) struct Menu {
     /// How many names of the stock have been looked up ahead of a search.
     named: usize,
     titles: RefCell<HashMap<u32, String>>,
+    /// How many bytes of the title are the model, for a piece whose title ends in its colour.
+    models: RefCell<HashMap<u32, usize>>,
     saved: Vec<Saved>,
     saved_at: u64,
     start: Look,
@@ -478,6 +480,12 @@ pub(super) fn can_open(now: u64, in_wardrobe: bool) -> bool {
 }
 
 /// The categories that hold pieces for different places: a ring does not take the place of a necklace.
+/// How much of a title is the model, if a colour follows.
+fn model_of(title: &str, product: &str) -> Option<usize> {
+    let product = race_menu::clean(product);
+    title.strip_prefix(product.as_str()).filter(|colour| colour.starts_with(", ")).map(|_| product.len())
+}
+
 fn is_mixed(list: &Catalogue, category: usize) -> bool {
     list.tabs.get(list.categories[category].tab).is_some_and(|t| t.0 == NODE_ACCESSORIES)
 }
@@ -576,6 +584,7 @@ impl Menu {
             hits: RefCell::default(),
             named: 0,
             titles: RefCell::default(),
+            models: RefCell::default(),
             saved,
             saved_at: now,
             start: look.clone(),
@@ -708,6 +717,10 @@ impl Menu {
                 _ => format!("Piece {:04X}", item >> 16),
             }
         });
+        let product = self.names.as_ref().and_then(|n| n.product(item, &data::text));
+        if let Some(n) = product.and_then(|p| model_of(&title, &p)) {
+            self.models.borrow_mut().insert(item, n);
+        }
         self.titles.borrow_mut().insert(item, title.clone());
         title
     }
@@ -1166,6 +1179,7 @@ impl Menu {
                 keep_book();
                 // A piece without a name is called by its place in the list.
                 self.titles.take();
+                self.models.take();
                 self.fill_stock();
                 self.tab = self.tab.min(self.tabs().len() - 1);
                 tracing::info!("vi_body [outfits]: all clothing {all}, {} to choose from", self.stock.iter().map(Vec::len).sum::<usize>());
@@ -1619,13 +1633,20 @@ impl Menu {
 
     fn write_list(&self, row: Row) -> String {
         let mut out = String::new();
+        let is_clothes = matches!(row, Row::Category(c) if !self.is_outfits(c));
         let mut put = |at: usize, key: String, kinds: &[String], first: Option<&str>, items: &[u32], kind: &dyn Fn(u32) -> u16| {
             let _ = writeln!(out, "{}\t{at}\t{key}\t{}", row.id(), kinds.iter().map(|k| clean(k).replace('|', " ")).collect::<Vec<_>>().join("|"));
             if let Some(first) = first {
                 let _ = writeln!(out, "0\t{first}");
             }
             for (n, &item) in items.iter().enumerate() {
-                let _ = writeln!(out, "{}\t{}\t{}\t{item:08x}", n + 1, clean(&self.title(item)), kind(item));
+                let title = clean(&self.title(item));
+                let _ = write!(out, "{}\t{title}\t{}\t{item:08x}", n + 1, kind(item));
+                // The menu can sort clothes by model.
+                if is_clothes {
+                    let _ = write!(out, "\t{}", self.models.borrow().get(&item).copied().unwrap_or(title.len()));
+                }
+                out.push('\n');
             }
         };
         match row {
@@ -2806,7 +2827,9 @@ mod tests {
         let mut h = Heap::default();
         let m = &mut menu(&mut h);
         // Jackets: 101, 104, 105.
-        assert_eq!(list(m, "c1"), "c1\t1\tLucia.Clothes9EC1A181\tDenim|Denim>Biker Jacket|Leather\n1\tJackets 1\t1\t00000065\n2\tJackets 2\t3\t00000068\n3\tJackets 3\t1\t00000069\n");
+        assert_eq!(list(m, "c1"), "c1\t1\tLucia.Clothes9EC1A181\tDenim|Denim>Biker Jacket|Leather\n1\tJackets 1\t1\t00000065\t9\n2\tJackets 2\t3\t00000068\t9\n3\tJackets 3\t1\t00000069\t9\n");
+        assert_eq!(model_of("Tee, Long, Sandstone, White & Orange", "Tee, Long"), Some(9));
+        assert_eq!((model_of("Tee", "Tee"), model_of("Tee Shirt, Red", "Tee")), (None, None));
         do_it(m, "wear\tc1\t2");
         assert_eq!(m.want.items(), [200, 104], "the shirt stays below");
         assert_eq!(do_it(m, "layer\tw00000069").as_deref(), Some("Jackets 3 is on as a layer."));
