@@ -320,6 +320,12 @@ fn take_post_shower_outfit_restore_steps(
         }
         g.pre_shower.clone()
     };
+    // Immersive Showers' "Put On Towel": she left the shower in a towel, her clothes do not go back on over it.
+    if wardrobe_naked::wears_towel(cur_worn) {
+        tracing::info!("vi_body [shower]: {} left in a towel, it stays", slot.display_name());
+        reset_shower_outfit_guard(false);
+        return Vec::new();
+    }
     // The game's own default clothes are no saved outfit. One of those was chosen, and stays.
     let is_as_before = build_shower_outfit_restore_steps_inner(&pre, cur_worn, |_| true).is_empty();
     if !is_as_before && wardrobe_studio::wears_saved_outfit(slot, cur_worn) {
@@ -1398,6 +1404,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             && !cur_worn.is_empty()
                             && !underwear::bare_by_choice(slot, &cur_worn)
                             && !stay_bare::chosen_bare()
+                            && !wardrobe_naked::wears_towel(&cur_worn)
                             && !wardrobe_naked::has_any_garment_piece(&cur_worn);
                         let undressed_by_load = is_undressed_by_load(
                             bare_now, next.in_native_shower, underwear::since_load(now), was_dressed(slot));
@@ -1846,6 +1853,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         && !mix_worn.is_empty()
                         && !underwear::bare_by_choice(slot, &mix_worn)
                         && !stay_bare::chosen_bare()
+                        && !wardrobe_naked::wears_towel(&mix_worn)
                         && !wardrobe_naked::has_any_garment_piece(&mix_worn)
                         && !is_undressed_by_load(true, next.in_native_shower, underwear::since_load(now), was_dressed(slot));
                     if mix_in_shower && !next.in_native_shower {
@@ -2228,6 +2236,22 @@ mod tests {
         assert!(!is_undressed_by_load(true, false, None, true));
         assert!(!is_undressed_by_load(false, false, Some(14_000), true));
         assert!(!is_undressed_by_load(true, true, Some(14_000), true), "in the shower already");
+    }
+
+    #[test]
+    fn leaving_the_shower_in_a_towel_puts_no_clothes_over_it() {
+        let shirt = wardrobe_naked::WornPiece { slot: 0xB717_4333, item: 7, variant: 0 };
+        let towel = wardrobe_naked::WornPiece { slot: 0x93D8_D754, item: 0xAFFE_B862, variant: 0 };
+        let hair = wardrobe_naked::WornPiece { slot: 0x0BAD_F00D, item: 9, variant: 0 };
+        assert!(wardrobe_naked::wears_towel(&[hair, towel]) && !wardrobe_naked::wears_towel(&[hair, shirt]));
+        let slot = CharacterSlot::Jason;
+        record_clothed_outfit_for_shower(slot, &[hair, shirt]);
+        begin_shower_outfit_guard(slot);
+        arm_post_shower_outfit_restore(slot, 1_000);
+        assert!(has_active_shower_outfit_restore(slot, 1_001));
+        assert!(take_post_shower_outfit_restore_steps(slot, &[hair, towel], 1_002).is_empty());
+        assert!(!has_active_shower_outfit_restore(slot, 1_003), "nor later");
+        reset_shower_outfit_guard(true);
     }
 
     #[test]
