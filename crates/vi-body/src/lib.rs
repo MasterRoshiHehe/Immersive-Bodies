@@ -1347,6 +1347,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 if is_player
                     && in_wardrobe
                     && state::is_enabled()
+                    && !tattoo_topless::undressed(row.ped)
                     && underwear::active(slot)
                     && now.saturating_sub(last_native_req) >= 400
                     && underwear::look_due(now)
@@ -1382,7 +1383,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     {
                         let cur_worn = wardrobe_naked::worn_pieces(row.ped);
                         // Clothes that this mod took off are no shower, and nothing may put a part of them on.
-                        let stripped = obody_naked::is_stripped(row.ped);
+                        let for_tattoos = tattoo_topless::undressed(row.ped);
+                        let stripped = obody_naked::is_stripped(row.ped) || for_tattoos;
                         // Detect when the game natively strips `player_ped` 100% naked for an in-world
                         // activity such as taking a Shower (NOT our Wardrobe "Naked" outfit).
                         // Stay 100% hands-off while showering so the game's shower script cleanly
@@ -1424,6 +1426,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             && !wardrobe_exiting
                             && !in_shower_now
                             && !has_active_shower_outfit_restore(slot, now)
+                            && !for_tattoos
                             && wardrobe_naked::has_any_garment_piece(&cur_worn)
                         {
                             record_clothed_outfit_for_shower(slot, &cur_worn);
@@ -1839,6 +1842,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         && !wardrobe_exiting
                         && !wardrobe_naked::is_committed_naked()
                         && !obody_naked::is_stripped(row.ped)
+                        && !tattoo_topless::undressed(row.ped)
                         && !mix_worn.is_empty()
                         && !underwear::bare_by_choice(slot, &mix_worn)
                         && !stay_bare::chosen_bare()

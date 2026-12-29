@@ -51,15 +51,19 @@ fn is_lucia_figure(ped: usize) -> bool {
     rva::is_valid_ptr(ped) && rva::local_player_ped().is_some_and(|p| p != ped) && rva::identify_ped(ped) == Some(CharacterSlot::Lucia)
 }
 
-/// Takes the top out of a request that is still being built. The figure in the tattoo shop is dressed anew for every preview,
-/// and what is taken off only after that is seen for a moment.
-fn without_top(base: usize, id: u32, destination: Option<usize>) -> Option<usize> {
+/// Leaves only the chosen underwear in a request that is still being built, and puts it in where it is missing. The figure
+/// in the tattoo shop is dressed anew for every preview, and what is changed only after that is seen for a moment.
+/// How many pieces went and came.
+fn for_tattoos(base: usize, id: u32, destination: Option<usize>) -> Option<(usize, usize)> {
+    use crate::tattoo_topless::{chosen, goes};
     let take: extern "win64" fn(u32, u32) -> u8 = unsafe { std::mem::transmute(base + clothes::RVA_REQ_REMOVE) };
-    locked(base, || {
+    let chosen = chosen();
+    let (gone, missing) = locked(base, || {
         let has = snapshot(base, id, destination)?;
-        let tops = has.iter().filter(|p| hair_makeup::item_def_slot_pub(p[0]).is_some_and(crate::tattoo_topless::is_upper));
-        Some(tops.filter(|p| take(p[0], id) != 0).count())
-    })
+        let gone = has.iter().filter(|p| hair_makeup::item_def_slot_pub(p[0]).is_some_and(|slot| goes(p[0], slot, chosen)));
+        Some((gone.filter(|p| take(p[0], id) != 0).count(), chosen.filter(|c| !has.iter().any(|p| p[0] == c[0]))))
+    })?;
+    Some((gone, missing.map_or(0, |pair| put_back(base, id, &[pair]))))
 }
 
 pub(crate) fn tell_outfit(ped: usize, mode: u8) {
@@ -581,8 +585,8 @@ type Submit = extern "win64" fn(u32, u8, usize, usize) -> u32;
 extern "win64" fn submit(id: u32, mode: u8, ok: usize, fail: usize) -> u32 {
     let original: Submit = unsafe { std::mem::transmute(SUBMIT.load(Ordering::Acquire)) };
     if FIGURE.take() == Some(id) {
-        let taken = without_top(rva::base(), id, None);
-        tell_figure(format_args!("the figure is dressed by request {id:#x}, mode {mode}, tops left out {taken:?}"));
+        let taken = for_tattoos(rva::base(), id, None);
+        tell_figure(format_args!("the figure is dressed by request {id:#x}, mode {mode}, clothes gone and underwear on {taken:?}"));
     }
     let changed = LAST.take().and_then(|a| compose(a, id, mode, ok, fail));
     let result = original(id, mode, ok, fail);

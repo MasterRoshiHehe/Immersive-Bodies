@@ -17,7 +17,15 @@ pub(crate) fn wanted() -> bool {
     false
 }
 
-pub(crate) fn is_upper(_: u32) -> bool {
+pub(crate) fn chosen() -> Option<[u32; 2]> {
+    None
+}
+
+pub(crate) fn undressed(_: usize) -> bool {
+    false
+}
+
+pub(crate) fn goes(_: u32, _: u32, _: Option<[u32; 2]>) -> bool {
     false
 }
 

@@ -269,6 +269,23 @@ fn is_known_forced_in(c: &HiddenUnderwear, item: u32, look: &[WornPiece]) -> boo
     !c.picked.contains(&item) && (item == GAME_BRA || (GAME_UNDIES.contains(&item) && !is_bare_below(look)))
 }
 
+/// The undies in `worn` that the player chose, not the game. When in doubt they are the player's.
+pub(crate) fn chosen_lower(slot: CharacterSlot, worn: &[WornPiece]) -> Option<u32> {
+    with_state(|s| {
+        let own = own_look(&s.own[usize::from(slot == CharacterSlot::Jason)], worn, crate::hair_makeup::item_def_slot_pub);
+        let c = HiddenUnderwear { own, ..s.cfg.of(slot)?.clone() };
+        chosen_lower_in(&c, worn)
+    })
+}
+
+fn chosen_lower_in(c: &HiddenUnderwear, worn: &[WornPiece]) -> Option<u32> {
+    let is_theirs = |p: &WornPiece| match &c.own {
+        Some(own) if own.contains(&p.item) => true,
+        _ => c.layer.iter().any(|l| l.item == p.item) || !(is_forced(c, p, worn, None) || is_known_forced_in(c, p.item, worn)),
+    };
+    worn.iter().find(|p| p.item != 0 && p.slot == UNDIES && is_theirs(p)).map(|p| p.item)
+}
+
 /// What was taken off last and comes back when underwear is shown again.
 pub(crate) fn taken_off(slot: CharacterSlot) -> Vec<UnderwearPiece> {
     with_state(|s| s.cfg.of(slot).map_or_else(Vec::new, |c| c.removed.clone()))
@@ -1080,6 +1097,21 @@ mod tests {
         if let Some(i) = only_new(c, before, after) {
             note(&mut c.picked, i);
         }
+    }
+
+    #[test]
+    fn the_chosen_undies_are_told_from_the_games() {
+        let (jeans, game, thong) = (w(4, BOTTOMS[0]), w(GAME_UNDIES[0], UNDIES), w(70, UNDIES));
+        let mut c = HiddenUnderwear::default();
+        assert_eq!(chosen_lower_in(&c, &[jeans, game]), None, "the game's own below jeans");
+        assert_eq!(chosen_lower_in(&c, &[jeans, thong]), Some(70));
+        assert_eq!(chosen_lower_in(&c, &[jeans]), None);
+        assert_eq!(chosen_lower_in(&c, &[game]), Some(GAME_UNDIES[0]), "with nothing over them they are the player's");
+        c.picked.push(GAME_UNDIES[0]);
+        assert_eq!(chosen_lower_in(&c, &[jeans, game]), Some(GAME_UNDIES[0]));
+        c.picked.clear();
+        c.own = Some(vec![4, GAME_UNDIES[0]]);
+        assert_eq!(chosen_lower_in(&c, &[jeans, game]), Some(GAME_UNDIES[0]), "part of an own look");
     }
 
     #[test]

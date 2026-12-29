@@ -253,8 +253,8 @@ extern "win64" fn inspect(req: usize, sp: usize) -> u32 {
     };
     let loading = parent == 0x0277_243b;
     if !loading && rva::is_valid_ptr(req) && state::is_enabled() && crate::tattoo_topless::wanted() {
-        let taken = shop_look(base, sp, parent).map(|id| (id, without_top(base, id, Some(req))));
-        tell_figure(format_args!("{kind:?} look from {parent:x}: tops left out {taken:x?}"));
+        let taken = shop_look(base, sp, parent).map(|id| (id, for_tattoos(base, id, Some(req))));
+        tell_figure(format_args!("{kind:?} look from {parent:x}: clothes gone and underwear on {taken:x?}"));
     }
     if !state::is_enabled()
         || !rva::is_valid_ptr(req)
