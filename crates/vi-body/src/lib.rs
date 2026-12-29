@@ -366,6 +366,15 @@ fn take_post_shower_outfit_restore_steps(
     steps
 }
 
+/// Immersive Showers' "Put On Towel" with its animation: from leaving the shower until the towel goes on, it says on
+/// every tick that bare is what she should be (`vi_body_chosen_bare`). Her clothes of before the shower stay off then.
+fn drop_restore_when_bare_is_meant(slot: CharacterSlot, bare_is_meant: bool, now_ms: u64) {
+    if bare_is_meant && has_active_shower_outfit_restore(slot, now_ms) {
+        tracing::info!("vi_body [shower]: {} is meant to be bare for now, nothing goes back on", slot.display_name());
+        reset_shower_outfit_guard(false);
+    }
+}
+
 fn steps_signature(steps: &[wardrobe_naked::Step]) -> u64 {
     let mut sig: u64 = 0xCBF2_9CE4_8422_2325;
     for s in steps {
@@ -1606,6 +1615,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                                 false
                             };
                             if is_player {
+                                let bare_is_meant = stay_bare::chosen_bare() && !stay_bare::stripping(now);
+                                drop_restore_when_bare_is_meant(slot, bare_is_meant, now);
                                 stay_bare::note_worn(wardrobe_naked::has_any_garment_piece(&cur_worn), now);
                             }
                             // She left a wash: what the game puts on comes off, and nothing of before goes back on.
@@ -2250,6 +2261,21 @@ mod tests {
         assert!(has_active_shower_outfit_restore(slot, 1_001));
         assert!(take_post_shower_outfit_restore_steps(slot, &[hair, towel], 1_002).is_empty());
         assert!(!has_active_shower_outfit_restore(slot, 1_003), "nor later");
+        reset_shower_outfit_guard(true);
+    }
+
+    #[test]
+    fn bare_until_the_towel_goes_on_puts_no_clothes_back() {
+        let shirt = wardrobe_naked::WornPiece { slot: 0xB717_4333, item: 7, variant: 0 };
+        let hair = wardrobe_naked::WornPiece { slot: 0x0BAD_F00D, item: 9, variant: 0 };
+        let slot = CharacterSlot::Jason;
+        record_clothed_outfit_for_shower(slot, &[hair, shirt]);
+        begin_shower_outfit_guard(slot);
+        arm_post_shower_outfit_restore(slot, 1_000);
+        drop_restore_when_bare_is_meant(slot, false, 1_001);
+        assert!(has_active_shower_outfit_restore(slot, 1_001), "nobody said so: as before");
+        drop_restore_when_bare_is_meant(slot, true, 1_002);
+        assert!(!has_active_shower_outfit_restore(slot, 1_003));
         reset_shower_outfit_guard(true);
     }
 
