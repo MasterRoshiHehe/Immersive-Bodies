@@ -3,6 +3,20 @@
 All builds are on top of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxceless. Each build is one commit, newest first.
 All of it is vibecoded with Claude.
 
+- **77**: Less skin through moving tops, jackets lie open as in the game, bare upper breasts bounce more. Goes with Immersive Clothing 0.3.10.
+- **76**: A top can go back to the current body preset.
+- **75**: Twelve muscles instead of five groups. Older builds can't read `workout_progress.json` after this one.
+- **74**: Skin maps reach bare skin too.
+- **73**: A skin map for each muscle and fat stage.
+- **72**: Own workout levels, More Jacked is no longer read.
+- **71**: Her breasts move inside her clothes.
+- **70**: Crossed arms: the breasts rest on the arms.
+- **69**: The whole breast swings, her arms make room for them.
+- **68**: Soft breasts 0.9.2, calmer and heavier.
+- **67**: Fix the lag with many presets.
+- **66**: Soft breasts 0.9: ball and fat, wide swing in dances.
+- **65**: Hair lists in groups, each hair once.
+- **64**: Ready for a RaceMenu that runs on its own, gym training and hair growth.
 - **63**: Soft breasts 0.8 with a firm ball inside, topless while choosing tattoos.
 - **62**: Soft breasts 0.7: they give way to arms and hands.
 - **61**: Fix the lag when RaceMenu opens.

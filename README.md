@@ -15,10 +15,11 @@ A changed version of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxcele
 
 - **Runs on VISE**, without the BBC Mods loader, and next to Leonida Outfitters.
 - **Body physics**: bounce, weight, sag and settling for breasts and butt, each with its own slider. Her hands push them.
-- **Soft breasts** (off until you turn it on): a firm ball in soft flesh. They rest on crossed arms, give way to a hand and keep their size.
+- **Soft breasts** (off until you turn it on): a firm ball in soft flesh. They rest on crossed arms, give way to a hand,
+  move inside her clothes and keep their size.
 - **Tops press in**: a tight top dents the skin and lets it bulge at the edge. A smaller top does it more.
 - **Workout body**: Lucia and Jason grow from their default body towards a muscular and a heavy preset, by the strength and weight the game
-  itself keeps. Off until you turn it on.
+  itself keeps, and her skin gets the muscle detail that fits. Off until you turn it on.
 - **Underwear**: hide what the game puts on by itself, or choose what is worn below every outfit.
 - **Outfits stay as saved**: no hoodie or trousers in empty slots, and masks and bare looks stay.
 - **BodySlide presets**: put the `.xml` in `mods\body_studio\presets` and it becomes a preset.
@@ -35,9 +36,8 @@ Everything VICBBE does itself is described in [its own page](docs/VICBBE-README.
 | [VISE](https://github.com/letilav0/VISE) | **1.0.0** or **1.2.0** |
 | For soft breasts and tops that press in: [Python](https://www.python.org/downloads/) with numpy, and [vicerpf](https://github.com/0x000NULL/vicerpf) | tried with Python 3.10 and vicerpf **0.12.0** |
 
-Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.18.0** (character editor and outfit menu),
-[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.8** (keeps clothes out of her body), Leonida Outfitters,
-[More Jacked](https://github.com/1FalseMemory/More-Jacked) (strength levels 5 to 10).
+Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.22.5** (character editor and outfit menu),
+[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.10** (keeps clothes out of her body), Leonida Outfitters.
 
 **Not together with** BBC Mods, the original `vi_body.dll` or Modmee Character Editor. They change the same body.
 
@@ -75,8 +75,11 @@ Don't share the files this makes: they contain game data. Without them everythin
 - Physics, soft breasts and pressed-in tops are for Lucia only.
 - The race menu and outfit menu need [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) as well. The size of a
   top is set in its outfit menu.
-- The soft breasts of build 63 are new: they pass their tests on ten of the game's own poses, but are not confirmed in play yet.
-- Known gaps: with one arm under and one in front, a breast can lose up to 12 % of its size. A faint line at her waist can show.
+- Use the newest Immersive Clothing with it. The two work out together where cloth and skin meet; with an older one, skin shows through moving tops.
+- Without a gym training mod the game's highest strength level is the full muscular preset. More Jacked's levels 5 to 10 are no longer read.
+- The newest build (77) has run without errors, but what is new in it has not been judged in play yet.
+- Back up `workout_progress.json` before you go to build 75 or newer: older builds can't read it afterwards.
+- Known gaps: in the tightest tops with crossed arms a breast can lose up to 10 % of its size. Loose cloth can twitch. A faint line at her waist can show.
 - Something wrong? Look in `logs\vi-body.log`. To remove the mod, delete `plugins\vi_body.asi` and `mods\stream\top_press`.
 
 ## Build
