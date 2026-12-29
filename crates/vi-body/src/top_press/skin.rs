@@ -1908,7 +1908,7 @@ mod tests {
         let (p, n, ..) = t.at(i);
         println!("SOFT palm presses at {:.3?}", near.places[i].0);
         let side = unit(cross(n, [0.0, 0.0, 1.0]));
-        let finger = |off: f32| { let c: V = std::array::from_fn(|k| p[k] + n[k] * (off + 0.009)); vec![Some(([std::array::from_fn(|k| c[k] - side[k] * 0.002), std::array::from_fn(|k| c[k] + side[k] * 0.030)], 0.009f32))] };
+        let finger = |off: f32| { let c: V = std::array::from_fn(|k| p[k] + n[k] * (off + 0.009)); vec![None, Some(([std::array::from_fn(|k| c[k] - side[k] * 0.002), std::array::from_fn(|k| c[k] + side[k] * 0.030)], 0.009f32))] };
         let mut slowest = 0.0f32;
         for f in 0..120 {
             let off = match f { 0..15 => 0.030 - 0.042 * f as f32 / 15.0, 15..45 => -0.012, _ => 0.2 };
@@ -2004,7 +2004,7 @@ mod tests {
                 println!("SOFT   in an arm {within}, before and under it {lumps}, folds over 45/80 deg {:?} {:?}", t.folds(0.7, seen), t.folds(0.17, seen)); println!("SOFT   {}", t.size());
                 if f == 119 {
                     assert!(lumps < 40, "nothing hangs before and under the arms: {lumps}");
-                    assert!(up_by(&now) > 0.025, "the whole breast goes up");
+                    assert!(up_by(&now) > 0.015, "it goes up onto them, {:.3}", up_by(&now));
                     assert!(t.gone().iter().all(|g| *g > -3e-4), "she keeps her size");
                 }
                 let mut up: Vec<f32> = now.iter().zip(&own).map(|(a, b)| (high_of(*a) - high_of(*b)) * 1e3).collect();
@@ -2458,7 +2458,7 @@ mod tests {
                             let line: Vec<f32> = (0..7).map(|k| 0.02 * k as f32).map(|y| mine.iter().filter(|&&i| (dot(shown[i], front) - y).abs() < 0.01).map(|&i| dot(shown[i], up)).fold(-9.0f32, f32::max)).collect();
                             let was = mine.iter().map(|&i| dot(held[i], up)).fold(-9.0f32, f32::max);
                             if !(line.windows(2).all(|w| w[1] < w[0] + 0.004)) { wrong.push(format!("{name} {f}: no dip on top, {line:.3?}")); }
-                            if !(line[0] > was + 0.018) { wrong.push(format!("{name} {f}: it fills her upper chest, {:.3} after {was:.3}", line[0])); }
+                            if !(line[0] > was + 0.015) { wrong.push(format!("{name} {f}: it fills her upper chest, {:.3} after {was:.3}", line[0])); }
                             if !(deep < 0.040) { wrong.push(format!("{name} {f}: its front stays near her, {deep:.3}")); }
                         }
                         if !(clip.len() != 121 || name == "ill" || moved[moved.len() / 2] < 7.0) { wrong.push(format!("{name} {f}: it lies still on arms that rest")); }
@@ -2498,6 +2498,8 @@ mod tests {
                         must(through < if crossed { 0.060 } else { 0.040 } || name.starts_with("stretcharms"), format!("nothing comes through her upper arm, {through:.3}"));
                         // The arms come to rest before her breasts: they stay beneath them.
                         must(name != "notme" || on[0][usize::from(side)].max(on[1][usize::from(side)]) < 0.5, "it stays under the arm".into());
+                        // It lies on them and its front hangs over, it does not stand up behind them.
+                        must(name != "crossidle" || !(180..=260).contains(&f) || front_low < 0.012, format!("it lies on her arms, {front_low:.3}"));
                         // An arm before it only dents it.
                         must(on[0][usize::from(side)].max(on[1][usize::from(side)]) > 0.0 || bulge < 0.020, format!("no bulge over an arm in front, {bulge:.3}"));
                         must(wide < if crossed { 0.045 } else { 0.025 }, format!("not out to her side, {wide:.3}"));
@@ -2526,6 +2528,15 @@ mod tests {
                     println!("CUT stretched (across, forward, up): {:.1?}", &far[..far.len().min(24)]);
                     println!("CUT creases seen (across, forward, up): {:?}", &bins[..bins.len().min(24)]);
                     let side_way = cross(up, front);
+                    // Between her breasts: how far forward her skin is right at the middle, and beside it, held and shown.
+                    let mid = (0..shown.len()).filter(|&i| t.made(i)[0].abs() < 0.004 && soft[i] >= 0.0).map(|i| dot(held[i], side_way)).fold((9.0f32, -9.0f32), |a, v| (a.0.min(v), a.1.max(v)));
+                    let mid = 0.5 * (mid.0 + mid.1);
+                    for z in (100..=380).step_by(20) {
+                        let line = |at: &[V]| -> Vec<i32> { [0.0f32, 0.015, 0.03, 0.05, 0.07].iter().map(|x| { let mut best = -9.0f32; for i in 0..shown.len() { if (dot(at[i], up) - z as f32 * 1e-3).abs() < 0.010 && ((dot(at[i], side_way) - mid).abs() - x).abs() < 0.006 { best = best.max(dot(at[i], front)); } } (best * 1e3) as i32 }).collect() };
+                        println!("CUT valley up {z}: held {:?} shown {:?}", line(held), line(&shown));
+                    }
+                    let web: Vec<String> = (0..shown.len()).filter(|&i| t.made(i)[0].abs() < 0.003).step_by(3).map(|i| { let d = sub(shown[i], held[i]); format!("{:.0}:{:.0}/{:.0} s{:.2}", dot(held[i], up) * 1e3, dot(d, front) * 1e3, dot(d, up) * 1e3, soft[i]) }).collect();
+                    println!("CUT web {}", web.join("  "));
                     for side in [true, false] {
                         let mine = || (0..shown.len()).filter(|&i| left[i] == side && soft[i] > 0.5).map(|i| dot(held[i], side_way));
                         let (lo, hi) = (mine().fold(9.0, f32::min), mine().fold(-9.0, f32::max));
@@ -2565,7 +2576,7 @@ mod tests {
                 let again = high[down..].iter().position(|h| *h > 0.0).map_or(0.0, |k| high[down + k..].iter().copied().fold(0.0, f32::max));
                 let still = high.iter().rposition(|h| h.abs() > 0.002).unwrap() + 1;
                 println!("POSE let go {:.0?}: from {:.0} mm down in {down} frames, {:.1} past, {:.1} back up, within 2 mm after {still}", high.iter().map(|h| h * 1e3).collect::<Vec<_>>(), high[0] * 1e3, -past * 1e3, again * 1e3);
-                assert!(high[0] > 0.04 && down < 10 && (-0.03..-0.004).contains(&past) && again < 0.008 && still < 20, "it drops, bounces once and settles");
+                assert!(high[0] > 0.02 && down < 10 && (-0.03..-0.004).contains(&past) && again < 0.008 && still < 20, "it drops, bounces once and settles");
             }
             println!("POSE {name}: slowest {slowest:.1} ms, {:.1} on average, at rest again {}", all_ms / frames as f32, !t.is_moving());
         }

@@ -25,7 +25,7 @@ const OTHER: f32 = 0.6;
 const IN_FRONT: (f32, f32) = (0.03, 0.08);
 /// A wrist this near to the other arm lies on it, further than the second it does not. It goes this share of the way over it.
 const LIES: (f32, f32) = (0.12, 0.17);
-const OVER_ARM: f32 = 1.1;
+const OVER_ARM: f32 = 0.6;
 
 fn add(a: V, b: V, by: f32) -> V {
     std::array::from_fn(|c| a[c] + b[c] * by)

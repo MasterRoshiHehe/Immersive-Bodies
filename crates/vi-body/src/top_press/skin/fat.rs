@@ -111,8 +111,12 @@ const BOTH: (f32, f32) = (0.12, 0.22);
 const CARRIES_S: f32 = 0.22;
 /// It is carried or it is not, nothing between for long: from this much on, and until less than the second.
 const TAKES: (f32, f32) = (0.40, 0.20);
-/// The front of a carried breast hangs down before the arm by this much (metres), nearly empty and full.
-const HANGS: (f32, f32) = (0.015, 0.110);
+/// The front of a carried breast hangs down before the arm by this much (metres), nearly empty, and so much more when full.
+const HANGS: (f32, f32) = (0.045, 0.105);
+/// Its weight lies on the arm: how high a round it makes above that, by how far it sets out from her chest and how upright its
+/// front stands when full (shares of the way).
+const SETS_OUT: f32 = 0.25;
+const STEEPER: f32 = 0.15;
 /// How far it stands out: this share of as held, and this much more (metres) when full.
 const STANDS: (f32, f32) = (0.92, 0.070);
 /// How far the slope down from her collarbone sets out forward when full, not along her chest.
@@ -678,6 +682,7 @@ impl Fat {
         })).collect();
         // Around a breast, up to her collarbone, her armpit and between them, it all goes over into skin that stays.
         self.evens(body, &mut way, EDGE_ROUNDS, &body.soft.iter().map(|s| 1.0 - ease((s - EDGE.0) / (EDGE.1 - EDGE.0))).collect::<Vec<f32>>());
+        between(body, x[0], &mut way, [up, front]);
         self.keeps(body, (x[0], face, free), &mut way, carried == [[0.0; 2]; 2] && !aside, seconds, evens, [up, front]);
         // What an arm presses together in one part of a breast swells the rest of it: she keeps her size.
         let mut whole = [1e-6f32; 2];
@@ -1078,6 +1083,41 @@ struct Lies {
     room: f32,
 }
 
+/// Right between her breasts skin lies on her breastbone: it slides up along it with them, but does not come forward as a web
+/// from one to the other. So far from the middle (metres), and this share of it is left.
+const VALLEY: f32 = 0.070;
+const VALLEY_LEFT: f32 = 0.2;
+/// And so much less far up it goes, right in the middle.
+const VALLEY_STAYS: f32 = 0.2;
+
+fn between(body: &Body, held: &[V], way: &mut [V], [up, front]: [V; 2]) {
+    let at = |i: usize| body.level.places[i].0[0].abs();
+    let mut line: Vec<Flat> = (0..held.len()).filter(|&i| at(i) < 0.005).map(|i| [dot(held[i], up), dot(held[i], front)]).collect();
+    if line.len() < 4 {
+        return;
+    }
+    line.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let bone = |z: f32| {
+        let k = line.partition_point(|p| p[0] < z).clamp(1, line.len() - 1);
+        let (a, b) = (line[k - 1], line[k]);
+        a[1] + (b[1] - a[1]) * ((z - a[0]) / (b[0] - a[0]).max(1e-4)).clamp(0.0, 1.0)
+    };
+    for i in 0..way.len() {
+        if at(i) >= VALLEY || way[i] == [0.0; 3] {
+            continue;
+        }
+        let there = add(held[i], way[i], 1.0);
+        // As far before the bone as it was where it came from.
+        let own = (dot(held[i], front) - bone(dot(held[i], up))).max(0.0);
+        let more = dot(there, front) - bone(dot(there, up)) - own;
+        if more > 0.0 {
+            way[i] = add(way[i], front, -more * (1.0 - VALLEY_LEFT) * ease(1.0 - at(i) / VALLEY));
+        }
+        // It slides up less far than they go.
+        way[i] = add(way[i], up, -dot(way[i], up).max(0.0) * VALLEY_STAYS * ease(1.0 - 2.0 * at(i) / VALLEY));
+    }
+}
+
 fn mix(a: Flat, b: Flat, t: f32) -> Flat {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
@@ -1153,17 +1193,17 @@ impl Under {
     fn outline(&self, held: &Outline, full: f32, (ribs, out): (f32, f32), line: &mut Vec<Flat>, to: &mut Outline) {
         let (begins, ends) = (held[0], held[2 * HALF - 1]);
         let k = full.min(1.0);
-        let hangs = HANGS.0 + (HANGS.1 - HANGS.0) * k;
+        let hangs = HANGS.0 + HANGS.1 * k;
         let low = ribs + (out - ribs) * STANDS.0;
         let far = (low + (out + STANDS.1 - low) * k + (full - 1.0).max(0.0) * 0.1).max(self.front + self.r + 0.025);
         let arm = self.up + self.r;
         let tip = [far, (arm - 0.25 * hangs).min(begins[1] - 0.02)];
         let chest = { let d = [held[4][0] - begins[0], held[4][1] - begins[1]]; let l = d[0].hypot(d[1]).max(1e-6); [d[0] / l, d[1] / l] };
         let way = mix(chest, [1.0, -0.1], k * FULL);
-        let by = 0.42 * off(tip, begins) / way[0].hypot(way[1]).max(1e-6);
+        let by = SETS_OUT * off(tip, begins) / way[0].hypot(way[1]).max(1e-6);
         line.clear();
         line.push(begins);
-        round(begins, [begins[0] + by * way[0], begins[1] + by * way[1]], [tip[0], tip[1] + (begins[1] - tip[1]) * (0.4 + 0.5 * k)], tip, 20, line);
+        round(begins, [begins[0] + by * way[0], begins[1] + by * way[1]], [tip[0], tip[1] + (begins[1] - tip[1]) * (0.4 + STEEPER * k)], tip, 20, line);
         evenly(line, &mut to[..HALF]);
         line.clear();
         line.push(tip);

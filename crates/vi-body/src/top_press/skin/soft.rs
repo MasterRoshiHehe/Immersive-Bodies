@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use super::super::sits::{Now, Place, Rest};
 use super::fat::{Fat, Flesh, Hand, from_line, over};
 use super::*;
-use crate::hand_contact::{HAND_TAGS, PER_SIDE, PIECES};
+use crate::hand_contact::{HAND_TAGS, PER_SIDE, PER_SIDE_PIECES, PIECES};
 use crate::rva::Vec3;
 
 /// Every part of both hands (`PIECES`) and both upper arms: from where to where, and how thick.
@@ -82,6 +82,8 @@ const TAKEN: f32 = 3.0;
 const EVENS: usize = 3;
 const EVENS_ARM: usize = 14;
 const FARTHEST: f32 = 0.30;
+/// Her forearms sink this far into her skin (metres): soft skin closes around them, and no gap shows.
+const INTO: f32 = 0.005;
 /// The skin moves freely from so far beside the cloth on.
 const BESIDE: (f32, f32) = (0.004, 0.024);
 const LOG_MS: u64 = 10_000;
@@ -321,7 +323,7 @@ impl Tissue {
             (std::array::from_fn(|e| {
                 let goes = sub(now[e], was[e]);
                 if long(goes) > JUMP { now[e] } else { add(now[e], goes, AHEAD * (MOST_AHEAD / long(goes).max(1e-6)).min(1.0)) }
-            }), r)
+            }), if PIECES[k % PER_SIDE_PIECES].forearm { r - INTO } else { r })
         })).collect();
         self.seen.clone_from(&look.hands);
         // The way her skin faces and how much of it goes with each place, as she is now.
