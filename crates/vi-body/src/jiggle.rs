@@ -94,6 +94,16 @@ const BIG_FURTHER: f32 = 0.3;
 const BIG_LESS_FRONT: f32 = 0.4;
 /// Bare breasts with soft tissue come to rest by this much sooner.
 const SOFT_STILLER: f32 = 0.45;
+/// With soft tissue a breast flops from side to side loosely, at its own pace however wide its range: a range goes into
+/// how far that swing is shown by this power, the rest of it into a softer spring. Its damping is this share lower, and
+/// this much lower still when big.
+const SIDE_SHOWN: f32 = 0.5;
+const SIDE_LOOSER: f32 = 0.2;
+const SIDE_LOOSER_BIG: f32 = 0.35;
+const SHOWS_S: f32 = 0.12;
+/// It is shown this much wider when big. From this far to the side on it is slowed down to this far at most (metres).
+const SIDE_WIDER_BIG: f32 = 0.3;
+const SIDE_MOST: (f32, f32) = (0.060, 0.115);
 /// A free swing starts to ease off at this share of its limit.
 const SOFT_START: f32 = 0.6;
 /// Tilt of a breast with its free swing: its tip goes this much further across than its root (and more when big).
@@ -375,6 +385,8 @@ struct Spring {
     press: [f32; 3],
     /// What the hands pushed the shown skin out by after the spring in the last pose (a second pass shows the same).
     shown_push: Vec3,
+    /// How many times its swing to the sides is shown now (`Ways::shows`).
+    shows: f32,
 }
 
 /// The turn of one bone: what the game last wrote, and what we last put there. If the game did not write it since,
@@ -551,30 +563,63 @@ struct Ways {
     dir: [Vec3; 3],
     /// Along `dir` (up, forward, to the side), then against it (down, back, to the other side).
     range: [[f32; 2]; 3],
+    /// Share of the damping there is to the sides, and how many times the swing to the sides is shown.
+    loose: f32,
+    shows: f32,
 }
 
 impl Ways {
-    const SAME: Ways = Ways { dir: [Vec3::ZERO; 3], range: [[1.0; 2]; 3] };
+    const SAME: Ways = Ways { dir: [Vec3::ZERO; 3], range: [[1.0; 2]; 3], loose: 1.0, shows: 1.0 };
+
+    /// `of` for a breast `big` 0..1 with this much soft tissue on it, 0..1.
+    fn soft(points: Option<Vec3>, mut range: [[f32; 2]; 3], big: f32, soft: f32) -> Ways {
+        let side = range[2][0];
+        if !(soft > 0.0 && side.is_finite()) || side < MIN_RANGE {
+            return Ways::of(points, range);
+        }
+        let side = side.clamp(SWING_RANGE.0, SWING_RANGE.1);
+        let shows = side.powf(SIDE_SHOWN * soft.min(1.0));
+        range[2] = [side / shows; 2];
+        let mut ways = Ways::made(points, range);
+        if ways.dir[2].len() > 0.0 {
+            (ways.loose, ways.shows) = (1.0 - (SIDE_LOOSER + SIDE_LOOSER_BIG * big) * soft.min(1.0), shows * (1.0 + SIDE_WIDER_BIG * big * soft.min(1.0)));
+        }
+        ways
+    }
+
+    /// A swing as it is shown.
+    fn shown(&self, d: Vec3) -> Vec3 {
+        if self.dir[2].len() == 0.0 || self.shows == 1.0 {
+            return d;
+        }
+        let was = d.dot(self.dir[2]);
+        let (from, most) = SIDE_MOST;
+        d.add(self.dir[2].scale(breast_meet::eased_limit(Vec3::new(was * self.shows, 0.0, 0.0), from, most.max(was.abs())).x - was))
+    }
 
     /// Up (against gravity, square to where it points), forward (where it points), and to the side.
     fn of(points: Option<Vec3>, range: [[f32; 2]; 3]) -> Ways {
+        if range == [[1.0; 2]; 3] { Ways::SAME } else { Ways::made(points, range) }
+    }
+
+    fn made(points: Option<Vec3>, range: [[f32; 2]; 3]) -> Ways {
         let range = range.map(|way| way.map(|r| if r.is_finite() { r.clamp(SWING_RANGE.0, SWING_RANGE.1) } else { 1.0 }));
         let fw = points.filter(|d| finite(*d) && d.len() > 1e-4).map_or(Vec3::new(0.0, -1.0, 0.0), |d| d.normalize());
         let up = DOWN.scale(-1.0).sub(fw.scale(-DOWN.dot(fw)));
-        if range == [[1.0; 2]; 3] || up.len() < 1e-3 {
+        if up.len() < 1e-3 {
             return Ways::SAME;
         }
         let up = up.normalize();
-        Ways { dir: [up, fw, fw.cross(up)], range }
+        Ways { dir: [up, fw, fw.cross(up)], range, ..Ways::SAME }
     }
 
     fn is_same(&self) -> bool {
-        self.range == [[1.0; 2]; 3]
+        self.range == [[1.0; 2]; 3] && self.loose == 1.0
     }
 
     /// The widest range, for how far the limits go.
     fn widest(&self) -> f32 {
-        self.range.iter().flatten().fold(1.0f32, |m, r| m.max(*r))
+        self.range.iter().flatten().fold(1.0f32, |m, r| m.max(*r)).max(self.range[2][0] * self.shows)
     }
 
     /// Range of way `n` where the swing is `x` along it: that side's, eased into the other's within `SIDE_EASE` of its
@@ -624,6 +669,7 @@ impl Pull {
             self.ways.dir.iter().enumerate().fold(Vec3::ZERO, |a, (n, e)| {
                 let x = d.dot(*e);
                 let r = self.ways.at(n, x);
+                let c = if n == 2 { c * self.ways.loose } else { c };
                 a.sub(e.scale(k / r * x + c / r.sqrt() * v.dot(*e)))
             })
         };
@@ -682,6 +728,28 @@ impl Pull {
             }
         }
     }
+}
+
+/// How far a bare breast with soft tissue is shown from its place, pose by pose, while that goes along `targets` (30 a
+/// second) and it points along `points`: the free swing alone, for tests of what hangs on it.
+#[cfg(test)]
+pub(crate) fn swings_along(targets: &[Vec3], points: &[Vec3], cfg: &BodyPhysicsConfig, big: f32) -> Vec<Vec3> {
+    let (k, c) = heavier(sized((cfg.softness, cfg.settling), big), cfg.breast_weight);
+    let side = [cfg.swing_left_right; 2];
+    let (mut x, mut v) = (targets[0], Vec3::ZERO);
+    targets.iter().zip(points).map(|(to, points)| {
+        let ways = Ways::soft(Some(*points), [[cfg.swing_up, cfg.swing_down], [cfg.swing_forward, cfg.swing_back], side], big, 1.0);
+        let free = MAX_OFF * (1.0 + BIG_FURTHER * big) * ways.widest();
+        let pull = Pull { k, c: c * (1.0 + SOFT_STILLER), wall: SOFT_START * free / cfg.breast.max(1e-3), wall_k: k * cfg.breast_weight.min(1.0), heavy: cfg.breast_weight.max(1.0), up: DOWN.scale(-1.0), ways, fine: 1.0, touch: None };
+        for _ in 0..(STEPS_PER_S / 30.0) as u32 {
+            let h = (1.0 / STEPS_PER_S) as f32;
+            v = v.add(pull.accel(x.sub(*to), v).scale(h));
+            x = x.add(v.scale(h));
+        }
+        let shown = ways.shown(x.sub(*to).scale(cfg.breast));
+        let ahead = points.normalize();
+        shown.sub(ahead.scale(shown.dot(ahead) * BIG_LESS_FRONT * big))
+    }).collect()
 }
 
 fn swing(s: &mut Spring, target: Vec3, pull: &Pull, dt: f64) {
@@ -963,7 +1031,7 @@ impl Set {
                 turn: Turn::default(),
                 sag: 0.0,
                 press: [0.0; 3],
-                shown_push: Vec3::ZERO,
+                shows: 1.0, shown_push: Vec3::ZERO,
             })
         });
         if springs.iter().all(Option::is_none) {
@@ -1406,14 +1474,17 @@ impl Set {
             }
             None => (0.0, 0.0),
         });
+        let gives = crate::top_press::skin::soft::gives();
+        // They meet across, where a swing is shown wider (`Ways::shows`).
+        let wide = at[0].map_or(1.0, |p| Ways::soft(p.points, swing_ranges, p.big, gives).shows);
         let (meet, touches) =
-            unsafe { self.meet(&pose, &at, &mut bones, bounce * (1.0 - hold.still), breast, hold.still, weight, limits, dt, fresh || again) };
+            unsafe { self.meet(&pose, &at, &mut bones, bounce * (1.0 - hold.still) * wide, breast, hold.still, weight, limits, dt, fresh || again) };
         let mut shown_off: [Option<Vec3>; 2] = [None; 2];
         // The spring of each bone this pose (`touch`: what a breast feels of the other).
         let pull_of = |i: usize, p: &Placed, touch: Option<Touch>| {
             let (k, c) = if i < 2 { heavier(stiller(sized(breast, p.big), hold.still), weight) } else { butt };
             // With soft tissue on them they are heavy flesh, not a ball on a string: one or two swings and still.
-            let c = if i < 2 { c * (1.0 + SOFT_STILLER * crate::top_press::skin::soft::gives()) } else { c };
+            let c = if i < 2 { c * (1.0 + SOFT_STILLER * gives) } else { c };
             let amount = if i < 2 { bounce * (1.0 - hold.still) } else { cfg.butt };
             // Where its free limit starts to ease in, in the spring's own measure (what is shown is `amount` times it).
             let free = match i {
@@ -1423,7 +1494,7 @@ impl Set {
                 _ => MAX_OFF,
             };
             // Her own ranges of swing (or the top's): the limits go as far as the widest.
-            let ways = if i < 2 { Ways::of(p.points, swing_ranges) } else { Ways::SAME };
+            let ways = if i < 2 { Ways::soft(p.points, swing_ranges, p.big, gives) } else { Ways::SAME };
             let free = free * ways.widest();
             let fine = if i < 2 { (1.0 / weight as f64).max(1.0).ceil() } else { 1.0 };
             let wall_k = if i < 2 { k * weight.min(1.0) } else { k };
@@ -1471,7 +1542,7 @@ impl Set {
                     _ => None,
                 };
                 if let Some(sf) = self.surfaces[i].as_mut().filter(|_| i < 2) {
-                    sf.gives = crate::top_press::skin::soft::gives();
+                    sf.gives = gives;
                 }
             }
             let surface = self.surfaces[i].as_ref();
@@ -1542,6 +1613,12 @@ impl Set {
                 _ => swing(s, target, &pull, dt),
             }
             let mut swung = s.x.sub(target).scale(amount);
+            // A hand meets the swing as it is, the way over to that is not a jolt.
+            if !again {
+                let to = if touched == 0 { ways.shows } else { 1.0 };
+                s.shows = if fresh { to } else { to + (s.shows - to) * (-(dt as f32) / SHOWS_S).exp() };
+            }
+            swung = Ways { shows: s.shows, ..ways }.shown(swung);
             // Big breasts move up, down and sideways more than to and fro (free swing only, never a hand's push).
             if let (Some(d), true) = (p.points, touched == 0 && p.big > 0.0) {
                 let fw = d.normalize();
