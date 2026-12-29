@@ -15,6 +15,7 @@
 mod accessory_guard;
 #[cfg(not(feature = "standalone"))]
 mod arm_bend;
+mod arm_cross;
 #[cfg(not(feature = "standalone"))]
 mod arm_room;
 #[cfg(not(feature = "standalone"))]
@@ -1096,6 +1097,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 let (sag, support) = room.sag(jiggle::config().sag);
                 reshape = sag_shape::set(row.ped, sag_shape::hold(sag, support));
                 reshape |= breast_support::is_new_for(row.ped, &fit);
+                arm_room::breasts_are(breast_support::size(desired.as_ref()));
                 room.press = top_press::tick(row.ped, now, breast_support::tightness(&worn), jiggle::config().top_press, breast_support::size(desired.as_ref()), &people, !is_player || !has_stand_in);
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }

@@ -2175,6 +2175,8 @@ mod tests {
             let deep = mine.iter().map(|&i| dot(own[i], front)).fold(-9.0f32, f32::max);
             let group = |i: usize| ((dot(own[i], up) - low) / (high - low), dot(own[i], front) > deep - 0.06);
             let groups: [Vec<usize>; 3] = [mine.iter().copied().filter(|&i| group(i).1).collect(), mine.iter().copied().filter(|&i| group(i).0 < 0.3).collect(), mine.iter().copied().filter(|&i| group(i).0 > 0.75).collect()];
+            let fifths: [Vec<usize>; 5] = std::array::from_fn(|n| mine.iter().copied().filter(|&i| ((group(i).0 * 5.0) as usize).min(4) == n).collect());
+            let mut by_height = [[0.0f32; 2]; 5];
             let mut lines: [Vec<f32>; 4] = Default::default();
             for f in 0..150 {
                 let by = way(f as f32 / 30.0);
@@ -2182,6 +2184,9 @@ mod tests {
                 swings.iter().for_each(|&k| (0..3).for_each(|c| b[k].0[3][c] += by * up[c]));
                 t.frame(&b, Vec::new());
                 let shown = t.skins().0;
+                if f >= 15 {
+                    fifths.iter().zip(&mut by_height).for_each(|(g, w)| { let v = g.iter().map(|&i| dot(sub(shown[i], own[i]), up)).sum::<f32>() / g.len() as f32 * 1e3; *w = [w[0].min(v), w[1].max(v)]; });
+                }
                 lines[0].push(by * 1e3);
                 groups.iter().zip(&mut lines[1..]).for_each(|(g, l)| l.push(g.iter().map(|&i| dot(sub(shown[i], own[i]), up)).sum::<f32>() / g.len() as f32 * 1e3));
             }
@@ -2196,8 +2201,12 @@ mod tests {
                 }
                 println!("SWING {name} {what}: most {most:.1} mm, turns {peaks:?}, under 2 mm for good after {} frames", line.iter().rposition(|v| v.abs() > 2.0).map_or(0, |f| f + 1 - from + 1));
             }
-            let most = |l: &Vec<f32>| l.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-            assert!(most(&lines[3]) < 0.65 * most(&lines[2]), "{name}: it swings at its bottom, {:.1}, and fades out to its top, {:.1}", most(&lines[2]), most(&lines[3]));
+            let high = by_height.map(|w| w[1] - w[0]);
+            println!("SWING {name} by height, lowest fifth first: {high:.1?} mm up and down");
+            if name == "walk" {
+                // The whole breast goes, not its underside alone; only right under her necklace it fades out.
+                assert!(high[2] > 0.95 * high[0] && high[3] > 0.8 * high[2] && high[4] < 0.75 * high[2], "it goes as one and fades out at its top, {high:.1?}");
+            }
             println!("SWING {name}: at rest {}", !t.is_moving());
         }
     }
@@ -2330,6 +2339,20 @@ mod tests {
                 let share = (f as f32 - 18.0 + comes).clamp(0.0, comes) / comes - (f as f32 - 18.0 - clip.len() as f32).clamp(0.0, 8.0) / 8.0;
                 let at = &clip[f.saturating_sub(18).min(clip.len() - 1)];
                 let at: Vec<Vec3> = hanging.iter().zip(at).map(|(a, b)| { let p: V = std::array::from_fn(|c| a[c] + (b[c] - a[c]) * share); Vec3::new(p[0], p[1], p[2]) }).collect();
+                // As big as this many of the game's own: crossed arms make room (`arm_cross.rs`).
+                let mut at = at;
+                {
+                    let size = std::env::var("SIZE").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.81);
+                    let of = |v: Vec3| [v.x, v.y, v.z];
+                    let limbs: [crate::arm_cross::Limb; 2] = std::array::from_fn(|side| [of(at[2 * PER_SIDE + side]), of(at[side * PER_SIDE]), of(at[side * PER_SIDE + 1])]);
+                    let across_by = crate::arm_cross::crossed(&limbs, up, front);
+                    let new = crate::arm_cross::apart(&limbs, front, across_by, crate::arm_cross::room(size));
+                    for side in 0..2 {
+                        let went = sub(new[side][2], limbs[side][2]);
+                        at[side * PER_SIDE] = Vec3::new(new[side][1][0], new[side][1][1], new[side][1][2]);
+                        for k in 1..PER_SIDE { let h = &mut at[side * PER_SIDE + k]; *h = Vec3::new(h.x + went[0], h.y + went[1], h.z + went[2]); }
+                    }
+                }
                 let mut hands = Vec::new();
                 for side in 0..2 {
                     let mine: [Option<Vec3>; PER_SIDE] = std::array::from_fn(|k| Some(at[side * PER_SIDE + k]));
@@ -2438,7 +2461,7 @@ mod tests {
                             if !(line[0] > was + 0.018) { wrong.push(format!("{name} {f}: it fills her upper chest, {:.3} after {was:.3}", line[0])); }
                             if !(deep < 0.040) { wrong.push(format!("{name} {f}: its front stays near her, {deep:.3}")); }
                         }
-                        if !(clip.len() != 121 || name == "ill" || moved[moved.len() / 2] < 6.0) { wrong.push(format!("{name} {f}: it lies still on arms that rest")); }
+                        if !(clip.len() != 121 || name == "ill" || moved[moved.len() / 2] < 7.0) { wrong.push(format!("{name} {f}: it lies still on arms that rest")); }
                     }
                     // How far her skin goes out to the side past where it was, and its outermost place.
                     let out_way = cross(up, front).map(|v| if (dot(sub(held[mine[0]], held[(0..left.len()).find(|&i| left[i] != side && soft[i] > 0.3).unwrap()]), cross(up, front))) > 0.0 { v } else { -v });

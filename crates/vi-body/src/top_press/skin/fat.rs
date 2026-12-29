@@ -163,10 +163,11 @@ const PALM: f32 = 0.020;
 const UPPER: f32 = 0.5;
 const HANGS_S: f32 = 1.0;
 const MOST_UPPER: f32 = 0.04;
-/// A breast swings most at its bottom and less and less towards her chest: from this high up in it on, over this way (shares of
-/// how tall it is), by this much less at its top. Its lowest part goes this much further than its bones, less and less up to there.
-const FADES: (f32, f32, f32) = (0.30, 0.50, 0.92);
-const LOW_SWINGS: f32 = 0.9;
+/// A breast swings as a whole, from its underside to well above the nipple. Only from this high up in it on, over this way
+/// (shares of how tall it is), it goes less, by this much at its top.
+const FADES: (f32, f32, f32) = (0.60, 0.25, 1.1);
+/// Up to this height its underside goes less than its bones, by this much at the bottom: it is not what is seen to swing.
+const UNDER: (f32, f32) = (0.5, 0.8);
 /// What touches a hand keeps this share of its speed in each step: fat does not spring off.
 const STICKS: f32 = 0.7;
 /// Flesh further on the wrong side of an arm than this has something else in its way (metres).
@@ -290,8 +291,8 @@ impl Flesh {
                 let height = (p[2] - rises.0) / (rises.1 - rises.0);
                 let beyond = if breast[near[0].1] > 0.02 { 1.0 } else { chest };
                 let less = FADES.2 * ease((height - FADES.0) / FADES.1);
-                f.fades.push(follows * (less - LOW_SWINGS * (1.0 - ease(height / (2.0 * FADES.0)))));
-                f.rides.push((1.0 - follows).clamp(0.0, 1.0) * ease((height - 0.4) / 0.3) * ease(soft[near[0].1] / 0.3) * beyond * (1.0 - less));
+                f.fades.push(follows * (less + UNDER.1 * (1.0 - ease(height / UNDER.0))));
+                f.rides.push((1.0 - follows).clamp(0.0, 1.0) * ease((height - 0.4) / 0.3) * ease(soft[near[0].1] / 0.3) * beyond * (1.0 - less).max(0.0));
                 f.side.push(usize::from(side));
                 f.made.push(p);
                 f.holds.push(hold);
