@@ -649,6 +649,14 @@ pub(crate) fn support(worn: &[WornPiece]) -> f32 {
     with_rt(|rt| worn.iter().filter(|p| p.item != 0).map(|p| support_in(&rt.items, p)).fold(0.0, f32::max))
 }
 
+/// Hoodies, jackets, body warmers, coats and vests over another top or a bra: that shapes her, whatever size they have.
+pub(crate) fn outer(worn: &[WornPiece]) -> Vec<u32> {
+    let is_outer = |p: &&WornPiece| crate::skin_room::OPEN_FRONTS.contains(&p.slot);
+    let over_chest = || worn.iter().filter(|p| p.item != 0 && p.item != GAME_BRA && is_over_chest(p.slot, p.item));
+    if over_chest().all(|p| is_outer(&p)) { return Vec::new() }
+    over_chest().filter(is_outer).map(|p| p.item).collect()
+}
+
 /// The tightest of what she wears.
 pub(crate) fn tightness(worn: &[WornPiece]) -> f32 {
     with_rt(|rt| tightness_in(&rt.items, worn))
@@ -660,7 +668,8 @@ fn tightness_in(items: &Items, worn: &[WornPiece]) -> f32 {
         entry_in(items, p).map_or(by_kind, |e| e.tightness(by_kind))
     };
     // The game puts its own bra under many tops and hides it: it only counts when nothing else is worn over the breasts.
-    let most = |bra: bool| worn.iter().filter(|p| p.item != 0 && (p.item == GAME_BRA) == bra).map(of).fold(0.0, f32::max);
+    let outer = outer(worn);
+    let most = |bra: bool| worn.iter().filter(|p| p.item != 0 && !outer.contains(&p.item) && (p.item == GAME_BRA) == bra).map(of).fold(0.0, f32::max);
     let tops = most(false);
     if tops > 0.0 { tops } else { most(true) }
 }
@@ -676,6 +685,19 @@ pub(crate) mod tests {
 
     fn w(item: u32, variant: u32, slot: u32) -> WornPiece {
         WornPiece { item, variant, slot }
+    }
+
+    #[test]
+    fn a_jacket_over_a_top_does_not_shape_her() {
+        let (jacket, tee, bra) = (w(0x7001, 0, 0xB82D_0DBA), w(0x7002, 0, 0xB717_4333), w(0x7003, 0, 0xA997_270C));
+        let shorts = w(0x7004, 0, 0x9173_11A8);
+        for top in [tee, bra] {
+            assert_eq!(outer(&[jacket, top, shorts]), [0x7001]);
+        }
+        assert!(outer(&[jacket, shorts]).is_empty() && outer(&[tee, shorts]).is_empty(), "alone it does");
+        assert!(outer(&[jacket, w(GAME_BRA, 0, 0xA997_270C)]).is_empty(), "nobody sees the game's own bra");
+        let items = parse(r#"{"items": {"0x7001": {"tightness": 2.0}, "0x7002": {"tightness": 0.5}}}"#).unwrap();
+        assert_eq!((tightness_in(&items, &[jacket, tee]), tightness_in(&items, &[jacket])), (0.5, 2.0));
     }
 
     #[test]

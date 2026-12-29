@@ -23,7 +23,7 @@ const TOPS: [u32; 11] = [
     0x485E_E834, 0x96B7_9275,
 ];
 /// Hoodies, jackets, body warmers, coats, vests.
-const OPEN_FRONTS: [u32; 5] = [0x70D4_BE6A, 0xB82D_0DBA, 0xAC64_1C9A, 0xE06D_30CE, 0x485E_E834];
+pub(crate) const OPEN_FRONTS: [u32; 5] = [0x70D4_BE6A, 0xB82D_0DBA, 0xAC64_1C9A, 0xE06D_30CE, 0x485E_E834];
 /// Pants, shorts, skirts.
 const BOTTOMS: [u32; 3] = [0x1D4C_528A, 0x9173_11A8, 0xA0E3_AB7F];
 /// Dresses, full body clothes, jumpsuits, overalls, rompers, bodysuits.
@@ -87,6 +87,12 @@ impl Room {
     /// Sag, and how much of it the clothes hold up.
     pub fn sag(&self, body: f32) -> (f32, f32) {
         self.motion.sag.map_or((body, self.support), |own| (own, 0.0))
+    }
+
+    /// A jacket over a top that nothing keeps off that top: the breasts cannot swing far in there. Where ogc-cloth keeps both off
+    /// them they have their full size ([`Room::keep_size`]), and swing as in any top.
+    pub fn is_stiff(&self) -> bool {
+        self.layered && self.breasts < 1.0
     }
 
     /// Covered breasts keep their size where ogc-cloth keeps the clothes off them (`cloth_marks::full_size`).

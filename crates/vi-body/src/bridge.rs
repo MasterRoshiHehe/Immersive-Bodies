@@ -148,6 +148,11 @@ pub extern "system" fn vi_body_bridge(drawable: u64) -> i32 {
     item.and_then(breast_support::bridge_of).map_or(-1, i32::from)
 }
 
+/// The item that this drawable is of, if she shows it.
+pub(crate) fn item_of(drawable: usize) -> Option<u32> {
+    with_state(|s| s.items.get(&drawable).copied())
+}
+
 /// For ogc-cloth, from any thread: the size set for the garment with this drawable, 1 as made.
 #[unsafe(no_mangle)]
 pub extern "C" fn vi_body_top_size(drawable: u64) -> f32 {

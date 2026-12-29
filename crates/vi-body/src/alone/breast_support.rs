@@ -26,6 +26,10 @@ pub(crate) fn fit(_: &[WornPiece]) -> Fit {
     Fit
 }
 
+pub(crate) fn outer(_: &[WornPiece]) -> Vec<u32> {
+    Vec::new()
+}
+
 pub(crate) fn tightness(_: &[WornPiece]) -> f32 {
     0.0
 }

@@ -38,12 +38,13 @@ const HEADER: usize = 0x80;
 const DRAWABLES: [usize; 3] = [3, 6, 0];
 /// How often her outfit is looked at.
 const LOOK_MS: u64 = 200;
+/// While it is being read.
+const READING_MS: u64 = 40;
 /// The nearest level of detail of a drawable, and where a piece's word can name one.
 const LEVEL: usize = 0x50;
 const REACH: usize = 0x400;
-/// An outfit is read once it has been the same for this long, and again later: its meshes may still be loading.
-/// In a menu it is read at once. A later reading also finds where ogc-cloth has lifted the edges to.
-const PLAY_MS: [u64; 5] = [400, 1_000, 2_500, 4_500, 8_000];
+/// An outfit is read at once, and again later: its meshes may still be loading. A later reading also finds where ogc-cloth has lifted the edges to.
+const PLAY_MS: [u64; 6] = [0, 300, 1_000, 2_500, 4_500, 8_000];
 const MENU_MS: [u64; 7] = [0, 120, 400, 1_200, 2_200, 4_000, 8_000];
 /// Edges that moved less than this since the last reading have come to rest. They are only read to a millimetre.
 const EDGE_STAYS: f32 = 0.0015;
@@ -214,7 +215,9 @@ struct Found {
     /// How far each of them was made to lie off her skin below the nipples ([`shape::ease_of`]).
     eases: Vec<Option<f32>>,
     /// Does its band hold her ([`shape::has_band`]), and how heavy is it ([`shape::heavy`])?
-    kinds: Vec<(bool, f32)>,
+    kinds: Vec<(bool, f32, bool)>,
+    /// Is it a jacket over another top? Then its size does not shape her.
+    outer: Vec<bool>,
     /// Where ogc-cloth has the points of each of them, as they sit on her.
     sat: Vec<Vec<V>>,
     /// How often this outfit was read, with breasts of this size.
@@ -307,19 +310,20 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
                 out.sitting += usize::from(sits.is_some());
                 held += usize::from(!lifted.is_empty());
                 out.shown.push((at, size));
+                out.outer.push(crate::bridge::item_of(at).is_some_and(|i| outer().contains(&i)));
                 out.meshes.push((made.points.len(), made.faces.len()));
                 // It was made once: what was found stays.
                 let i = out.eases.len();
                 let known = before.and_then(|b| (b.shown.get(i)?.0 == at && b.meshes.get(i) == out.meshes.last()).then(|| (b.eases[i], b.kinds[i])));
                 let whole_made = || Mesh { points: points.clone(), faces: made.faces.clone(), ..Mesh::default() };
-                out.kinds.push(known.map_or_else(|| (shape::has_band(&whole_made()), shape::heavy(&points, &made.faces)), |k| k.1));
+                out.kinds.push(known.map_or_else(|| (shape::has_band(&whole_made()), shape::heavy(&points, &made.faces), shape::is_open(&points, &made.faces)), |k| k.1));
                 out.eases.push(known.map(|k| k.0).unwrap_or_else(|| {
                     let ease = shape::ease_of(&whole_made());
                     tell_ease(piece, ease);
                     ease
                 }));
                 // Only cloth that ogc-cloth moves gives way to her skin.
-                let holds = if lifted.is_empty() { -1.0 } else { shape::holds(out.eases[i], out.kinds[i].0, size.unwrap_or(1.0), out.kinds[i].1) };
+                let holds = if lifted.is_empty() { -1.0 } else { shape::holds(out.eases[i], out.kinds[i].0, size.unwrap_or(1.0), out.kinds[i].1, out.kinds[i].2) };
                 if let Some(hem) = fit::lid(&points, &made.faces) {
                     let over = bare::belly(hem);
                     belly = std::array::from_fn(|i| belly[i] | over[i]);
@@ -344,10 +348,16 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
         out.bare = std::array::from_fn(|i| out.bare[i] | chest[i] | belly[i]);
     }
     out.tops = tops.len();
+    // A jacket alone is what shapes her.
+    if !out.outer.contains(&false) {
+        out.outer.fill(false);
+    }
+    let (over, tops): (Vec<_>, Vec<_>) = tops.into_iter().zip(&out.outer).partition(|t| *t.1);
+    let [over, tops] = [over, tops].map(|t| t.into_iter().map(|t| t.0).collect::<Vec<Cloth>>());
     out.cells = shape::together(&tops.iter().map(|c| c.cells).collect::<Vec<_>>());
     out.cloth = Arc::new(tops);
     let mut stays: Option<Vec<skin::OnHer>> = None;
-    if let Some(b) = before.filter(|b| b.tops == out.tops && b.unread == 0 && b.shown == out.shown && b.meshes == out.meshes) {
+    if let Some(b) = before.filter(|b| b.tops == out.tops && b.unread == 0 && b.shown == out.shown && b.outer == out.outer && b.meshes == out.meshes) {
         // The same outfit again: what was found stays, also in another pose. Else her skin would be made anew, and
         // ogc-cloth would start over, for every way she stands. Only at first can it be wrong, while the meshes load. But
         // her pressed skin moves the cloth again, and her skin follows its edges until they stay. That ends by itself: an
@@ -365,7 +375,7 @@ fn find_with(pieces: &[Piece], body: Option<(Now, &Rest)>, before: Option<&Found
     }
     out.patch = Arc::new(shape::cells_at(&out.cloth, shape::patch()));
     out.now = body.map(|b| b.0);
-    out.own = stays.unwrap_or_else(|| own.into_iter().map(|l| skin::on_her(l, &out.cloth, &lies, ways.as_ref())).collect());
+    out.own = stays.unwrap_or_else(|| own.into_iter().map(|l| skin::over_it(skin::on_her(l, &out.cloth, &lies, ways.as_ref()), &over)).collect());
     out.others = others_with(&out.skin, hers, people);
     out.took_ms = start.elapsed().as_secs_f32() * 1e3;
     out
@@ -386,9 +396,20 @@ impl Found {
     /// How tight the tops are in the size they are shown in: nothing as made, [`MOST_TIGHT`] in the smallest. `None` where
     /// they can only be shown as made.
     fn tight(&self) -> Option<f32> {
-        let least = self.shown.iter().filter_map(|s| s.1).reduce(f32::min)?;
+        let least = self.shown.iter().zip(&self.outer).filter(|s| !s.1).filter_map(|s| s.0.1).reduce(f32::min)?;
         Some(((1.0 - least) / (1.0 - SMALLEST)).clamp(0.0, 1.0) * MOST_TIGHT)
     }
+}
+
+/// The jackets that are worn over another top now.
+static OUTER: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn outer() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    OUTER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn wears_over(items: Vec<u32>) {
+    *outer() = items;
 }
 
 /// How many of these people show the same skin mesh as she does.
@@ -455,7 +476,7 @@ pub(crate) fn tick(ped: usize, now: u64, tight: f32, strength: f32, size: f32, p
     let Some(w) = all.iter_mut().find(|w| w.ped == ped) else { return Press::default() };
     w.seen = now;
     let mut read = false;
-    if now.saturating_sub(w.looked) >= LOOK_MS || crate::jiggle::at_once() {
+    if now.saturating_sub(w.looked) >= if w.job.is_some() { READING_MS } else { LOOK_MS } || crate::jiggle::at_once() {
         w.looked = now;
         let worn = pieces(ped);
         w.look(now, crate::rva::entity_skeleton(ped), &worn);
@@ -592,7 +613,7 @@ impl Watch {
             self.press = cells.map_or(Press::default(), |(c, tight)| {
                 let (tight, size) = (tight as f32 / 40.0, of.1 as f32 / 40.0);
                 // The closest of them carries her. Where nothing lifts the cloth onto her she stays as she is.
-                let ease = self.found.as_ref().filter(|_| !of.2).and_then(|f| f.eases.iter().zip(&f.shown).filter_map(|(e, s)| Some(shape::ease_in((*e)?, s.1.unwrap_or(1.0)))).reduce(f32::min));
+                let ease = self.found.as_ref().filter(|_| !of.2).and_then(|f| f.eases.iter().zip(&f.shown).zip(&f.outer).filter(|e| !e.1).filter_map(|((e, s), _)| Some(shape::ease_in((*e)?, s.1.unwrap_or(1.0)))).reduce(f32::min));
                 let mut field = Field::solve_for(&c, tight, size, ease).alone(of.2);
                 if let Some(found) = &self.found {
                     match found.own.iter().find(|o| o.0.middle && o.0.places.len() == o.1.len()) {
@@ -956,9 +977,14 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(if w.job.is_some() { 20 } else { 1 }));
             }
         };
-        run(&mut w, 1_000, 300);
-        assert!(w.job.is_none() && w.found.is_none(), "not while she changes");
-        run(&mut w, 1_300, 1_500);
+        w.step(1_000, pieces(her), &[her], &people);
+        assert!(w.job.is_some(), "at once");
+        while w.job.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            w.step(1_050, pieces(her), &[her], &people);
+        }
+        assert!(w.found.is_some());
+        run(&mut w, 1_150, 1_650);
         let found = w.found.clone().expect("read");
         assert_eq!((found.tops, found.unread, found.others), (1, 0, 1));
         assert_ne!(w.press(Some(1.0), 1.8), Press::default());

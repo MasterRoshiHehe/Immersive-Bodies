@@ -1542,7 +1542,7 @@ impl Set {
         let mut bones = (!again && close.contains(&true)).then(|| unsafe { self.skin_bones(&pose, &at) });
         // How far each breast swings freely before it eases into its limit (as shown below).
         let limits = [0, 1].map(|i| match at[i] {
-            _ if room.layered => (SOFT_START * MAX_OFF_LAYERED, MAX_OFF_LAYERED),
+            _ if room.is_stiff() => (SOFT_START * MAX_OFF_LAYERED, MAX_OFF_LAYERED),
             Some(p) => {
                 let most = MAX_OFF * (1.0 + BIG_FURTHER * p.big) * Ways::of(p.points, swing_ranges).widest();
                 (SOFT_START * most, most)
@@ -1568,7 +1568,7 @@ impl Set {
             let amount = if i < 2 { bounce * (1.0 - hold.still) } else { cfg.butt };
             // Where its free limit starts to ease in, in the spring's own measure (what is shown is `amount` times it).
             let free = match i {
-                0 | 1 if room.layered => MAX_OFF_LAYERED,
+                0 | 1 if room.is_stiff() => MAX_OFF_LAYERED,
                 0 | 1 => MAX_OFF * (1.0 + BIG_FURTHER * p.big),
                 _ if room.butt < 1.0 => MAX_OFF_COVERED,
                 _ => MAX_OFF,
@@ -1744,7 +1744,7 @@ impl Set {
             let hit = touched != 0;
             let most = match i {
                 // A jacket over a top does not swing along: a hand cannot push the breast through it either.
-                0 | 1 if room.layered => MAX_OFF_LAYERED,
+                0 | 1 if room.is_stiff() => MAX_OFF_LAYERED,
                 _ if hit => most_touched,
                 2.. if room.butt < 1.0 => MAX_OFF_COVERED,
                 _ => MAX_OFF,
@@ -1755,7 +1755,7 @@ impl Set {
                 WINDOW_DEEPEST.fetch_max((len.min(most) * 100_000.0) as u32, Ordering::Relaxed);
             }
             // Big breasts travel further when free.
-            let most = if i < 2 && !hit && !room.layered { most * (1.0 + BIG_FURTHER * p.big) * ways.widest() } else { most };
+            let most = if i < 2 && !hit && !room.is_stiff() { most * (1.0 + BIG_FURTHER * p.big) * ways.widest() } else { most };
             if hit {
                 // A hand's push stops exactly at its limit.
                 if len > most {
@@ -1768,10 +1768,12 @@ impl Set {
             // What a tight top keeps of the swing goes to the skin that is bare beside it.
             if i < 2 {
                 use crate::top_press::skin::soft;
-                let kept = soft::kept_of(soft::held_back(), own.in_top.unwrap_or(cfg.top_bounce));
+                let in_top = own.in_top.unwrap_or(cfg.top_bounce);
+                let (kept, further) = soft::kept_of(soft::held_back(), in_top);
                 let all = if swung.len() > most { swung.scale(most / swung.len()) } else { swung };
                 let swing = all.scale(kept);
-                soft::keeps_back(i, [swing.x, swing.y, swing.z], [all.x, all.y, all.z], own.cleavage.unwrap_or(cfg.cleavage_bounce));
+                off = off.add(all.scale(further - 1.0));
+                soft::keeps_back(i, [swing.x, swing.y, swing.z], [all.x, all.y, all.z], own.cleavage.unwrap_or(cfg.cleavage_bounce), in_top);
                 off = off.sub(swing);
             }
             let shown = off.len();
@@ -2447,8 +2449,9 @@ mod tests {
             }
             most
         };
-        let under = Room { layered: true, ..NONE };
+        let under = Room { layered: true, breasts: 0.75, ..NONE };
         assert!(peak(NONE, 2) > MAX_OFF_LAYERED + 0.005 && peak(under, 2) <= MAX_OFF_LAYERED + 1e-5);
+        assert_eq!(peak(NONE, 2), peak(Room { layered: true, ..NONE }, 2), "as in any top where both are kept off her");
         assert_eq!(peak(NONE, 5), peak(under, 5), "the butt swings as before");
     }
 
@@ -2735,7 +2738,7 @@ mod tests {
         assert!((held - 0.045).abs() < 1e-4 && peak <= MAX_OFF + 1e-5, "{held} {peak}");
         let (held, _) = deepest(BodyPhysicsConfig { hand_push_mm: 10.0, ..still() }, NONE);
         assert!((held - 0.010).abs() < 1e-4, "{held}");
-        let (held, peak) = deepest(still(), Room { layered: true, ..NONE });
+        let (held, peak) = deepest(still(), Room { layered: true, breasts: 0.75, ..NONE });
         assert!(held <= MAX_OFF_LAYERED + 1e-5 && peak <= MAX_OFF_LAYERED + 1e-5, "{held} {peak}");
     }
 

@@ -608,11 +608,29 @@ pub fn ease_in(ease: f32, size: f32) -> f32 {
     ease + (ease.min(EASE_SMALLEST) - ease) * ((1.0 - size) / 0.5).clamp(0.0, 1.0)
 }
 
+/// A top that is closed in front holds her a little, however loose. Only an open jacket holds nothing at all.
+const LEAST_HOLDS: f32 = 0.001;
+
 /// How firmly a top holds a breast that moves, 0 to 1. `ease`: [`ease_of`] it; one that leaves the underside bare, as a bikini
 /// does, holds half. `size`: as shown, a smaller one holds more and a larger one less.
-/// `band`: [`has_band`]. `heavy`: [`heavy`], a jacket lies on them with its weight.
-pub fn holds(ease: Option<f32>, band: bool, size: f32, heavy: f32) -> f32 {
-    (ease.map_or(HOLDS_BARE, |e| if band { 1.0 } else { carries(e) }) + (1.0 - size) * HOLDS_SMALLER + HEAVY_HOLDS * heavy).clamp(0.0, 1.0)
+/// `band`: [`has_band`]. `heavy`: [`heavy`], a jacket lies on them with its weight, but for an open one ([`is_open`]).
+pub fn holds(ease: Option<f32>, band: bool, size: f32, heavy: f32, open: bool) -> f32 {
+    if open { return 0.0 }
+    (ease.map_or(HOLDS_BARE, |e| if band { 1.0 } else { carries(e) }) + (1.0 - size) * HOLDS_SMALLER + HEAVY_HOLDS * heavy).clamp(LEAST_HOLDS, 1.0)
+}
+
+/// Nothing of a garment runs across the middle of her front, from her hips up to the collarbones: an open jacket. It hangs from
+/// her shoulders, and holds nothing. A bikini has a string there, and a swimsuit that is cut deep her belly.
+pub fn is_open(points: &[V], faces: &[[u32; 3]]) -> bool {
+    const FROM: f32 = -0.20;
+    /// Above this a collar can go around her neck.
+    const TO: f32 = 0.30;
+    /// Halves that meet at a seam are joined.
+    const APART: f32 = 0.003;
+    !faces.iter().any(|f| {
+        let t = f.map(|i| points[i as usize]);
+        t.iter().all(|p| p[1] <= -0.02) && t.iter().any(|p| p[0] <= APART) && t.iter().any(|p| p[0] >= -APART) && t.iter().any(|p| p[2] > FROM) && t.iter().any(|p| p[2] < TO)
+    })
 }
 
 /// How heavy a garment is, 0 for a t-shirt or less, 1 for a jacket: by how much cloth is in it above her hips, inside and
@@ -681,6 +699,15 @@ fn both(a: Cell, b: Cell) -> Cell {
         (Some(_), None) => a,
         (None, Some(_)) => b,
         (None, None) => if a.edge <= b.edge { a } else { b },
+    }
+}
+
+/// What a place that is under a top is under with a jacket over that: the top, but both hold it. A bare one is under the jacket.
+pub fn under_both(top: Cell, jacket: Cell) -> Cell {
+    match (top.height, jacket.height) {
+        (Some(_), Some(_)) => Cell { holds: top.holds.max(jacket.holds), ..top },
+        (None, Some(_)) => jacket,
+        _ => top,
     }
 }
 

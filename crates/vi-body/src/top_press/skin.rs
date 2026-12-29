@@ -83,6 +83,13 @@ pub struct Bends {
     asides: Vec<super::sits::Aside>,
     /// The way each place faces as she stands. Empty as the others.
     faces: Vec<V>,
+    /// What a jacket over her top lies over. Its size does not shape her: the top below it does.
+    over: Vec<Cell>,
+}
+
+/// What lies over each place with the jacket over her top.
+fn with_over(cells: &[Cell], bends: &Bends) -> Arc<Vec<Cell>> {
+    Arc::new(if bends.over.len() == cells.len() { cells.iter().zip(&bends.over).map(|(c, o)| shape::under_both(*c, *o)).collect() } else { cells.to_vec() })
 }
 
 /// Pressed together the breasts meet in the middle and stand against each other like a wall, from the chest to where they
@@ -164,7 +171,16 @@ pub fn on_her(level: Arc<Level>, cloth: &[shape::Cloth], lies: &[shape::Lies], w
     let asides = ways.and_then(|w| super::sits::asides(&level, w)).unwrap_or_default();
     let faces = faces_of(&level, &asides);
     let meets = meets(&level, &cells, &asides, &faces);
-    (level, cells, Arc::new(Bends { of, outs, meets, asides, faces }))
+    (level, cells, Arc::new(Bends { of, outs, meets, asides, faces, over: Vec::new() }))
+}
+
+/// With what is worn over her top.
+pub fn over_it((level, cells, bends): OnHer, over: &[shape::Cloth]) -> OnHer {
+    if over.is_empty() { return (level, cells, bends) }
+    let mut lies = shape::cells_at(over, &level.places);
+    lies.iter_mut().zip(&cells).for_each(|(o, c)| (o.cover, o.grows) = (c.cover, c.grows));
+    let bends = Arc::try_unwrap(bends).unwrap_or_default();
+    (level, cells, Arc::new(Bends { over: lies, ..bends }))
 }
 
 /// Which mesh her piece gets in place of `model`. `None`: leave it.
@@ -1063,6 +1079,8 @@ fn geometries(at: usize) -> Option<Vec<(usize, usize, usize)>> {
 struct Shown {
     level: Arc<Level>,
     cells: Arc<Vec<Cell>>,
+    /// The same with what is worn over her top ([`Bends::over`]): her flesh does not go through that either.
+    all: Arc<Vec<Cell>>,
     bends: Arc<Bends>,
     /// What it should show: the shape for this, or as made.
     aim: Option<Field>,
@@ -1204,6 +1222,7 @@ impl Shown {
     /// Something else lies over her: what it should show has to be worked out again.
     fn lies(&mut self, cells: Vec<Cell>, bends: Arc<Bends>) {
         if !Arc::ptr_eq(&self.bends, &bends) || *self.cells != cells {
+            self.all = with_over(&cells, &bends);
             (self.cells, self.bends, self.due) = (Arc::new(cells), bends, true);
         }
     }
@@ -1333,7 +1352,7 @@ impl State {
             let still = vec![[0.0; 3]; level.places.len()];
             let left = level.own.clone();
             self.shown.push(Shown {
-                level, cells: Arc::new(cells), bends, aim: None, now: still, soft: None, tucks: Vec::new(), left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
+                level, all: with_over(&cells, &bends), cells: Arc::new(cells), bends, aim: None, now: still, soft: None, tucks: Vec::new(), left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
             });
         }
         along.iter().for_each(|a| along::Rider::add(&mut self.along, a));
@@ -1926,14 +1945,35 @@ mod tests {
     #[test]
     fn tight_small_and_heavy_tops_hold_more() {
         use shape::{heavy, holds};
-        assert_eq!([holds(Some(0.008), false, 1.0, 0.0), holds(Some(0.02), false, 1.0, 0.0), holds(None, false, 1.0, 0.0)], [1.0, 0.0, 0.5]);
-        assert_eq!(holds(Some(0.0155), true, 1.0, 0.0), 1.0, "a sports bra has a band");
-        assert!(holds(Some(0.02), false, 0.8, 0.0) > 0.3 && holds(None, false, 1.2, 0.0) < 0.2, "the size slider");
+        assert_eq!([holds(Some(0.008), false, 1.0, 0.0, false), holds(Some(0.02), false, 1.0, 0.0, false), holds(None, false, 1.0, 0.0, false)], [1.0, 0.001, 0.5]);
+        assert_eq!(holds(Some(0.0155), true, 1.0, 0.0, false), 1.0, "a sports bra has a band");
+        assert!(holds(Some(0.02), false, 0.8, 0.0, false) > 0.3 && holds(None, false, 1.2, 0.0, false) < 0.2, "the size slider");
         // Sheets of half a square metre: two above her hips, one below them.
         let points: Vec<V> = [0.0, 0.0, -3.0].iter().flat_map(|z| [[0.0, 0.0, *z], [1.0, 0.0, *z], [0.0, 0.0, z + 1.0]]).collect();
         assert_eq!(heavy(&points, &[[0, 1, 2], [6, 7, 8]]), 0.0);
         let jacket = heavy(&points, &[[0, 1, 2], [3, 4, 5]]);
-        assert!(jacket > 0.85 && holds(Some(0.02), false, 1.0, jacket) > 0.4);
+        assert_eq!(holds(None, false, 0.5, jacket, true), 0.0, "an open one hangs from her shoulders");
+        assert!(jacket > 0.85 && holds(Some(0.02), false, 1.0, jacket, false) > 0.4);
+    }
+
+    #[test]
+    fn the_slider_means_the_same_in_every_top() {
+        let goes = |holds: f32, at: f32| { let (kept, further) = soft::kept_of(holds, at); further - kept };
+        for holds in [0.2, 0.5, 0.75] {
+            assert!((goes(holds, 1.0) - (1.0 - holds)).abs() < 1e-6, "as the top holds it");
+            assert!(goes(holds, 0.0).abs() < 1e-6 && (goes(holds, 2.0) - 1.0).abs() < 1e-6 && goes(holds, 3.0) > 1.4);
+            assert!((0..30).all(|i| goes(holds, i as f32 * 0.1) < goes(holds, (i + 1) as f32 * 0.1)), "more is more");
+        }
+        assert_eq!([0.0, 1.0, 3.0].map(|at| goes(0.0, at)), [1.0; 3], "nothing holds her");
+    }
+
+    #[test]
+    fn a_jacket_is_open_when_nothing_joins_its_halves() {
+        let half = |x: f32| [[x, -0.1, 0.0], [x, -0.1, 0.4], [x * 4.0, -0.1, 0.2]];
+        let points: Vec<V> = half(0.03).into_iter().chain(half(-0.03)).chain([[0.0, -0.1, 0.18]]).collect();
+        let halves = [[0, 1, 2], [3, 4, 5]];
+        assert!(shape::is_open(&points, &halves));
+        assert!(!shape::is_open(&points, &[halves[0], halves[1], [0, 3, 6]]), "a string or a zip");
     }
 
     /// How far the garments of a folder (TOP_PRESS_EASES) were made to lie off her skin below the nipples.
@@ -1946,6 +1986,7 @@ mod tests {
                 let name = f.file_name().to_string_lossy().into_owned();
                 for (p, c) in super::super::data::LEFT.iter().zip(&c[0]) { println!("MAP {name} {:.3} {:.3} {:.3} {} {:.3} {:.2} {:.2} {:.3}", p.0[0], p.0[1], p.0[2], u8::from(c.height.is_some()), c.edge.min(1.0), shape::lower(*c), c.wide, c.hang) }
             }
+            { let g = garment(&std::fs::read(f.path()).unwrap()); println!("FRONT {} open {} {}", f.file_name().to_string_lossy(), shape::is_open(&g.points, &g.faces), (12..36).step_by(3).map(|z| { let z = z as f32 / 100.0; let mut w = [9.0f32; 2]; for t in &g.faces { let t = t.map(|i| g.points[i as usize]); if t.iter().any(|p| p[1] > -0.02) || t.iter().all(|p| p[2] < z) || t.iter().all(|p| p[2] > z) { continue } let m = t.iter().map(|p| p[0].abs()).fold(9.0, f32::min); let k = usize::from(t[0][0] < 0.0); w[k] = w[k].min(m); } format!("{:.0}/{:.0}", w[0].min(0.999) * 1e3, w[1].min(0.999) * 1e3) }).collect::<Vec<_>>().join(" ")); }
             if let shape::Over::Cloth(c) = shape::cells(&garment(&std::fs::read(f.path()).unwrap())) { println!("OPENS {} {:.2} {:.2}", f.file_name().to_string_lossy(), shape::opens_below(&c[0], &super::super::data::LEFT), shape::opens_below(&c[1], &super::super::data::RIGHT)) }
             println!("EASE {} {:.1} band {}", f.file_name().to_string_lossy(), ease.map_or(-1.0, |e| e * 1e3), shape::has_band(&garment(&std::fs::read(f.path()).unwrap())));
         }
@@ -2292,7 +2333,7 @@ mod tests {
                 let made = garment(&std::fs::read(top).unwrap());
                 let ease = shape::ease_of(&made);
                 let mut cloth = shape::look(&made).1.unwrap();
-                cloth.holds = shape::holds(ease, shape::has_band(&made), 0.5, shape::heavy(&made.points, &made.faces));
+                cloth.holds = shape::holds(ease, shape::has_band(&made), std::env::var("SHOWN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5), shape::heavy(&made.points, &made.faces), shape::is_open(&made.points, &made.faces));
                 let cloth = [cloth];
                 let (_, cells, bends) = on_her(near.clone(), &cloth, &[], Some(&super::super::sits::Ways::new(&now, &rest, &[])));
                 let field = near.kept(&Field::solve_for(&cloth[0].cells, 2.5, 2.12, ease), &cells, &bends);
@@ -2300,6 +2341,8 @@ mod tests {
                 t.still = near.ways(&field, &cells, &bends);
             }
             t.amount = 0.5;
+            let in_top = std::env::var("IN_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
+            let cleavage = std::env::var("CLEAVAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
             let bones = t.bones(&rest, &now);
             let [up, front] = t.axes(&bones);
             let vec = |v: V| Vec3::new(v[0], v[1], v[2]);
@@ -2309,6 +2352,7 @@ mod tests {
             for _ in 0..5 { t.frame(&bones, Vec::new()); }
             let (first, soft) = { let s = t.skins(); (s.0, s.2.to_vec()) };
             let (keeps, cells) = { let k = t.keeps(); (k.0, k.1.to_vec()) };
+            let (keeps, further) = soft::kept_of(keeps, in_top);
             let zone: Vec<usize> = (0..first.len()).map(|i| {
                 let p = near.places[i].0;
                 if soft[i] < 0.5 || p[0].abs() > 0.14 || p[1] > -0.06 { 9 } else if cells.get(i).is_some_and(|c| c.height.is_some()) { 2 } else if cells.get(i).is_some_and(|c| c.edge < 0.025) { 1 } else if p[2] > 0.255 && p[2] < 0.35 { 0 } else { 9 }
@@ -2321,9 +2365,10 @@ mod tests {
             for (f, w) in ways.iter().enumerate() {
                 let w = [w.x, w.y, w.z];
                 t.kept = [w.map(|v| v * keeps); 2];
-                t.swung = ([w; 2], 1.0);
+                t.swung = ([w; 2], cleavage);
+                t.in_top = in_top;
                 let mut b = bones.clone();
-                for &k in &swinging { (0..3).for_each(|c| b[k].0[3][c] += w[c] * (1.0 - keeps)); }
+                for &k in &swinging { (0..3).for_each(|c| b[k].0[3][c] += w[c] * (further - keeps)); }
                 t.frame(&b, Vec::new());
                 let shown = t.shown();
                 if top.is_empty() { free.push((0..first.len()).map(|i| dot(sub(shown[i], first[i]), up) * 1e3).collect()); }
@@ -2469,7 +2514,7 @@ mod tests {
                 let made = garment(&std::fs::read(top).unwrap());
                 let ease = shape::ease_of(&made);
                 let mut cloth = shape::look(&made).1.unwrap();
-                cloth.holds = shape::holds(ease, shape::has_band(&made), 1.0, shape::heavy(&made.points, &made.faces));
+                cloth.holds = shape::holds(ease, shape::has_band(&made), 1.0, shape::heavy(&made.points, &made.faces), shape::is_open(&made.points, &made.faces));
                 let cloth = [cloth];
                 let near = all.iter().find(|l| l.places.len() == t.places()).unwrap();
                 let (_, cells, bends) = on_her(near.clone(), &cloth, &[], Some(&super::super::sits::Ways::new(&now, &rest, &[])));
@@ -2852,7 +2897,8 @@ mod tests {
             let made = if shown == 1.0 { made } else { made.sized(shown) };
             let Some(mut cloth) = shape::look(&made).1 else { println!("LIVE {name}: not over the breasts"); continue };
             let heavy = shape::heavy(&points, &made.faces);
-            cloth.holds = shape::holds(ease, band, shown, heavy);
+            let open = shape::is_open(&points, &made.faces);
+            cloth.holds = shape::holds(ease, band, shown, heavy, open);
             let holds = cloth.holds;
             let cloth = [cloth];
             let (_, cells, bends) = on_her(near.clone(), &cloth, &[], Some(&super::super::sits::Ways::new(&now, &rest, &[])));
@@ -2865,7 +2911,7 @@ mod tests {
             let mut t = soft::Trial::new(&all, cells.clone());
             t.still = near.ways(&field, &cells, &bends);
             for _ in 0..2 { let b = t.bones(&rest, &now); t.frame(&b, Vec::new()); }
-            let kept = t.under().0;
+            let kept = soft::kept_of(t.under().0, var("IN_TOP", 1.0)).0;
             let (moves, out, ends) = run(&mut t, kept);
             // LIVE_OUT=folder: her skin at both ends of the swing, for ogc-cloth's replay.
             if let Ok(dir) = std::env::var("LIVE_OUT") {
@@ -2878,7 +2924,7 @@ mod tests {
             let under = |i: usize| cells[i].height.is_some();
             let bare = |i: usize| cells[i].height.is_none() && cells[i].edge > 0.024;
             let through = (0..out.len()).filter(|&i| under(i)).map(|i| (out[i] - t.under().2[i]) * 1e3).fold(f32::MIN, f32::max);
-            println!("LIVE {name}: heavy {heavy:.2} ease {:.1} holds {holds:.2}, bones less by {:.2} | covered {:.1?} mm, bare there {:.1} | bare {:.1?}, naked {:.1} | past the wall {through:.1} mm, wall {:.1} on average", ease.map_or(-1.0, |e| e * 1e3), t.under().0, mean(&under, &moves), mean(&under, &free).0, mean(&bare, &moves), mean(&bare, &free).0, mean(&under, t.under().2).0 * 1e3);
+            println!("LIVE {name}: heavy {heavy:.2} open {open} ease {:.1} holds {holds:.2}, bones less by {:.2} | covered {:.1?} mm, bare there {:.1} | bare {:.1?}, naked {:.1} | past the wall {through:.1} mm, wall {:.1} on average", ease.map_or(-1.0, |e| e * 1e3), t.under().0, mean(&under, &moves), mean(&under, &free).0, mean(&bare, &moves), mean(&bare, &free).0, mean(&under, t.under().2).0 * 1e3);
             let upper = |i: usize| bare(i) && near.places[i].0[2] > 0.25;
             println!("LIVE {name}: bare above the top {:.1?} mm, naked {:.1}", mean(&upper, &moves), mean(&upper, &free).0);
             assert!(through < 0.5, "{name}: her skin stays in the cloth, {through:.1} mm");
