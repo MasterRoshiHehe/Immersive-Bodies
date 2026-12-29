@@ -43,10 +43,42 @@ struct Attachment {
 // consume the immediately preceding attachment, including the request generation.
 thread_local! {
     static LAST: Cell<Option<Attachment>> = const { Cell::new(None) };
+    /// The same for a figure of Lucia in the tattoo shop.
+    static FIGURE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+fn is_lucia_figure(ped: usize) -> bool {
+    rva::is_valid_ptr(ped) && rva::local_player_ped().is_some_and(|p| p != ped) && rva::identify_ped(ped) == Some(CharacterSlot::Lucia)
+}
+
+/// Takes the top out of a request that is still being built. The figure in the tattoo shop is dressed anew for every preview,
+/// and what is taken off only after that is seen for a moment.
+fn without_top(base: usize, id: u32, destination: Option<usize>) -> Option<usize> {
+    let take: extern "win64" fn(u32, u32) -> u8 = unsafe { std::mem::transmute(base + clothes::RVA_REQ_REMOVE) };
+    locked(base, || {
+        let has = snapshot(base, id, destination)?;
+        let tops = has.iter().filter(|p| hair_makeup::item_def_slot_pub(p[0]).is_some_and(crate::tattoo_topless::is_upper));
+        Some(tops.filter(|p| take(p[0], id) != 0).count())
+    })
+}
+
+pub(crate) fn tell_outfit(ped: usize, mode: u8) {
+    if is_lucia_figure(ped) {
+        tell_figure(format_args!("a whole outfit is put on the figure, mode {mode}"));
+    }
+}
+
+/// How the tattoo shop dresses its figure, for the log.
+fn tell_figure(what: std::fmt::Arguments) {
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 200 {
+        tracing::info!("vi_body [tattoo topless]: {what}, script {:x?}", script_site());
+    }
 }
 
 pub(crate) fn attached(ped: usize, id: u32) {
     LAST.set(None);
+    FIGURE.set(Some(id).filter(|_| crate::tattoo_topless::wanted() && state::is_enabled() && is_lucia_figure(ped)));
     if !wardrobe_studio::in_wardrobe()
         || !state::is_enabled()
         || !rva::is_valid_ptr(ped)
@@ -548,6 +580,10 @@ fn merge(
 type Submit = extern "win64" fn(u32, u8, usize, usize) -> u32;
 extern "win64" fn submit(id: u32, mode: u8, ok: usize, fail: usize) -> u32 {
     let original: Submit = unsafe { std::mem::transmute(SUBMIT.load(Ordering::Acquire)) };
+    if FIGURE.take() == Some(id) {
+        let taken = without_top(rva::base(), id, None);
+        tell_figure(format_args!("the figure is dressed by request {id:#x}, mode {mode}, tops left out {taken:?}"));
+    }
     let changed = LAST.take().and_then(|a| compose(a, id, mode, ok, fail));
     let result = original(id, mode, ok, fail);
     if changed == Some(true) && REPORTS.load(Ordering::Relaxed) <= 180 {

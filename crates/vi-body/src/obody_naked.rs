@@ -336,6 +336,9 @@ extern "win64" fn hook_apply_outfit(
     {
         return 0;
     }
+    if crate::tattoo_topless::wanted() {
+        crate::live_preview::tell_outfit(ped, mode);
+    }
     let orig_addr = ORIG_APPLY_OUTFIT.load(Ordering::Acquire);
     if orig_addr != 0 {
         let orig: extern "win64" fn(usize, usize, u8, usize, usize, usize, usize, usize) -> u8 =

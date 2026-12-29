@@ -42,10 +42,16 @@ const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
 const IS_PED_ON_ANY_BIKE: u64 = 0x94C7_4948_338D_2A83;
 const GET_RAIN_LEVEL: u64 = 0x3ECF_DDB4_6CE4_A0B3;
 const ACTIVE_OUTFIT: u64 = 0x191B_F9A5_3177_25A0; // PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH
+const IS_GAMEPLAY_CAM_RENDERING: u64 = 0xB7CB_1BED_799F_158E;
+const IS_CINEMATIC_IDLE_CAM_RENDERING: u64 = 0x7A1B_32DF_74B5_2D9A;
+const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
+const IS_PED_USING_ANY_SCENARIO: u64 = 0x7F07_AEBC_A854_B5CF;
 /// Read every this many loops (the loop waits WAIT_MS).
 const SUN_EVERY: u32 = 2;
 
 const WAIT_MS: u32 = 500;
+/// The wait while she stands by a tattoo artist: she is to be topless before she sits.
+const WAIT_BY_ARTIST_MS: u32 = 50;
 
 struct ViceHook {
     register: unsafe extern "C" fn(*mut c_void, extern "C" fn()),
@@ -147,7 +153,14 @@ extern "C" fn script() {
             let result = vh.reset_strength(&arena, place);
             *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         }
-        unsafe { (vh.wait)(WAIT_MS) };
+        for _ in 0..WAIT_MS / WAIT_BY_ARTIST_MS {
+            if !crate::tattoo_topless::by_artist() {
+                unsafe { (vh.wait)(WAIT_MS) };
+                break;
+            }
+            crate::tattoo_topless::note_signs(vh.signs());
+            unsafe { (vh.wait)(WAIT_BY_ARTIST_MS) };
+        }
     }
 }
 
@@ -190,6 +203,23 @@ impl ViceHook {
         let player = self.int(PLAYER_INDEX, &[]);
         let who = self.int(PLAYER_CHARACTER, &[player as u64]) as u32;
         Some(self.int(ACTIVE_OUTFIT, &[u64::from(who), 0]) as u32)
+    }
+
+    /// What tells that the game has taken her over. Nothing while a function is missing.
+    fn signs(&self) -> crate::tattoo_topless::Signs {
+        let needed = [PLAYER_PED, GET_INTERIOR_FROM_ENTITY, IS_PED_IN_ANY_VEHICLE, IS_GAMEPLAY_CAM_RENDERING,
+            IS_CINEMATIC_IDLE_CAM_RENDERING, IS_CUTSCENE_PLAYING, IS_PED_USING_ANY_SCENARIO];
+        let ped = if needed.iter().all(|&id| unsafe { (self.exists)(id) }) { self.invoke(PLAYER_PED, &[]) } else { [0; 2] };
+        if ped == [0; 2] {
+            return Default::default();
+        }
+        let yes = |id: u64, args: &[u64]| self.int(id, args) as u8 != 0;
+        crate::tattoo_topless::Signs {
+            inside: self.int(GET_INTERIOR_FROM_ENTITY, &ped) != 0 && !yes(IS_PED_IN_ANY_VEHICLE, &[ped[0], ped[1], 0, 0, 0]),
+            other_camera: !yes(IS_GAMEPLAY_CAM_RENDERING, &[]) && !yes(IS_CINEMATIC_IDLE_CAM_RENDERING, &[]),
+            cutscene: yes(IS_CUTSCENE_PLAYING, &[]),
+            scenario: yes(IS_PED_USING_ANY_SCENARIO, &[ped[0], ped[1], 0]),
+        }
     }
 
     /// Where the played character is now, for the dynamic tan. `None` when a function is missing.

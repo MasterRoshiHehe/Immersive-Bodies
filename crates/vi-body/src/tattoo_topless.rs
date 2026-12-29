@@ -2,6 +2,7 @@
 //! pieces back afterwards. User, 2026-12-28.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::wardrobe_naked::{self, Step, WornPiece};
 
@@ -17,6 +18,85 @@ const GONE_MS: u64 = 1_000;
 const GONE_FIGURE_MS: u64 = 100;
 /// A change streams in; asking again at once would only repeat it.
 const AGAIN_MS: u64 = 400;
+
+/// Who works in a tattoo shop, by the way the game names them.
+const ARTISTS: &str = "Tattoo Parlour ";
+/// An artist this close (m) is the one by her chair.
+const CLOSE: f32 = 6.0;
+const LOOK_MS: u64 = 250;
+/// Without the page after this long she is not being tattooed.
+const LONGEST_SIT_MS: u64 = 20_000;
+
+/// What tells that she sits down for a tattoo: the game takes her over seconds before the page with the tattoos is up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Signs {
+    pub inside: bool,
+    pub other_camera: bool,
+    pub cutscene: bool,
+    pub scenario: bool,
+}
+
+impl Signs {
+    fn taken_over(self) -> bool {
+        self.inside && (self.other_camera || self.cutscene || self.scenario)
+    }
+}
+
+static BY_ARTIST: AtomicBool = AtomicBool::new(false);
+static WANTED: AtomicBool = AtomicBool::new(false);
+static SIGNS: Mutex<Signs> = Mutex::new(Signs { inside: false, other_camera: false, cutscene: false, scenario: false });
+
+/// Whether an artist is close to her.
+pub(crate) fn by_artist() -> bool {
+    BY_ARTIST.load(Ordering::Acquire)
+}
+
+/// Whether she is to be topless now: what the shop puts on goes without its top.
+pub(crate) fn wanted() -> bool {
+    WANTED.load(Ordering::Acquire)
+}
+
+pub(crate) fn note_signs(new: Signs) {
+    let mut old = SIGNS.lock().unwrap_or_else(|e| e.into_inner());
+    if *old != new {
+        tracing::info!("vi_body [tattoo topless]: by an artist, {new:?}");
+        *old = new;
+    }
+}
+
+pub(crate) fn is_upper(slot: u32) -> bool {
+    UPPER.contains(&slot)
+}
+
+fn artist_close(her: usize) -> bool {
+    use crate::rva;
+    let Some(at) = rva::entity_world_pos(her) else { return false };
+    let mut close = false;
+    rva::for_each_live_human_ped(|ped, _, pos, model, _, _| {
+        close |= ped != her && at.dist(pos) < CLOSE && crate::char_people::PEOPLE.iter().any(|p| p.2 == model && p.0.starts_with(ARTISTS));
+    });
+    close
+}
+
+/// She sits down: from when the game takes her over until the page is up. After that the page alone says how long, so that
+/// she is dressed again when she gets up.
+#[derive(Default)]
+struct Sit {
+    since: Option<u64>,
+    over: bool,
+}
+
+impl Sit {
+    fn sits(&mut self, taken_over: bool, page: bool, now: u64) -> bool {
+        if !taken_over {
+            *self = Self { since: None, over: page };
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        self.over |= page || now.saturating_sub(since) > LONGEST_SIT_MS;
+        !self.over
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -90,6 +170,21 @@ fn figures(all: impl Iterator<Item = usize>, now: u64) {
 /// Script thread. `lucia`: the Lucia being played, or nothing when somebody else is.
 pub(crate) fn tick(lucia: Option<usize>, want: bool, now: u64) {
     static STATE: Mutex<Option<State>> = Mutex::new(None);
+    static SIT: Mutex<(Sit, u64)> = Mutex::new((Sit { since: None, over: false }, 0));
+    let sits = {
+        let mut sit = SIT.lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_sub(sit.1) >= LOOK_MS {
+            sit.1 = now;
+            let close = lucia.is_some_and(artist_close);
+            if BY_ARTIST.swap(close, Ordering::AcqRel) && !close {
+                note_signs(Signs::default());
+            }
+        }
+        let over = by_artist() && SIGNS.lock().unwrap_or_else(|e| e.into_inner()).taken_over();
+        sit.0.sits(over && !crate::wardrobe_studio::race_menu::is_open(), want, now)
+    };
+    let want = want || sits;
+    WANTED.store(want && lucia.is_some(), Ordering::Release);
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_default();
     let Some(ped) = lucia else { return };
@@ -114,6 +209,21 @@ pub(crate) fn tick(lucia: Option<usize>, want: bool, now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_comes_off_when_she_sits_down_and_only_the_page_keeps_it_off() {
+        let mut s = Sit::default();
+        assert!(!s.sits(false, false, 0));
+        assert!(s.sits(true, false, 1_000) && s.sits(true, false, 6_000), "down in the chair");
+        assert!(!s.sits(true, true, 6_300), "the page is up");
+        assert!(!s.sits(true, false, 60_000), "gone again: she gets up, and is dressed");
+        assert!(!s.sits(false, false, 63_000));
+        assert!(s.sits(true, false, 70_000), "another one");
+        assert!(!s.sits(true, false, 70_001 + LONGEST_SIT_MS), "that was something else");
+        let at = |inside, scenario| Signs { inside, scenario, ..Default::default() }.taken_over();
+        assert!(at(true, true) && !at(true, false) && !at(false, true));
+        assert!(crate::char_people::PEOPLE.iter().filter(|p| p.0.starts_with(ARTISTS)).count() > 15);
+    }
 
     #[test]
     fn the_top_comes_off_for_tattoos_and_comes_back() {

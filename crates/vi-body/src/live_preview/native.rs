@@ -95,6 +95,9 @@ fn stored_outfit(base: usize, id: u32) -> bool {
 // Observe the application boundary too. This distinguishes a merged request
 // from a different request applied afterwards. Never edit a finalized list.
 pub(crate) fn trace_apply(ped: usize, id: u32, ret: usize) {
+    if crate::tattoo_topless::wanted() && is_lucia_figure(ped) {
+        tell_figure(format_args!("put on the figure: request {id:#x} from {:x?}", ret.checked_sub(rva::base())));
+    }
     static APPLIES: AtomicU32 = AtomicU32::new(0);
     static EXITS: AtomicU32 = AtomicU32::new(0);
     if !state::is_enabled() || !rva::is_valid_ptr(ped) {
@@ -181,6 +184,17 @@ fn decode(
     })
 }
 
+/// The look a script puts together for Lucia while tattoos are chosen, if it is not one she keeps.
+fn shop_look(base: usize, sp: usize, parent: usize) -> Option<u32> {
+    let [ctx, invoke] = read::<[usize; 2]>(read(sp + 0x120)?)?;
+    if !matches!((parent, invoke.checked_sub(base)?), (0x03eb_4421, 0x03eb_5010) | (0x03eb_535a, 0x03eb_5d90)) {
+        return None;
+    }
+    let id = read::<u32>(ctx).filter(|&id| id as u16 != u16::MAX)?;
+    let slot = character(model_key(rva::local_player_ped()?)?, read(sp + 0x3c)?, None)?;
+    (slot == CharacterSlot::Lucia && !stored_outfit(base, id)).then_some(id)
+}
+
 // During teardown only the player's native wardrobe service may carry
 // the guard across the transition. Do not extend shop previews into play.
 fn active_origin(origin: Origin, menu: bool, closing: bool) -> Option<Origin> {
@@ -238,6 +252,10 @@ extern "win64" fn inspect(req: usize, sp: usize) -> u32 {
         return original(req);
     };
     let loading = parent == 0x0277_243b;
+    if !loading && rva::is_valid_ptr(req) && state::is_enabled() && crate::tattoo_topless::wanted() {
+        let taken = shop_look(base, sp, parent).map(|id| (id, without_top(base, id, Some(req))));
+        tell_figure(format_args!("{kind:?} look from {parent:x}: tops left out {taken:x?}"));
+    }
     if !state::is_enabled()
         || !rva::is_valid_ptr(req)
         || (loading && wardrobe_studio::in_wardrobe())
