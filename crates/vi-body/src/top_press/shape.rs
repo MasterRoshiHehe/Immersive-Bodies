@@ -152,7 +152,7 @@ pub struct Cell {
     pub holds: f32,
 }
 
-const FREE: Cell = Cell { height: None, edge: f32::MAX, rim: 0.0, to: [0.0; 3], ends: 0.0, hang: 0.0, wide: 1.0, line: 0.0, cover: f32::MAX, grows: 1.0, holds: -1.0 };
+pub(crate) const FREE: Cell = Cell { height: None, edge: f32::MAX, rim: 0.0, to: [0.0; 3], ends: 0.0, hang: 0.0, wide: 1.0, line: 0.0, cover: f32::MAX, grows: 1.0, holds: -1.0 };
 pub type Cells = [[Cell; N]; 2];
 
 /// What a mesh is to the breasts.

@@ -287,8 +287,8 @@ impl Rider {
             return false;
         }
         // Without soft tissue a piece that is stuck on her is as the game has it.
-        let way = if self.mesh.is_piece() { &[][..] } else { m.soft.as_ref().unwrap_or(&m.now) };
-        let words = self.mesh.shaped(way, &m.bent);
+        let way = if self.mesh.is_piece() { Vec::new() } else { soft::tucked(&m.level, m.soft.as_ref().unwrap_or(&m.now), &m.tucks) };
+        let words = self.mesh.shaped(&way, &m.bent);
         self.mesh.write(&words);
         (self.left, self.turn) = (words.points, Some(m.turn));
         self.told.again(now);

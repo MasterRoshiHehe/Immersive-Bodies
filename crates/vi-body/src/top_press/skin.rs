@@ -1069,6 +1069,8 @@ struct Shown {
     now: Vec<V>,
     /// The same with what her soft tissue does, while it does something.
     soft: Option<Vec<V>>,
+    /// How much deeper than that each place lies, under cloth. Empty: nowhere.
+    tucks: Vec<f32>,
     /// The points as left in memory.
     left: Vec<u64>,
     /// What it should show is not worked out yet.
@@ -1318,7 +1320,7 @@ impl State {
             let still = vec![[0.0; 3]; level.places.len()];
             let left = level.own.clone();
             self.shown.push(Shown {
-                level, cells: Arc::new(cells), bends, aim: None, now: still, soft: None, left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
+                level, cells: Arc::new(cells), bends, aim: None, now: still, soft: None, tucks: Vec::new(), left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
             });
         }
         along.iter().for_each(|a| along::Rider::add(&mut self.along, a));
@@ -1383,7 +1385,7 @@ impl State {
                         // Said together with her moving skin, when that is written.
                         crate::hand_contact::top_ways(&m.level.places, &step.way);
                     } else if m.level.middle {
-                        publish(self.ped, &m.level, &step.way, || with_soft || m.level.write(&step.words));
+                        publish(self.ped, &m.level, &step.way, if with_soft { &m.tucks } else { &[] }, || with_soft || m.level.write(&step.words));
                     } else if !with_soft {
                         m.level.write(&step.words);
                     }
@@ -1395,6 +1397,7 @@ impl State {
                         }
                         continue;
                     }
+                    m.tucks.clear();
                     (m.now, m.soft, m.bent, m.left, m.turn) = (step.way, None, step.bent, step.words.points, m.turn.wrapping_add(1));
                     m.told.again(now);
                     wrote = true;
@@ -1464,6 +1467,7 @@ impl State {
                 if m.level.middle {
                     withdraw(m.level.points);
                 }
+                m.tucks.clear();
                 (m.now, m.soft, m.left, m.job) = (vec![[0.0; 3]; m.level.places.len()], None, words, None);
                 m.due = m.aim.is_some();
                 return true;
@@ -1487,6 +1491,9 @@ pub struct TopPress {
     count: AtomicU32,
     used: AtomicU32,
     by: AtomicUsize,
+    /// As many ways as in `by`, or null: how much deeper than that each of these points lies in the mesh, out of the way of the
+    /// cloth over it (`soft::tuck`).
+    tucked: AtomicUsize,
 }
 
 #[repr(C)]
@@ -1504,6 +1511,7 @@ static BLOCK: TopPress = TopPress {
     count: AtomicU32::new(0),
     used: AtomicU32::new(0),
     by: AtomicUsize::new(0),
+    tucked: AtomicUsize::new(0),
 };
 
 /// Null until her own body was found once.
@@ -1521,23 +1529,33 @@ fn turn(change: impl FnOnce()) {
 }
 
 /// As [`tell`], for a shape that stays.
-fn publish(person: usize, level: &Level, way: &[V], write: impl FnOnce() -> bool) {
-    tell(person, level, way, write);
+fn publish(person: usize, level: &Level, way: &[V], tucks: &[f32], write: impl FnOnce() -> bool) {
+    tell(person, level, way, tucks, write);
     crate::hand_contact::top_ways(&level.places, way);
 }
 
-/// Writes the mesh and says what is in it, as one step for a reader. `false`: it could not be written.
-fn tell(person: usize, level: &Level, way: &[V], write: impl FnOnce() -> bool) -> bool {
+/// Writes the mesh and says what is in it, as one step for a reader. `tucks`: how much deeper it lies there than `way`, if at
+/// all. `false`: it could not be written.
+fn tell(person: usize, level: &Level, way: &[V], tucks: &[f32], write: impl FnOnce() -> bool) -> bool {
     static LIST: OnceLock<usize> = OnceLock::new();
     let list = *LIST.get_or_init(|| Box::leak(vec![Pressed::default(); MOST].into_boxed_slice()).as_mut_ptr() as usize);
+    static DEEPER: OnceLock<usize> = OnceLock::new();
+    let deeper = *DEEPER.get_or_init(|| Box::leak(vec![[0.0f32; 3]; MOST].into_boxed_slice()).as_mut_ptr() as usize);
     let mut wrote = false;
     turn(|| {
         wrote = write();
         let mut used = 0;
-        for (spots, w) in level.spots.iter().zip(way).filter(|(_, w)| **w != [0.0; 3]) {
+        for (i, (spots, w)) in level.spots.iter().zip(way).enumerate() {
+            let tuck = tucks.get(i).copied().unwrap_or(0.0);
+            if *w == [0.0; 3] && tuck == 0.0 {
+                continue;
+            }
             for s in spots {
                 let p = Pressed { point: (level.first + *s as usize) as u32, way: *w };
-                unsafe { (list as *mut Pressed).add(used).write_volatile(p) };
+                unsafe {
+                    (list as *mut Pressed).add(used).write_volatile(p);
+                    (deeper as *mut V).add(used).write_volatile(level.places[i].1.map(|v| -v * tuck));
+                }
                 used += 1;
             }
         }
@@ -1545,6 +1563,7 @@ fn tell(person: usize, level: &Level, way: &[V], write: impl FnOnce() -> bool) -
         BLOCK.points.store(level.points, Ordering::Relaxed);
         BLOCK.count.store(level.count as u32, Ordering::Relaxed);
         BLOCK.used.store(used as u32, Ordering::Relaxed);
+        BLOCK.tucked.store(if tucks.is_empty() { 0 } else { deeper }, Ordering::Relaxed);
         BLOCK.by.store(list, Ordering::Release);
     });
     wrote
@@ -2411,6 +2430,13 @@ mod tests {
                         let tip = held.iter().zip(soft).filter(|(_, s)| **s > 0.6).map(|(p, _)| dot(*p, up)).fold(-9.0f32, f32::max);
                         let bare = |i: usize| cells[i].height.is_none() && soft[i] > 0.15 && dot(held[i], up) > tip - 0.05;
                         let under = |i: usize| cells[i].height.is_some() && soft[i] > 0.6;
+                        let depths: Vec<f32> = (0..held.len()).filter(|&i| soft[i] > 0.3).map(|i| hands.iter().enumerate().filter(|(k, _)| PIECES[k % PIECES.len()].forearm).filter_map(|(_, h)| *h).map(|([a, b], r)| {
+                            let l = sub(b, a);
+                            let q = std::array::from_fn(|c| a[c] + l[c] * (dot(sub(shown[i], a), l) / dot(l, l).max(1e-9)).clamp(0.0, 1.0));
+                            let d = sub(shown[i], q);
+                            (r - dot(d, d).sqrt()) * 1e3
+                        }).fold(-99.0f32, f32::max)).collect();
+                        println!("TOPPED in her forearms: {} of {} places, over 8 mm {}, deepest {:.0} mm", depths.iter().filter(|d| **d > 0.0).count(), depths.len(), depths.iter().filter(|d| **d > 8.0).count(), depths.iter().fold(-99.0f32, |a, b| a.max(*b)));
                         println!("TOPPED {name} {f}: bare above up {:.0} forward {:.0} mm ({}), covered up {:.0} forward {:.0}, past the wall {through:.1}, size {:.0?} %", mean(up, &bare), mean(front, &bare), (0..held.len()).filter(|&i| bare(i)).count(), mean(up, &under), mean(front, &under), t.gone().iter().zip(&whole).map(|(g, w)| g / w * 100.0).collect::<Vec<_>>());
                     }
                     continue;
@@ -2753,6 +2779,8 @@ mod tests {
             let bare = |i: usize| cells[i].height.is_none() && cells[i].edge > 0.024;
             let through = (0..out.len()).filter(|&i| under(i)).map(|i| (out[i] - t.under().2[i]) * 1e3).fold(f32::MIN, f32::max);
             println!("LIVE {name}: heavy {heavy:.2} ease {:.1} holds {holds:.2}, bones less by {:.2} | covered {:.1?} mm, bare there {:.1} | bare {:.1?}, naked {:.1} | past the wall {through:.1} mm, wall {:.1} on average", ease.map_or(-1.0, |e| e * 1e3), t.under().0, mean(&under, &moves), mean(&under, &free).0, mean(&bare, &moves), mean(&bare, &free).0, mean(&under, t.under().2).0 * 1e3);
+            let upper = |i: usize| bare(i) && near.places[i].0[2] > 0.25;
+            println!("LIVE {name}: bare above the top {:.1?} mm, naked {:.1}", mean(&upper, &moves), mean(&upper, &free).0);
             assert!(through < 0.5, "{name}: her skin stays in the cloth, {through:.1} mm");
             // What a top keeps from the left breast's bones goes to the left breast.
             if holds >= 0.0 {

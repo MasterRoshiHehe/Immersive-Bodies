@@ -428,7 +428,7 @@ impl Fat {
     /// One frame. `x`: her skin as the bones hold it, now and in the last frame. Gives how far each place goes with the
     /// flesh (empty: nowhere).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn step(&mut self, body: &Body, bones: &[Place], (hands, uppers): (&[Hand], &[Option<([V; 2], f32)>; 2]), x: [&[V]; 2], face: &[V], (free, swings_on): (&[f32], &[f32]), kept: [V; 2], amount: f32, seconds: f32, afresh: bool) -> Vec<V> {
+    pub(super) fn step(&mut self, body: &Body, bones: &[Place], (hands, uppers): (&[Hand], &[Option<([V; 2], f32)>; 2]), x: [&[V]; 2], face: &[V], (free, moved, swings_on): (&[f32], &[f32], &[f32]), kept: [V; 2], amount: f32, seconds: f32, afresh: bool) -> Vec<V> {
         let f = &body.flesh;
         let n = f.made.len();
         let goal: Vec<V> = f.made.iter().zip(&f.holds).map(|(p, h)| h.iter().fold([0.0; 3], |a, (b, s)| add(a, bones[*b as usize].point(*p), *s))).collect();
@@ -460,9 +460,10 @@ impl Fat {
         // Smooth from one place to the next, or skin that is drawn together would lie in folds.
         self.evens(body, &mut lain, SMOOTHS, &[]);
         lain.iter_mut().enumerate().for_each(|(i, w)| *w = body.rooted(i, *w));
+        // `moved`: a top keeps her from swinging, not from an arm that moves her.
         // An arm that is in a breast without carrying it: the whole breast goes to one side of it.
         let mut skin: Vec<V> = (0..x[0].len()).map(|i| add(x[0][i], lain.get(i).copied().unwrap_or_default(), 1.0)).collect();
-        let loose = [(0..skin.len()).map(|i| if f.skin[i].is_empty() { 0.0 } else { ease(body.soft[i] / ROOT) * free[i] }).collect::<Vec<f32>>(), f.soft.iter().zip(&f.nearest).map(|(s, i)| ease(s / ROOT) * free[*i as usize]).collect()];
+        let loose = [(0..skin.len()).map(|i| if f.skin[i].is_empty() { 0.0 } else { ease(body.soft[i] / ROOT) * moved[i] }).collect::<Vec<f32>>(), f.soft.iter().zip(&f.nearest).map(|(s, i)| ease(s / ROOT) * moved[*i as usize]).collect()];
         let gives_way = self.aside.step(body, hands, uppers, (x[0], &held), &mut Moves { skin: &mut skin, flesh: &mut goal, free: [&loose[0], &loose[1]], side: &f.side }, (self.carries, self.meets, self.swells), seconds, [up, front]);
         let aside = gives_way != [false; 2];
         let presses = if aside || self.carries != [[0.0; 2]; 2] { 1.0 } else { 0.0 };
@@ -728,6 +729,8 @@ impl Fat {
         (self.aside.off(), self.carries)
     }
 
+    /// Whether an arm carries or moves a breast, 0 to 1.
+    pub(super) fn pressed(&self) -> f32 { self.pressed }
     #[cfg(test)]
     pub(super) fn pressed_way(&self, part: usize, side: usize) -> (V, f32) { self.aside.way(part, side) }
     #[cfg(test)]

@@ -48,6 +48,18 @@ pub fn is_there() -> bool {
     asks().0.is_some()
 }
 
+/// Does it know that her skin may lie deeper in the mesh than she is said to be (`skin::TopPress`)? An older one would take
+/// that for her shape.
+#[cfg(not(test))]
+pub fn knows_tucked() -> bool {
+    is_there() && export(c"ogc_cloth_knows_tucked").is_some()
+}
+
+#[cfg(test)]
+pub fn knows_tucked() -> bool {
+    true
+}
+
 /// The size in which this drawable is shown, 1 as made. `None`: nothing can show it in another one.
 #[cfg(not(test))]
 pub fn size(drawable: usize) -> Option<f32> {
