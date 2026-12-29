@@ -37,7 +37,7 @@ Everything VICBBE does itself is described in [its own page](docs/VICBBE-README.
 | For soft breasts and tops that press in: [Python](https://www.python.org/downloads/) with numpy, and [vicerpf](https://github.com/0x000NULL/vicerpf) | tried with Python 3.10 and vicerpf **0.12.0** |
 
 Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.22.5** (character editor and outfit menu),
-[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.10** (keeps clothes out of her body), Leonida Outfitters.
+[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.11** (keeps clothes out of her body), Leonida Outfitters.
 
 **Not together with** BBC Mods, the original `vi_body.dll` or Modmee Character Editor. They change the same body.
 
@@ -77,9 +77,9 @@ Don't share the files this makes: they contain game data. Without them everythin
   top is set in its outfit menu.
 - Use the newest Immersive Clothing with it. The two work out together where cloth and skin meet; with an older one, skin shows through moving tops.
 - Without a gym training mod the game's highest strength level is the full muscular preset. More Jacked's levels 5 to 10 are no longer read.
-- The newest build (77) has run without errors, but what is new in it has not been judged in play yet.
+- What is new in build 78, how small tops press in and less skin while running, is tested outside the game only so far.
 - Back up `workout_progress.json` before you go to build 75 or newer: older builds can't read it afterwards.
-- Known gaps: in the tightest tops with crossed arms a breast can lose up to 10 % of its size. Loose cloth can twitch. A faint line at her waist can show.
+- Known gaps: in the tightest tops with crossed arms a breast can lose up to 10 % of its size. A faint line at her waist can show.
 - Something wrong? Look in `logs\vi-body.log`. To remove the mod, delete `plugins\vi_body.asi` and `mods\stream\top_press`.
 
 ## Build
