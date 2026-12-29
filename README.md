@@ -88,6 +88,18 @@ Don't share the files this makes: they contain game data. Without them everythin
 
 `cargo build --release -p vi-body --target x86_64-pc-windows-msvc`, then rename `vi_body.dll` to `vi_body.asi`. `cargo test` runs the tests.
 
+## Settings for mods by others
+
+The version is the one it is played with. Others may work too. Close the game before you change an `.ini`.
+
+| Mod | What happens | Settings |
+|---|---|---|
+| [Leonida Outfitters](https://github.com/SirReborn/leonida-outfitters) (2.3.3, version Immersive) | Its clothes can be worn on the new body. Where a costume takes her own torso or legs off, they stay off until it comes off. | In `WardrobeStudio.ini`: `no_filler=0` (Immersive Bodies keeps empty slots empty itself, and only for the character you play), `wear_anything=0` (it changes the same rule as the layers of our outfit menu) and `hide_body=1` |
+| [OStimGTA](https://github.com/charleskleinman/OStimGTA) (5.8.0.1) | Both move her body, so only one of them should do the physics. | In `OStimGTA.ini`: `enableBodyPhysics=false` and `hairClothFix=0`. Body movement then comes from Immersive Bodies |
+| Load Where Saved (1.3.0) | Both run side by side. | Nothing to change. `restore_outfit=1` is fine |
+| [Modmee Character Editor](https://github.com/Modmee/modmee-character-editor) and BBC Mods | They change the same body. | **Take them out** |
+| [More Jacked](https://github.com/1FalseMemory/more-jacked) | Its strength levels 5 to 10 are no longer read. | Take it out if you use Immersive Gym Training |
+
 ## Works together with
 
 - **[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing)**: They work out together where cloth and skin meet, and how a top in another size fits. Immersive Clothing needs Immersive Bodies. Update both together.
