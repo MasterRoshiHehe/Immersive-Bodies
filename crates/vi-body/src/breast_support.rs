@@ -498,6 +498,11 @@ pub(crate) fn set_in(piece: &WornPiece) -> usize {
     with_rt(|rt| entry_in(&rt.items, piece).map_or(0, |e| e.sliders.len()))
 }
 
+/// The piece leaves her breasts as her body has them.
+pub(crate) fn is_her_body(piece: &WornPiece) -> bool {
+    support_of(piece) == Some(0.0) && set_in(piece) == 0
+}
+
 /// Her body as it is without her clothes' own sliders.
 pub(crate) fn body() -> BodyPreset {
     with_rt(|rt| rt.body.clone()).unwrap_or_else(|| BodyPreset::stock("Vanilla Stock", BodyGender::Female))

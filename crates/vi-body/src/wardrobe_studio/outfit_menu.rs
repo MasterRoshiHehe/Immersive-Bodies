@@ -1040,11 +1040,12 @@ impl Menu {
                 }
                 *list = Some(self.write_list(row));
             }
-            // The first line is what the top had when the list was opened.
+            // The first line is what the top had when the list was opened, the one after the presets her body's own sliders.
             ("pick", Some(Row::Preset(item))) => {
                 let (_, before, names) = self.presets.as_ref().filter(|p| p.0 == item && self.shaped(item).is_some())?;
                 match b.parse::<usize>().ok()?.checked_sub(1) {
                     None => breast_support::put_back(item, before.clone()),
+                    Some(n) if n == names.len() => breast_support::clear(item),
                     Some(n) => breast_support::wear_preset(item, names.get(n)?),
                 }
             }
@@ -1603,9 +1604,15 @@ impl Menu {
             }
             Row::Preset(item) => {
                 let Some((_, _, names)) = &self.presets else { return String::new() };
-                let is = self.shaped(item).and_then(|p| breast_support::preset_of(&p)).filter(|(_, is_same)| *is_same);
-                let at = is.and_then(|(name, _)| names.iter().position(|n| *n == name)).map_or(0, |i| i + 1);
-                let _ = writeln!(out, "{}\t{at}\tLucia.BreastPresets\t\n0\tAs It Is Now", row.id());
+                let piece = self.shaped(item);
+                let is = piece.as_ref().and_then(breast_support::preset_of).filter(|(_, is_same)| *is_same);
+                let body = names.len() + 1;
+                let at = match is.and_then(|(name, _)| names.iter().position(|n| *n == name)) {
+                    Some(i) => i + 1,
+                    None if piece.is_some_and(|p| breast_support::is_her_body(&p)) => body,
+                    None => 0,
+                };
+                let _ = writeln!(out, "{}\t{at}\tLucia.BreastPresets\t\n0\tAs It Is Now\n{body}\t{AS_BODY}", row.id());
                 for (n, name) in names.iter().enumerate() {
                     let _ = writeln!(out, "{}\t{}", n + 1, clean(name));
                 }
@@ -1824,7 +1831,7 @@ impl Menu {
         if let Some((name, false)) = preset {
             out.push(Line::new(Row::SaveOver(item), tab, PRESETS, format!("Save Over {name}"), String::new(), 'a', "q"));
         }
-        let is_hers = breast_support::support_of(&piece) == Some(0.0) && breast_support::set_in(&piece) == 0;
+        let is_hers = breast_support::is_her_body(&piece);
         // Undo does not bring the settings of a top back, so it asks first.
         let (value, flags) = if is_hers { ("As her body is", "") } else { ("", "q") };
         out.push(Line::new(Row::HerOwn(item), tab, PRESETS, RESET_SHAPE, value.to_owned(), 'a', flags));
@@ -2101,6 +2108,8 @@ const BREAST_SHAPE: &str = "Breast Shape";
 const PRESETS: &str = "Presets";
 const RESET_SHAPE: &str = "Reset to Body Preset";
 const PRESET: &str = "Preset";
+/// The line of the presets for no preset. The menu's script knows it by this name: it cannot be renamed or deleted.
+const AS_BODY: &str = "As Current Body Preset";
 
 /// A row of the menu as it is sent.
 struct Line {
@@ -2655,12 +2664,22 @@ mod tests {
         assert!(line(m, "p000000c8").contains("\tBreast Shape\tTight\t"));
         do_it(m, "page\tp00000065");
         do_it(m, "set\ts00000065.2\t0.25");
-        assert_eq!(list(m, "b00000065"), "b00000065\t0\tLucia.BreastPresets\t\n0\tAs It Is Now\n1\tTight\n");
+        assert_eq!(list(m, "b00000065"), "b00000065\t0\tLucia.BreastPresets\t\n0\tAs It Is Now\n2\tAs Current Body Preset\n1\tTight\n");
         do_it(m, "pick\tb00000065\t1");
         let at = |m: &Menu, k: usize| m.slider(101, k).unwrap().value;
         assert_eq!((at(m, 0), at(m, 1), at(m, 2), preset(m, "b00000065")), (-1.0, 0.5, 0.0, "Tight".to_owned()));
         do_it(m, "pick\tb00000065\t0");
         assert_eq!((at(m, 1), at(m, 2), preset(m, "b00000065")), (0.0, 0.25, "Not saved".to_owned()));
+        // Back to her body's own sliders, whatever the top had when the list was opened. It keeps its size.
+        do_it(m, "set\ts00000065.18\t0.7");
+        do_it(m, "pick\tb00000065\t1");
+        assert!(list(m, "b00000065").starts_with("b00000065\t1\t"));
+        do_it(m, "pick\tb00000065\t2");
+        let hers = |m: &Menu, k: usize| m.slider_or(101, k, true).unwrap().value;
+        assert!((0..SHAPE.len()).all(|k| at(m, k) == hers(m, k)), "as her body");
+        assert_eq!((preset(m, "b00000065"), at(m, TOP_SIZE)), ("None".to_owned(), 0.7));
+        assert!(list(m, "b00000065").starts_with("b00000065\t2\t"), "and the list opens on it");
+        assert_eq!(do_it(m, "act\tb00000065\t2 delete"), None, "it is no preset");
         do_it(m, "pick\tb00000065\t9");
         do_it(m, "pick\tb00000065\t1");
         assert!(list(m, "b00000065").starts_with("b00000065\t1\t"));
