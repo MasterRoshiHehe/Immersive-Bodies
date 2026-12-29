@@ -41,13 +41,13 @@ const QUICK: (f32, f32) = (0.6, 1.8);
 const PULLS: f32 = 700.0;
 /// How soon the swing dies (1/s), and how much points beside each other take on each other's speed (1/s): that is the
 /// thickness of fat, small shivers go first and the big slow swing last.
-const DIES: f32 = 14.0;
-const THICK: f32 = 20.0;
+const DIES: f32 = 22.0;
+const THICK: f32 = 26.0;
 /// How soon the rest of a breast swells by what is pressed together in it (1/s), and by how much at most.
 const SWELLS: f32 = 5.0;
 const MOST_SWELL: (f32, f32) = (-0.15, 0.35);
 /// Share of the swing of her bones that it feels.
-const FEELS: f32 = 0.5;
+const FEELS: f32 = 0.3;
 /// The same when the arms let go of it, for this long (seconds) and with less to stop it (1/s): it falls by its own weight,
 /// goes past its place and comes back once.
 const FALLS: f32 = 0.6;
@@ -163,6 +163,10 @@ const PALM: f32 = 0.020;
 const UPPER: f32 = 0.5;
 const HANGS_S: f32 = 1.0;
 const MOST_UPPER: f32 = 0.04;
+/// A breast swings most at its bottom and less and less towards her chest: from this high up in it on, over this way (shares of
+/// how tall it is), by this much less at its top. Its lowest part goes this much further than its bones, less and less up to there.
+const FADES: (f32, f32, f32) = (0.30, 0.50, 0.92);
+const LOW_SWINGS: f32 = 0.9;
 /// What touches a hand keeps this share of its speed in each step: fat does not spring off.
 const STICKS: f32 = 0.7;
 /// Flesh further on the wrong side of an arm than this has something else in its way (metres).
@@ -203,6 +207,8 @@ pub(super) struct Flesh {
     /// The breast of each point, and by how much it goes along with the swing of the breast below it.
     side: Vec<usize>,
     rides: Vec<f32>,
+    /// How much less than its bones a point goes with their swing (`FADES`).
+    fades: Vec<f32>,
     /// The place of her skin that is nearest to each point.
     nearest: Vec<u32>,
     ties: Vec<[u32; 2]>,
@@ -234,7 +240,7 @@ impl Flesh {
     }
 
     pub(super) fn new(places: &[(V, V)], [soft, breast]: [&[f32]; 2], left: &[bool], hangs: &[[(u16, f32); 8]], swings: &[bool]) -> Flesh {
-        let mut f = Flesh { made: Vec::new(), holds: Vec::new(), soft: Vec::new(), main: Vec::new(), ball: Vec::new(), hz: Vec::new(), side: Vec::new(), rides: Vec::new(), nearest: Vec::new(), ties: Vec::new(), cells: Vec::new(), sides: Vec::new(), skin: vec![Vec::new(); places.len()], around: Vec::new(), front: 1.0 };
+        let mut f = Flesh { made: Vec::new(), holds: Vec::new(), soft: Vec::new(), main: Vec::new(), ball: Vec::new(), hz: Vec::new(), side: Vec::new(), rides: Vec::new(), fades: Vec::new(), nearest: Vec::new(), ties: Vec::new(), cells: Vec::new(), sides: Vec::new(), skin: vec![Vec::new(); places.len()], around: Vec::new(), front: 1.0 };
         f.front = places.iter().zip(breast).map(|(p, s)| p.1[1] * s).sum::<f32>().signum();
         for side in [false, true] {
             let mine: Vec<usize> = (0..places.len()).filter(|&i| left[i] == side && soft[i] > 0.02).collect();
@@ -283,7 +289,9 @@ impl Flesh {
                 let follows: f32 = hold.iter().filter(|h| swings[h.0 as usize]).map(|h| h.1).sum();
                 let height = (p[2] - rises.0) / (rises.1 - rises.0);
                 let beyond = if breast[near[0].1] > 0.02 { 1.0 } else { chest };
-                f.rides.push((1.0 - follows).clamp(0.0, 1.0) * ease((height - 0.4) / 0.3) * ease(soft[near[0].1] / 0.3) * beyond);
+                let less = FADES.2 * ease((height - FADES.0) / FADES.1);
+                f.fades.push(follows * (less - LOW_SWINGS * (1.0 - ease(height / (2.0 * FADES.0)))));
+                f.rides.push((1.0 - follows).clamp(0.0, 1.0) * ease((height - 0.4) / 0.3) * ease(soft[near[0].1] / 0.3) * beyond * (1.0 - less));
                 f.side.push(usize::from(side));
                 f.made.push(p);
                 f.holds.push(hold);
@@ -397,6 +405,21 @@ pub(super) struct Fat {
 }
 
 impl Fat {
+    /// The game stood still for a moment: all of it is as far from its place as it was before that.
+    pub(super) fn goes_on(&mut self, body: &Body, bones: &[Place]) {
+        let f = &body.flesh;
+        if self.at.len() != f.made.len() || self.held.len() != f.made.len() {
+            return;
+        }
+        for (i, (p, holds)) in f.made.iter().zip(&f.holds).enumerate() {
+            let now = holds.iter().fold([0.0; 3], |a, (b, s)| add(a, bones[*b as usize].point(*p), *s));
+            let went = sub(now, self.held[i]);
+            self.held[i] = now;
+            self.at[i] = add(self.at[i], went, 1.0);
+            if let Some(g) = self.goal.get_mut(i) { *g = add(*g, went, 1.0); }
+        }
+    }
+
     /// One frame. `x`: her skin as the bones hold it, now and in the last frame. Gives how far each place goes with the
     /// flesh (empty: nowhere).
     #[allow(clippy::too_many_arguments)]
@@ -928,7 +951,7 @@ pub(super) fn over(way: V, up: V) -> V {
 }
 
 impl Fat {
-    /// The skin above a breast is moved by the breast that hangs on it, less than the breast itself.
+    /// A breast swings less and less towards its top, and the skin above it is moved by what hangs on it, less still.
     fn upper(&mut self, f: &Flesh, goal: &mut [V], seconds: f32) {
         for side in 0..2 {
             let (sum, many) = (0..goal.len()).filter(|&i| f.side[i] == side && f.main[i] > 0.8).fold(([0.0; 3], 0.0), |a, i| (add(a.0, goal[i], 1.0), a.1 + 1.0));
@@ -939,6 +962,9 @@ impl Fat {
             let hangs = self.hangs[side].get_or_insert(now);
             *hangs = add(*hangs, sub(now, *hangs), 1.0 - (-seconds / HANGS_S).exp());
             let swing = sub(now, *hangs);
+            // On an arm it goes as one.
+            let free = 1.0 - ease(self.carries[0][side].max(self.carries[1][side]));
+            (0..goal.len()).filter(|&i| f.side[i] == side).for_each(|i| goal[i] = add(goal[i], swing, -f.fades[i] * free));
             let swing = swing.map(|v| v * UPPER * (MOST_UPPER / long(swing).max(1e-6)).min(1.0));
             (0..goal.len()).filter(|&i| f.side[i] == side).for_each(|i| goal[i] = add(goal[i], swing, f.rides[i]));
         }

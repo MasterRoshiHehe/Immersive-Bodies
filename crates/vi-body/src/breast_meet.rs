@@ -167,6 +167,8 @@ pub(crate) struct Touch {
     pub(crate) other_x: Vec3,
     pub(crate) other_v: Vec3,
     pub(crate) other_target: Vec3,
+    /// How fast that place goes in this pose.
+    pub(crate) other_goes: Vec3,
     /// The contact's pull and damping for this breast (per unit of its weight).
     pub(crate) k: f32,
     pub(crate) c: f32,
@@ -188,7 +190,7 @@ impl Touch {
         let mut vs = [Vec3::ZERO; 2];
         ds[me] = d;
         vs[me] = v;
-        ds[1 - me] = self.other_x.add(self.other_v.scale(t)).sub(self.other_target);
+        ds[1 - me] = self.other_x.add(self.other_v.sub(self.other_goes).scale(t)).sub(self.other_target);
         vs[1 - me] = self.other_v;
         self.both(ds, vs)[me]
     }

@@ -39,7 +39,7 @@ const DEEPEST: f32 = 0.030;
 /// The tissue swings so often in a second where it is thickest and where it is thin, and how soon it is still.
 const THICK_HZ: f32 = 4.2;
 const THIN_HZ: f32 = 9.0;
-const STILL: f32 = 0.45;
+const STILL: f32 = 0.75;
 /// How much firmer it is at its deepest than at first.
 const FIRM: f32 = 3.0;
 /// A dent draws the skin around it in over this way.
@@ -48,12 +48,14 @@ const TIED: f32 = 0.009;
 const FILLS: f32 = 0.09;
 const FLOWS_S: f32 = 0.05;
 /// Share of the swing that the skin feels on top of the flesh under it (`fat`).
-const FEELS: f32 = 0.25;
+const FEELS: f32 = 0.10;
 const FEELS_OUT: f32 = 0.2;
 const MOST_FELT: f32 = 40.0;
 /// One step of the springs, and the longest time taken at once.
 const STEP_S: f32 = 1.0 / 240.0;
 const LONGEST_S: f32 = 0.05;
+/// After a longer frame than this the game stood still: the tissue goes on from where it was on her.
+const FROZEN_S: f32 = 0.1;
 /// A hand presses in no faster than this (metres a second), and takes the skin along by this share.
 const PRESSES: f32 = 1.2;
 const GRIP: f32 = 0.5;
@@ -86,8 +88,20 @@ const LOG_MS: u64 = 10_000;
 
 /// Share of a press on a breast that the flesh takes (`f32` bits). Its bones feel the rest, see `hand_contact`.
 static GIVES: AtomicU32 = AtomicU32::new(0);
+// A test sets it for itself, not for those that run beside it.
+#[cfg(test)]
+thread_local!(static TESTED: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) });
+
+#[cfg(test)]
+pub(crate) fn set_gives(by: f32) {
+    TESTED.set(Some(by));
+}
 
 pub(crate) fn gives() -> f32 {
+    #[cfg(test)]
+    if let Some(by) = TESTED.get() {
+        return by;
+    }
     f32::from_bits(GIVES.load(Ordering::Relaxed))
 }
 
@@ -319,7 +333,13 @@ impl Tissue {
         let area: Vec<f32> = face.iter().map(|f| long(*f) / 6.0).collect();
         face.iter_mut().for_each(|f| *f = unit(*f));
 
-        let seconds = look.seconds.clamp(0.001, LONGEST_S);
+        let frozen = !jumped && look.seconds > FROZEN_S;
+        let seconds = if frozen { 1.0 / 30.0 } else { look.seconds.clamp(0.001, LONGEST_S) };
+        if frozen {
+            self.x.iter_mut().zip(&x).zip(&self.held).for_each(|((a, now), was)| *a = add(*a, sub(*now, *was), 1.0));
+            self.held.clone_from(&x);
+            self.fat.goes_on(body, &look.bones);
+        }
         // The flesh first, her skin on it after that.
         let parts: Vec<Hand> = ahead.iter().enumerate().filter_map(|(part, now)| {
             let (now, r) = (*now)?;
@@ -359,7 +379,7 @@ impl Tissue {
             // Along her skin more than in and out of it, which would make her smaller and larger.
             let felt = add(felt, face[i], -dot(felt, face[i]) * (1.0 - FEELS_OUT));
             let most = (MOST_FELT / long(felt).max(1e-6)).min(1.0) * FEELS * look.amount;
-            Spring { k, c: 2.0 * STILL * k.sqrt(), tied: 4.0 * k * (TIED / apart.max(0.002)).powi(2), felt: if jumped { [0.0; 3] } else { felt.map(|v| v * most) } }
+            Spring { k, c: 2.0 * STILL * k.sqrt(), tied: 4.0 * k * (TIED / apart.max(0.002)).powi(2), felt: if jumped || frozen { [0.0; 3] } else { felt.map(|v| v * most) } }
         }).collect();
         let moving: Vec<usize> = (0..n).filter(|&i| deep[i] > 1e-4 && self.free[i] > 0.0).collect();
 
@@ -380,7 +400,7 @@ impl Tissue {
 
         let quiet = hands.is_empty() && !self.moves && !self.fat.moves && moving.iter().all(|&i| long(springs[i].felt) < 0.05);
         if quiet || moving.is_empty() {
-            (self.x, self.speed, self.hands) = (x, speed, ahead);
+            (self.x, self.speed, self.hands) = (x, if frozen { std::mem::take(&mut self.speed) } else { speed }, ahead);
             self.u.iter_mut().chain(&mut self.v).for_each(|v| *v = [0.0; 3]);
             self.out.iter_mut().chain(&mut self.caught).for_each(|o| *o = 0.0);
             self.lies.iter_mut().for_each(|v| *v = [0.0; 3]);
@@ -901,12 +921,13 @@ pub(super) struct Trial {
     cells: Arc<Vec<Cell>>,
     pub(super) amount: f32,
     pub(super) uppers: [Option<([V; 2], f32)>; 2],
+    pub(super) seconds: f32,
 }
 
 #[cfg(test)]
 impl Trial {
     pub(super) fn new(levels: &[Arc<Level>], cells: Vec<Cell>) -> Trial {
-        Trial { body: Body::new(levels).unwrap(), tissue: Tissue::default(), cells: Arc::new(cells), amount: 1.0, uppers: [None; 2] }
+        Trial { body: Body::new(levels).unwrap(), tissue: Tissue::default(), cells: Arc::new(cells), amount: 1.0, uppers: [None; 2], seconds: 1.0 / 30.0 }
     }
 
     pub(super) fn bones(&self, rest: &Rest, now: &Now) -> Vec<Place> {
@@ -931,7 +952,7 @@ impl Trial {
     /// One frame: how far in, how far out, and the ways in the near mesh.
     pub(super) fn frame(&mut self, bones: &[Place], hands: Vec<Option<([V; 2], f32)>>) -> (f32, f32, Vec<V>) {
         let still = std::iter::once(&self.body.level).chain(self.body.others.iter().map(|o| &o.0)).map(|l| vec![[0.0; 3]; l.places.len()]).collect();
-        let look = Look { seconds: 1.0 / 30.0, bones: bones.to_vec(), hands, uppers: self.uppers, amount: self.amount, still, cells: self.cells.clone(), afresh: false, changed: false, stuck: Vec::new() };
+        let look = Look { seconds: self.seconds, bones: bones.to_vec(), hands, uppers: self.uppers, amount: self.amount, still, cells: self.cells.clone(), afresh: false, changed: false, stuck: Vec::new() };
         let (deep, out) = self.tissue.step(&self.body, &look);
         let ways = if self.tissue.moves { self.tissue.ways(&self.body, bones) } else { vec![[0.0; 3]; self.body.level.places.len()] };
         (deep, out, ways)

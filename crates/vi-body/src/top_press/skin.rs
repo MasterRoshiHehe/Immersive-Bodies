@@ -2110,6 +2110,46 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[0].0 < w[1].0 && w[0].2 > w[1].2 && w[0].1 <= w[1].1), "the larger, the later: {seen:.2?}");
     }
 
+    /// With ORDINARY too (what `ordinary_motion_is_calm` wrote): what her skin does of all that.
+    #[test]
+    fn soft_tissue_is_calm_all_day() {
+        let (Ok(dir), Ok(file), Ok(day)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_POSE"), std::env::var("ORDINARY")) else { return };
+        let (rest, now) = pose(&file);
+        let own = piece([0, 1, 2].map(|f| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap())));
+        let all: Vec<_> = levels(&[own], &[]).into_iter().filter(|l| l.places.len() > 500).collect();
+        let mut names: Vec<String> = std::fs::read_dir(&day).unwrap().filter_map(|f| f.ok()?.file_name().to_str()?.strip_suffix(".txt").map(str::to_owned)).filter(|n| n.contains(&std::env::var("ONLY").unwrap_or_default())).collect();
+        names.sort();
+        for name in names {
+            let rows: Vec<Vec<f32>> = std::fs::read_to_string(format!("{day}/{name}.txt")).unwrap().lines().map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect()).collect();
+            let mut t = soft::Trial::new(&all, Vec::new());
+            let bones = t.bones(&rest, &now);
+            let [up, front] = t.axes(&bones);
+            let across = cross(up, front);
+            let swinging = t.swinging();
+            for _ in 0..3 { t.frame(&bones, Vec::new()); }
+            let (first, soft) = { let s = t.skins(); (s.0, s.2.to_vec()) };
+            let mine: Vec<usize> = (0..first.len()).filter(|&i| soft[i] > 0.6).collect();
+            let to = |x: f32, y: f32, z: f32| -> V { std::array::from_fn(|c| across[c] * x + front[c] * y + up[c] * z) };
+            let (mut lines, mut last): ([Vec<(f32, f32)>; 2], f32) = (Default::default(), 0.0);
+            let hung = if name.contains("stop") || name.contains("turning") { let r = rows.last().unwrap(); [r[4], r[5], r[6]] } else { [4, 5, 6].map(|c| rows.iter().map(|r| r[c]).sum::<f32>() / rows.len() as f32) };
+            for r in &rows {
+                let (body, off) = (to(r[1], r[2], r[3]), to(r[4] - hung[0], r[5] - hung[1], r[6] - hung[2]));
+                let mut b = bones.clone();
+                b.iter_mut().for_each(|b| (0..3).for_each(|c| b.0[3][c] += body[c]));
+                swinging.iter().for_each(|&k| (0..3).for_each(|c| b[k].0[3][c] += off[c]));
+                t.seconds = r[0] - last;
+                last = r[0];
+                t.frame(&b, Vec::new());
+                let shown = t.skins().0;
+                let d: V = std::array::from_fn(|c| mine.iter().map(|&i| shown[i][c] - first[i][c]).sum::<f32>() / mine.len() as f32 - body[c]);
+                lines[0].push((r[0], dot(d, across) * 1e3));
+                lines[1].push((r[0], dot(d, up) * 1e3));
+            }
+            let kind = name.split('.').next().unwrap();
+            println!("SKIN {name:19} side {}  up {}", crate::jiggle::calm(&lines[0], kind), crate::jiggle::calm(&lines[1], kind));
+        }
+    }
+
     #[test]
     fn soft_tissue_swings_as_something_heavy_and_settles() {
         let (Ok(dir), Ok(file)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_POSE")) else { return };
@@ -2156,6 +2196,8 @@ mod tests {
                 }
                 println!("SWING {name} {what}: most {most:.1} mm, turns {peaks:?}, under 2 mm for good after {} frames", line.iter().rposition(|v| v.abs() > 2.0).map_or(0, |f| f + 1 - from + 1));
             }
+            let most = |l: &Vec<f32>| l.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            assert!(most(&lines[3]) < 0.65 * most(&lines[2]), "{name}: it swings at its bottom, {:.1}, and fades out to its top, {:.1}", most(&lines[2]), most(&lines[3]));
             println!("SWING {name}: at rest {}", !t.is_moving());
         }
     }
@@ -2173,7 +2215,7 @@ mod tests {
         let all: Vec<_> = levels(&[own], &[]).into_iter().filter(|l| l.places.len() > 500).collect();
         let spine = now.0[&joaat32("SKEL_Spine4")];
         let back = spine.inverse().unwrap();
-        let hers = body_core::BodyPhysicsConfig { breast: 1.559, softness: 0.25, settling: 0.25, swing_up: 2.05, swing_down: 0.157, swing_forward: 0.67, swing_back: 0.65, swing_left_right: 2.52, breast_weight: 2.814, ..Default::default() };
+        let hers = crate::jiggle::hers_now();
         let vec = |v: V| Vec3::new(v[0], v[1], v[2]);
         let sway = |hz: f32| -> Vec<(Quat, Vec3)> { (0..180).map(|f| (Quat::from_arr([0.0, 0.0, 0.0, 1.0]), Vec3::new(0.08 * (f as f32 / 30.0 * hz * std::f32::consts::TAU).sin(), 0.0, 0.0))).collect() };
         let read = |name: &str| -> Vec<(Quat, Vec3)> {
@@ -2239,7 +2281,7 @@ mod tests {
                 assert!(sizes[side].0 > -most && sizes[side].1 < most, "{name}: it keeps its size, {:?}", sizes[side]);
                 if name == "sway-stop" {
                     let (past, still) = (span(&l[1]), l[1][l[1].len() - 30..].iter().fold(0.0f32, |a, v| a.max(v.abs())));
-                    assert!(past.0 < -25.0 && past.1 > 25.0 && still < 4.0, "{name}: it flops past and lies still again, {past:?} {still}");
+                    assert!(past.0 < -20.0 && past.1 < 5.0 && still < 2.0, "{name}: it is left behind and comes back heavily, hardly past its place, {past:?} {still}");
                 }
             }
         }
@@ -2394,7 +2436,7 @@ mod tests {
                             let was = mine.iter().map(|&i| dot(held[i], up)).fold(-9.0f32, f32::max);
                             if !(line.windows(2).all(|w| w[1] < w[0] + 0.004)) { wrong.push(format!("{name} {f}: no dip on top, {line:.3?}")); }
                             if !(line[0] > was + 0.018) { wrong.push(format!("{name} {f}: it fills her upper chest, {:.3} after {was:.3}", line[0])); }
-                            if !(deep < 0.085) { wrong.push(format!("{name} {f}: its front stays near her, {deep:.3}")); }
+                            if !(deep < 0.040) { wrong.push(format!("{name} {f}: its front stays near her, {deep:.3}")); }
                         }
                         if !(clip.len() != 121 || name == "ill" || moved[moved.len() / 2] < 6.0) { wrong.push(format!("{name} {f}: it lies still on arms that rest")); }
                     }
@@ -2428,12 +2470,14 @@ mod tests {
                         let mut must = |holds: bool, what: String| if !holds { wrong.push(format!("{name} {f}: {what}")) };
                         must(flat > 0.58, format!("the ball in it stays a ball, {flat:.2}"));
                         // Arms stretched across her chest press her against the inside of that arm itself.
-                        must(through < 0.040 || name.starts_with("stretcharms"), format!("nothing comes through her upper arm, {through:.3}"));
+                        // On crossed arms she spreads out before them: a little of her side is inside the upper arm, never through it.
+                        let crossed = on[0][usize::from(side)].min(on[1][usize::from(side)]) > 0.5;
+                        must(through < if crossed { 0.060 } else { 0.040 } || name.starts_with("stretcharms"), format!("nothing comes through her upper arm, {through:.3}"));
                         // The arms come to rest before her breasts: they stay beneath them.
                         must(name != "notme" || on[0][usize::from(side)].max(on[1][usize::from(side)]) < 0.5, "it stays under the arm".into());
                         // An arm before it only dents it.
                         must(on[0][usize::from(side)].max(on[1][usize::from(side)]) > 0.0 || bulge < 0.020, format!("no bulge over an arm in front, {bulge:.3}"));
-                        must(wide < 0.025, format!("not out to her side, {wide:.3}"));
+                        must(wide < if crossed { 0.045 } else { 0.025 }, format!("not out to her side, {wide:.3}"));
                     }
                     told += &format!(" ball {flat:.2} to {long:.2} top {:+.0} gap {gap} through {:.0}", bulge * 1e3, through * 1e3);
                     told += &format!(" | {} size {:+.0}% in it {} {parts:?} ({:.0} mm) wrapped {buried} cm ({:.0}) gap {:.0?} front low {:.0} tip {:+.0} moved {:.0}/{:.0}", if side { "R" } else { "L" }, t.gone()[usize::from(side)] / whole[usize::from(side)] * 100.0, within.len(), within.iter().map(|d| d.0).fold(0.0, f32::max) * 1e3, deepest * 1e3, gaps.get(gaps.len() / 2), front_low.min(0.999) * 1e3, deep * 1e3, moved[moved.len() / 2], moved[moved.len() * 99 / 100]);

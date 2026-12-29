@@ -28,6 +28,12 @@ const ABOVE: f32 = 0.03;
 const PUSHED: f32 = 0.030;
 /// On an arm it is held: there it goes no further than this.
 const PUSHED_ON: f32 = 0.015;
+/// On two crossed arms nothing presses a breast from outside but the upper arm behind its front: before that it spreads out to
+/// her side by up to the first (metres; none of it where the breasts meet), and lies less far forward by up to the second. So much
+/// less far an upper arm presses into it, and so far before the middle of that arm (share of how thick it is, metres) there is room.
+const SPREADS: (f32, f32) = (0.050, 0.040);
+const SPREADS_ARM: f32 = 0.015;
+const BEFORE_ARM: (f32, f32) = (0.2, 0.045);
 /// Pressed together this much fat is left over it (metres).
 const FAT_LEFT: f32 = 0.006;
 /// Two balls beside each other touch at this share of their widths: they are soft where they meet.
@@ -274,6 +280,7 @@ impl Aside {
         // The skin that an arm can be in: of the breast alone.
         let core = [0, 1].map(|side| of[side].iter().copied().filter(|&i| body.breast[i] > 0.25).collect::<Vec<usize>>());
         let lies = [0, 1].map(|side| carries[0][side].max(carries[1][side]) > 0.0);
+        let crossed = [0, 1].map(|side| ease(carries[0][side].min(carries[1][side])));
         let in_ball = [0, 1].map(|side| (0..inside.len()).filter(|&i| m.side[i] == side && body.flesh.ball[i] > 0.5).collect::<Vec<usize>>());
         let near = |side: usize| parts.iter().flatten().flatten().any(|p| core[side].iter().step_by(3).any(|&i| p.off(m.skin[i]) < p.r + 0.03));
         let touched = [near(0), near(1)];
@@ -318,7 +325,7 @@ impl Aside {
                     if *k == 2 { way = unit([0.3 * way[0], 0.5 * way[1].max(-0.2), way[2] - out[side]]); }
                     if way[2] * out[side] > 0.0 { way[2] = 0.0; way = unit(way); }
                     // One that the other pushes out goes against her upper arm.
-                    let less = if *k == 2 { pushed[side].min(out_most[side]) } else { 0.0 };
+                    let less = if *k == 2 { pushed[side].min(out_most[side]) + SPREADS_ARM * crossed[side] } else { 0.0 };
                     let need = (p.r + FAT_LEFT + reach(&flat[side], way) * r - less - long(d)) * on;
                     if need <= 0.0 { continue; }
                     // It is squeezed first: its far side stays where it is.
@@ -452,6 +459,20 @@ impl Aside {
                 moved[side] |= !all.is_empty();
                 pushes[side].extend(all);
             }
+        }
+        // On crossed arms it lies broad, not far out before her.
+        for side in (0..2).filter(|&s| crossed[s] > 0.0) {
+            let span = core[side].iter().map(|&i| m.skin[i]).fold([9.0f32, -9.0, -9.0], |a, p| { let o = dot(p, across) * out[side]; [a[0].min(o), a[1].max(o), a[2].max(dot(p, front))] });
+            let uppers: Vec<Part> = (0..2).flat_map(|arm| parts[arm][2].first()).copied().collect();
+            let back = wall.front(homes[side]) + FAT;
+            let (by, deep) = (crossed[side], (span[2] - back).max(0.02));
+            m.all(&of[side], side, |p, free| {
+                let far = (dot(p, across) * out[side] - span[0]) / (span[1] - span[0]).max(0.02);
+                let near = uppers.iter().min_by(|a, b| a.off(p).total_cmp(&b.off(p)));
+                let room = near.map_or(1.0, |a| ease((dot(sub(p, a.nearest(p)), front) - BEFORE_ARM.0 * a.r) / BEFORE_ARM.1));
+                let ahead = ((dot(p, front) - back) / deep).clamp(0.0, 1.0);
+                add(add(p, across, out[side] * SPREADS.0 * by * free * far.clamp(0.0, 1.0) * room), front, -SPREADS.1 * by * free * ahead * ahead)
+            });
         }
         // What lies on an arm is over it.
         for (arm, k, side) in (0..8).map(|n| (n & 1, n >> 1 & 1, n >> 2)) {

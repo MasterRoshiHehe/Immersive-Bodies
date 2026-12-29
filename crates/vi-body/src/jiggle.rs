@@ -43,7 +43,16 @@ const RESET_DIST: f32 = 0.3;
 const STALE_S: f64 = 0.25;
 /// A second pass inside one frame: the same offset goes on again, no time passes.
 const SAME_FRAME_S: f64 = 0.002;
-const MAX_STEP_S: f64 = 1.0 / 30.0;
+/// The longest frame that is worked out as it is. After a longer one, up to `FROZEN_S`, the game stood still: a breast goes on
+/// from where it was on her, as if nothing had been.
+const MAX_STEP_S: f64 = 0.1;
+const FROZEN_S: f64 = 1.5;
+/// The game makes its poses for even frames, the clock is read a little sooner or later each time: a frame counts as long as
+/// they are on average (this much of each new one), unless it is so many times as long.
+const EVENS: f64 = 0.15;
+const LONG_FRAME: f64 = 1.7;
+/// How soon it is seen which of the two she goes by (share of each new frame).
+const CLOCKS: f32 = 0.08;
 const STEPS_PER_S: f64 = 240.0;
 const MAX_BONES: i32 = 4096;
 /// The played character and her stand-in in the wardrobe.
@@ -93,17 +102,12 @@ const BIG_LOOSER: f32 = 0.3;
 const BIG_FURTHER: f32 = 0.3;
 const BIG_LESS_FRONT: f32 = 0.4;
 /// Bare breasts with soft tissue come to rest by this much sooner.
-const SOFT_STILLER: f32 = 0.45;
-/// With soft tissue a breast flops from side to side loosely, at its own pace however wide its range: a range goes into
-/// how far that swing is shown by this power, the rest of it into a softer spring. Its damping is this share lower, and
-/// this much lower still when big.
-const SIDE_SHOWN: f32 = 0.5;
-const SIDE_LOOSER: f32 = 0.2;
-const SIDE_LOOSER_BIG: f32 = 0.35;
-const SHOWS_S: f32 = 0.12;
-/// It is shown this much wider when big. From this far to the side on it is slowed down to this far at most (metres).
-const SIDE_WIDER_BIG: f32 = 0.3;
-const SIDE_MOST: (f32, f32) = (0.060, 0.115);
+const SOFT_STILLER: f32 = 1.8;
+/// And they are braked by this share against her own way as she goes, by the rest against standing still: heavy flesh goes along
+/// with her a moment later, it is not left behind and thrown after her.
+const ALONG: f32 = 0.5;
+/// From this much soft tissue on a breast goes along in the steps of a pose.
+const GOES_ALONG: f32 = 0.25;
 /// A free swing starts to ease off at this share of its limit.
 const SOFT_START: f32 = 0.6;
 /// Tilt of a breast with its free swing: its tip goes this much further across than its root (and more when big).
@@ -385,8 +389,8 @@ struct Spring {
     press: [f32; 3],
     /// What the hands pushed the shown skin out by after the spring in the last pose (a second pass shows the same).
     shown_push: Vec3,
-    /// How many times its swing to the sides is shown now (`Ways::shows`).
-    shows: f32,
+    /// Where it belonged in the last pose: in the steps of a pose it goes from there to where it belongs now.
+    from: Vec3,
 }
 
 /// The turn of one bone: what the game last wrote, and what we last put there. If the game did not write it since,
@@ -476,6 +480,12 @@ struct Set {
     /// Every bone we move and everything that hangs from one, parents first: `(bone, parent)`.
     chain: Vec<(i32, i32)>,
     last_s: f64,
+    /// How long a frame is on average (seconds), 0: not known yet.
+    even: f64,
+    /// Does she move as the clock goes, or as even frames do? How unevenly she would go by each, and by what the last frame said.
+    by_clock: bool,
+    uneven: [f32; 2],
+    went: [[Vec3; 2]; 2],
     bound_s: f64,
     proven: bool,
     /// Size of her left breast at the last pose, and what [`SizeWatch::see`] noted since its last line.
@@ -563,63 +573,30 @@ struct Ways {
     dir: [Vec3; 3],
     /// Along `dir` (up, forward, to the side), then against it (down, back, to the other side).
     range: [[f32; 2]; 3],
-    /// Share of the damping there is to the sides, and how many times the swing to the sides is shown.
-    loose: f32,
-    shows: f32,
 }
 
 impl Ways {
-    const SAME: Ways = Ways { dir: [Vec3::ZERO; 3], range: [[1.0; 2]; 3], loose: 1.0, shows: 1.0 };
-
-    /// `of` for a breast `big` 0..1 with this much soft tissue on it, 0..1.
-    fn soft(points: Option<Vec3>, mut range: [[f32; 2]; 3], big: f32, soft: f32) -> Ways {
-        let side = range[2][0];
-        if !(soft > 0.0 && side.is_finite()) || side < MIN_RANGE {
-            return Ways::of(points, range);
-        }
-        let side = side.clamp(SWING_RANGE.0, SWING_RANGE.1);
-        let shows = side.powf(SIDE_SHOWN * soft.min(1.0));
-        range[2] = [side / shows; 2];
-        let mut ways = Ways::made(points, range);
-        if ways.dir[2].len() > 0.0 {
-            (ways.loose, ways.shows) = (1.0 - (SIDE_LOOSER + SIDE_LOOSER_BIG * big) * soft.min(1.0), shows * (1.0 + SIDE_WIDER_BIG * big * soft.min(1.0)));
-        }
-        ways
-    }
-
-    /// A swing as it is shown.
-    fn shown(&self, d: Vec3) -> Vec3 {
-        if self.dir[2].len() == 0.0 || self.shows == 1.0 {
-            return d;
-        }
-        let was = d.dot(self.dir[2]);
-        let (from, most) = SIDE_MOST;
-        d.add(self.dir[2].scale(breast_meet::eased_limit(Vec3::new(was * self.shows, 0.0, 0.0), from, most.max(was.abs())).x - was))
-    }
+    const SAME: Ways = Ways { dir: [Vec3::ZERO; 3], range: [[1.0; 2]; 3] };
 
     /// Up (against gravity, square to where it points), forward (where it points), and to the side.
     fn of(points: Option<Vec3>, range: [[f32; 2]; 3]) -> Ways {
-        if range == [[1.0; 2]; 3] { Ways::SAME } else { Ways::made(points, range) }
-    }
-
-    fn made(points: Option<Vec3>, range: [[f32; 2]; 3]) -> Ways {
         let range = range.map(|way| way.map(|r| if r.is_finite() { r.clamp(SWING_RANGE.0, SWING_RANGE.1) } else { 1.0 }));
         let fw = points.filter(|d| finite(*d) && d.len() > 1e-4).map_or(Vec3::new(0.0, -1.0, 0.0), |d| d.normalize());
         let up = DOWN.scale(-1.0).sub(fw.scale(-DOWN.dot(fw)));
-        if up.len() < 1e-3 {
+        if range == [[1.0; 2]; 3] || up.len() < 1e-3 {
             return Ways::SAME;
         }
         let up = up.normalize();
-        Ways { dir: [up, fw, fw.cross(up)], range, ..Ways::SAME }
+        Ways { dir: [up, fw, fw.cross(up)], range }
     }
 
     fn is_same(&self) -> bool {
-        self.range == [[1.0; 2]; 3] && self.loose == 1.0
+        self.range == [[1.0; 2]; 3]
     }
 
     /// The widest range, for how far the limits go.
     fn widest(&self) -> f32 {
-        self.range.iter().flatten().fold(1.0f32, |m, r| m.max(*r)).max(self.range[2][0] * self.shows)
+        self.range.iter().flatten().fold(1.0f32, |m, r| m.max(*r))
     }
 
     /// Range of way `n` where the swing is `x` along it: that side's, eased into the other's within `SIDE_EASE` of its
@@ -645,6 +622,8 @@ struct Pull {
     heavy: f32,
     up: Vec3,
     ways: Ways,
+    /// How fast its place goes along, as far as it is braked against that and not against standing still (`ALONG`).
+    goes: Vec3,
     /// Steps per `STEPS_PER_S` step: more for a light breast, whose quicker spring needs smaller ones.
     fine: f64,
     /// The other breast, when they can meet in this pose (`breast_meet`).
@@ -663,13 +642,13 @@ impl Pull {
 
     fn accel(&self, d: Vec3, v: Vec3) -> Vec3 {
         let (k, c) = (self.k, self.c);
+        let v = v.sub(self.goes);
         let own = if self.ways.is_same() {
             d.scale(-k).sub(v.scale(c))
         } else {
             self.ways.dir.iter().enumerate().fold(Vec3::ZERO, |a, (n, e)| {
                 let x = d.dot(*e);
                 let r = self.ways.at(n, x);
-                let c = if n == 2 { c * self.ways.loose } else { c };
                 a.sub(e.scale(k / r * x + c / r.sqrt() * v.dot(*e)))
             })
         };
@@ -737,19 +716,57 @@ pub(crate) fn swings_along(targets: &[Vec3], points: &[Vec3], cfg: &BodyPhysicsC
     let (k, c) = heavier(sized((cfg.softness, cfg.settling), big), cfg.breast_weight);
     let side = [cfg.swing_left_right; 2];
     let (mut x, mut v) = (targets[0], Vec3::ZERO);
+    let mut from = targets[0];
     targets.iter().zip(points).map(|(to, points)| {
-        let ways = Ways::soft(Some(*points), [[cfg.swing_up, cfg.swing_down], [cfg.swing_forward, cfg.swing_back], side], big, 1.0);
+        let ways = Ways::of(Some(*points), [[cfg.swing_up, cfg.swing_down], [cfg.swing_forward, cfg.swing_back], side]);
         let free = MAX_OFF * (1.0 + BIG_FURTHER * big) * ways.widest();
-        let pull = Pull { k, c: c * (1.0 + SOFT_STILLER), wall: SOFT_START * free / cfg.breast.max(1e-3), wall_k: k * cfg.breast_weight.min(1.0), heavy: cfg.breast_weight.max(1.0), up: DOWN.scale(-1.0), ways, fine: 1.0, touch: None };
-        for _ in 0..(STEPS_PER_S / 30.0) as u32 {
+        let pull = Pull { k, c: c * (1.0 + SOFT_STILLER), wall: SOFT_START * free / cfg.breast.max(1e-3), wall_k: k * cfg.breast_weight.min(1.0), heavy: cfg.breast_weight.max(1.0), up: DOWN.scale(-1.0), ways, goes: to.sub(from).scale(30.0 * ALONG), fine: 1.0, touch: None };
+        for step in 0..(STEPS_PER_S / 30.0) as u32 {
+            let to = on_its_way(from, *to, step, STEPS_PER_S / 30.0);
             let h = (1.0 / STEPS_PER_S) as f32;
-            v = v.add(pull.accel(x.sub(*to), v).scale(h));
+            v = v.add(pull.accel(x.sub(to), v).scale(h));
             x = x.add(v.scale(h));
         }
-        let shown = ways.shown(x.sub(*to).scale(cfg.breast));
+        from = *to;
+        let shown = x.sub(*to).scale(cfg.breast);
         let ahead = points.normalize();
         shown.sub(ahead.scale(shown.dot(ahead) * BIG_LESS_FRONT * big))
     }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn hers_now() -> BodyPhysicsConfig {
+    // Hers of 12-29, calmer already.
+    if std::env::var("HERS").is_ok_and(|v| v == "calm") {
+        return BodyPhysicsConfig { breast: 1.0, softness: 0.25, settling: 0.0, sag: 0.535, swing_up: 2.05117, swing_down: 0.0, swing_forward: 0.67347, swing_back: 0.26028, swing_left_right: 1.0, breast_weight: 2.31143, ..BodyPhysicsConfig::default() };
+    }
+    BodyPhysicsConfig { breast: 1.559, softness: 0.25, settling: 0.25, sag: 0.535, swing_up: 2.05117, swing_down: 0.0, swing_forward: 0.67347, swing_back: 0.26028, swing_left_right: 2.52167, breast_weight: 2.31143, ..BodyPhysicsConfig::default() }
+}
+
+/// How far, how far past its place after she stops at 3 s, how long until it stays within 2 mm, how fast at most, and how
+/// far a frame lies from a smooth line through the two before and after it (worst, mean), of (seconds, mm).
+#[cfg(test)]
+pub(crate) fn calm(l: &[(f32, f32)], name: &str) -> String {
+    let after: Vec<&(f32, f32)> = l.iter().filter(|p| p.0 > 3.0).collect();
+    let most = l.iter().filter(|p| p.0 > 1.0).fold(0.0f32, |a, p| a.max(p.1.abs()));
+    let stops = name.contains("stop") || name == "turning";
+    // Every turn of it after the stop, the first is how it is left behind.
+    let turns: Vec<f32> = after.windows(3).filter(|w| (w[1].1 - w[0].1) * (w[2].1 - w[1].1) < 0.0 && w[1].1.abs() > 1.0 && w[1].0 > 3.1).map(|w| w[1].1).collect();
+    let still = after.iter().rev().find(|p| p.1.abs() > 2.0).map_or(0.0, |p| p.0 - 3.0);
+    let (mut worst, mut mean, mut many, mut fast) = (0.0f32, 0.0f32, 0, 0.0f32);
+    for w in l.windows(5).filter(|w| w[0].0 > 1.0) {
+        let at = [0usize, 1, 3, 4].iter().map(|&i| w[i].1 * [0usize, 1, 3, 4].iter().filter(|&&j| j != i).map(|&j| (w[2].0 - w[j].0) / (w[i].0 - w[j].0)).product::<f32>()).sum::<f32>();
+        // Around a stop of the whole game nothing can be smooth: how far it goes in one frame there says it.
+        if w[4].0 - w[0].0 < 0.2 { worst = worst.max((w[2].1 - at).abs()); mean += (w[2].1 - at).abs(); many += 1; }
+    }
+    for w in l.windows(2).filter(|w| w[0].0 > 1.0) { fast = fast.max((w[1].1 - w[0].1).abs()); }
+    let stop = if stops { format!(" turns {:.0?} still after {still:.2} s", &turns[..turns.len().min(5)]) } else { String::new() };
+    format!("most {most:.1} step {fast:.1} jitter {worst:.2}/{:.2}{stop}", mean / many.max(1) as f32)
+}
+
+/// Where a breast belongs at a step of a pose: it does not jump there at the first one.
+fn on_its_way(from: Vec3, target: Vec3, step: u32, steps: f64) -> Vec3 {
+    from.add(target.sub(from).scale(((step + 1) as f64 / steps) as f32))
 }
 
 fn swing(s: &mut Spring, target: Vec3, pull: &Pull, dt: f64) {
@@ -758,7 +775,9 @@ fn swing(s: &mut Spring, target: Vec3, pull: &Pull, dt: f64) {
     }
     let steps = (dt * STEPS_PER_S * pull.fine).ceil().max(1.0);
     let h = (dt / steps) as f32;
+    let (from, end) = (s.from, target);
     for step in 0..steps as u32 {
+        let target = on_its_way(from, end, step, steps);
         let a = pull.accel_at(s.x.sub(target), s.v, step as f32 * h);
         s.v = s.v.add(a.scale(h));
         s.x = s.x.add(s.v.scale(h));
@@ -774,7 +793,9 @@ fn swing_pair(s: [&mut Spring; 2], target: [Vec3; 2], pull: [Pull; 2], touch: &T
     let [a, b] = s;
     let steps = (dt * STEPS_PER_S * pull[0].fine.max(pull[1].fine)).ceil().max(1.0);
     let h = (dt / steps) as f32;
-    for _ in 0..steps as u32 {
+    let (from, end) = ([a.from, b.from], target);
+    for step in 0..steps as u32 {
+        let target = [0, 1].map(|i| on_its_way(from[i], end[i], step, steps));
         let d = [a.x.sub(target[0]), b.x.sub(target[1])];
         let push = touch.both(d, [a.v, b.v]);
         for (i, s) in [&mut *a, &mut *b].into_iter().enumerate() {
@@ -833,13 +854,15 @@ fn swing_touching(
     let slow = |cap: &Capsule| cap.was[0].dist(cap.now[0]).max(cap.was[1].dist(cap.now[1])) < SLOW_HAND;
     let mut fast = s.touching;
     // Where the spring was shown at the end of the last pose: holding the skin back there costs no push.
-    let start = s.x.sub(target).scale(amount);
+    let (from, end) = (s.from, target);
+    let start = s.x.sub(from).scale(amount);
     for cap in caps {
         if !slow(cap) {
             fast |= 1 << cap.id;
         }
     }
     for step in 0..steps as u32 {
+        let target = on_its_way(from, end, step, steps);
         let a = pull.accel_at(s.x.sub(target), s.v, step as f32 * h);
         s.v = s.v.add(a.scale(h));
         s.x = s.x.add(s.v.scale(h));
@@ -1031,7 +1054,8 @@ impl Set {
                 turn: Turn::default(),
                 sag: 0.0,
                 press: [0.0; 3],
-                shows: 1.0, shown_push: Vec3::ZERO,
+                shown_push: Vec3::ZERO,
+                from: Vec3::ZERO,
             })
         });
         if springs.iter().all(Option::is_none) {
@@ -1121,6 +1145,10 @@ impl Set {
             was: [[None; PIECES.len()]; 2],
             chain,
             last_s: f64::NEG_INFINITY,
+            even: 0.0,
+            by_clock: false,
+            uneven: [0.0; 2],
+            went: [[Vec3::ZERO; 2]; 2],
             size: SizeWatch { said_s: f64::NEG_INFINITY, ..SizeWatch::default() },
             bound_s: 0.0,
             proven: false,
@@ -1275,7 +1303,8 @@ impl Set {
             limits,
             other_x: other.x,
             other_v: other.v,
-            other_target: other_at.target,
+            other_target: other.from,
+            other_goes: if dt > 0.0 { other_at.target.sub(other.from).scale(1.0 / dt as f32) } else { Vec3::ZERO },
             k,
             c,
         };
@@ -1342,7 +1371,23 @@ impl Set {
         if !again {
             self.last_s = now_s;
         }
-        let dt = if again { 0.0 } else { since.clamp(0.0, MAX_STEP_S) };
+        let rests = since <= 0.0 || since > FROZEN_S;
+        let frozen = !rests && since > MAX_STEP_S;
+        if fresh || frozen {
+            self.even = 0.0;
+        } else if !again {
+            let even = if self.even > 0.0 { self.even } else { since };
+            self.even = even + (since.clamp(even * 0.4, even * 2.5) - even) * EVENS;
+        }
+        let dt = if again {
+            0.0
+        } else if rests || frozen {
+            since.clamp(0.0, 1.0 / 30.0)
+        } else if self.by_clock || since > LONG_FRAME * self.even {
+            since
+        } else {
+            self.even
+        };
 
         let ease = if fresh || at_once() { 1.0 } else { 1.0 - (-(dt as f32) / SAG_EASE_S).exp() };
         let own = room.motion;
@@ -1452,6 +1497,25 @@ impl Set {
             };
             *place = Some(Placed { slot, pq, ps, target, own, hang, turned, press, big, points, put: put_q });
         }
+        if let (false, Some(p), Some(s)) = (again || rests || frozen, &at[0], &self.springs[0]) {
+            let went = p.target.sub(s.from);
+            for (n, by) in [since, self.even].into_iter().enumerate() {
+                let went = went.scale(1.0 / by.max(1e-3) as f32);
+                let [last, before] = self.went[n];
+                self.uneven[n] += (went.sub(last).sub(last.sub(before)).len().min(3.0) - self.uneven[n]) * CLOCKS;
+                self.went[n] = [went, last];
+            }
+            let [clock, even] = self.uneven;
+            self.by_clock = if self.by_clock { clock < even * 1.1 } else { clock < even * 0.8 };
+        }
+        for (p, s) in at.iter().zip(&mut self.springs) {
+            let (Some(p), Some(s)) = (p, s) else { continue };
+            let went = p.target.sub(s.from);
+            if frozen && s.moving && went.len() <= RESET_DIST {
+                s.x = s.x.add(went);
+                s.from = p.target;
+            }
+        }
         // The skin is only measured when a hand is close to a breast or the butt (most poses it is not): within
         // reach of where its skin was last time, or near the bone before it was ever measured.
         let mut close = [false; 4];
@@ -1475,11 +1539,16 @@ impl Set {
             None => (0.0, 0.0),
         });
         let gives = crate::top_press::skin::soft::gives();
-        // They meet across, where a swing is shown wider (`Ways::shows`).
-        let wide = at[0].map_or(1.0, |p| Ways::soft(p.points, swing_ranges, p.big, gives).shows);
         let (meet, touches) =
-            unsafe { self.meet(&pose, &at, &mut bones, bounce * (1.0 - hold.still) * wide, breast, hold.still, weight, limits, dt, fresh || again) };
+            unsafe { self.meet(&pose, &at, &mut bones, bounce * (1.0 - hold.still), breast, hold.still, weight, limits, dt, rests || again) };
         let mut shown_off: [Option<Vec3>; 2] = [None; 2];
+        let from = std::array::from_fn::<Vec3, 4, _>(|i| self.springs[i].map_or(Vec3::ZERO, |s| s.from));
+        // In the steps of a pose a breast's place goes along as far as it is soft tissue; the rest is there from the first step.
+        for (i, (p, s)) in at.iter().zip(&mut self.springs).enumerate() {
+            if let (Some(p), Some(s)) = (p, s) {
+                s.from = p.target.add(s.from.sub(p.target).scale(if i < 2 { (gives / GOES_ALONG).min(1.0) } else { 0.0 }));
+            }
+        }
         // The spring of each bone this pose (`touch`: what a breast feels of the other).
         let pull_of = |i: usize, p: &Placed, touch: Option<Touch>| {
             let (k, c) = if i < 2 { heavier(stiller(sized(breast, p.big), hold.still), weight) } else { butt };
@@ -1494,12 +1563,13 @@ impl Set {
                 _ => MAX_OFF,
             };
             // Her own ranges of swing (or the top's): the limits go as far as the widest.
-            let ways = if i < 2 { Ways::soft(p.points, swing_ranges, p.big, gives) } else { Ways::SAME };
+            let ways = if i < 2 { Ways::of(p.points, swing_ranges) } else { Ways::SAME };
             let free = free * ways.widest();
             let fine = if i < 2 { (1.0 / weight as f64).max(1.0).ceil() } else { 1.0 };
             let wall_k = if i < 2 { k * weight.min(1.0) } else { k };
             let heavy = if i < 2 { weight.max(1.0) } else { 1.0 };
-            Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), wall_k, heavy, up: DOWN.scale(-1.0), ways, fine, touch }
+            let goes = if i < 2 && dt > 0.0 && !rests && p.target.sub(from[i]).len() <= RESET_DIST { p.target.sub(from[i]).scale(ALONG * gives / dt as f32) } else { Vec3::ZERO };
+            Pull { k, c, wall: SOFT_START * free / amount.max(1e-3), wall_k, heavy, up: DOWN.scale(-1.0), ways, goes, fine, touch }
         };
         // No hand near either breast: they swing together, each feeling the other where it really is in every step.
         // With a hand on one, each feels the other as it was moving at the start of the pose.
@@ -1517,8 +1587,9 @@ impl Set {
             let Some(p) = at[i] else { continue };
             let Some(s) = &mut self.springs[i] else { continue };
             let target = p.target;
-            if fresh || !s.moving || s.x.sub(target).len() > RESET_DIST {
+            if rests || !s.moving || s.x.sub(target).len() > RESET_DIST {
                 s.x = target;
+                s.from = target;
                 s.v = Vec3::ZERO;
                 s.moving = true;
                 s.touching = 0;
@@ -1613,12 +1684,6 @@ impl Set {
                 _ => swing(s, target, &pull, dt),
             }
             let mut swung = s.x.sub(target).scale(amount);
-            // A hand meets the swing as it is, the way over to that is not a jolt.
-            if !again {
-                let to = if touched == 0 { ways.shows } else { 1.0 };
-                s.shows = if fresh { to } else { to + (s.shows - to) * (-(dt as f32) / SHOWS_S).exp() };
-            }
-            swung = Ways { shows: s.shows, ..ways }.shown(swung);
             // Big breasts move up, down and sideways more than to and fro (free swing only, never a hand's push).
             if let (Some(d), true) = (p.points, touched == 0 && p.big > 0.0) {
                 let fw = d.normalize();
@@ -1706,6 +1771,7 @@ impl Set {
             out[i] = off.sub(p.press).add(p.turned).add(tilt);
             largest = largest.max(shown);
             unsafe { pose.set_local_t(p.slot, s.local.put(into_parent(off, p.pq, p.ps))) };
+            s.from = target;
             if i < 2 {
                 shown_off[i] = Some(off);
             }
@@ -3000,6 +3066,62 @@ mod tests {
         assert!((up + 0.0741 * 5f32.to_radians().sin()).abs() < 3e-4, "{up}");
         hang_run(&mut f, &mut set, &still(), NONE, 300, true, &mut t);
         assert!(dist(f.object(4), mid_rest) < 1e-5);
+    }
+
+    /// What she does all day, on big breasts with the user's sliders (12-28): how far they go from their place, how far past
+    /// it and how long after she stops, and how unevenly from frame to frame, at 30 frames a second, with uneven ones and
+    /// with a stop of the whole game. ORDINARY: a folder to write every frame to, for the skin.
+    fn day(name: &str, s: f32) -> [f32; 3] {
+        let turn = |hz: f32| std::f32::consts::TAU * hz * s;
+        let ease = |x: f32| { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) };
+        let go = |hz: f32, by: [f32; 3], on: f32| [by[0] * turn(hz).sin() * on, by[1] * turn(2.0 * hz).cos() * on, by[2] * turn(2.0 * hz).sin() * on];
+        match name {
+            "standing" => [0.006 * turn(0.2).sin(), 0.002 * turn(0.27).sin(), 0.003 * turn(0.25).sin()],
+            "walking" => go(0.9, [0.03, 0.02, 0.025], 1.0),
+            "running" => go(1.4, [0.035, 0.025, 0.040], 1.0),
+            "turning" => [0.10 * ease((s - 3.0) / 0.35), 0.02 * ease((s - 3.0) / 0.35), 0.0],
+            "walk-stop" => go(0.9, [0.03, 0.02, 0.025], 1.0 - ease((s - 3.0) / 0.25)),
+            _ => { let on = 1.0 - ease((s - 3.0) / 0.25); let mut v = go(1.4, [0.035, 0.025, 0.040], on); v[1] += 0.06 * (1.0 - on); v }
+        }
+    }
+
+    #[test]
+    fn ordinary_motion_is_calm() {
+        crate::top_press::skin::soft::set_gives(1.0);
+        for name in ["standing", "walking", "running", "turning", "walk-stop", "run-stop"] {
+            for time in ["even", "clock", "uneven", "freeze240", "freeze300"] {
+                let (mut f, mut set) = hfake();
+                let cfg = hers_now();
+                let (mut s, mut rows, mut seed) = (0.0f32, Vec::<[f32; 7]>::new(), 7u32);
+                while s < 6.0 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let dt = match time {
+                        "uneven" => 0.022 + 0.025 * (seed >> 16) as f32 / 65536.0,
+                        "freeze240" | "freeze300" if s < 2.6 && s + 1.0 / 30.0 >= 2.6 => if time == "freeze240" { 0.24 } else { 0.30 },
+                        _ => 1.0 / 30.0,
+                    };
+                    s += dt;
+                    finger(&mut f, -1.5, 0.0);
+                    let body = day(name, s);
+                    f.locals[0] = body;
+                    f.game_pose(0.0, true);
+                    f.size(2, 2.5);
+                    f.size(3, 2.5);
+                    let rest = f.object(2);
+                    let late = if time == "clock" { 0.006 * ((seed >> 16) as f64 / 65536.0 - 0.5) * 2.0 } else { 0.0 };
+                    unsafe { set.pose(f.at(), 1.0 + s as f64 + late, &cfg, NONE) };
+                    let off = sub(f.object(2), rest);
+                    rows.push([s, body[0], body[1], body[2], off[0], off[1], off[2]]);
+                }
+                if let Ok(dir) = std::env::var("ORDINARY") {
+                    let text: String = rows.iter().map(|r| r.map(|v| v.to_string()).join(" ") + "\n").collect();
+                    std::fs::write(format!("{dir}/{name}.{time}.txt"), text).unwrap();
+                }
+                let line = |c: usize| -> Vec<(f32, f32)> { let hung = if c == 4 { 0.0 } else { rows[..].iter().map(|r| r[c]).sum::<f32>() / rows.len() as f32 }; let hung = if name.contains("stop") || name == "turning" { rows.last().unwrap()[c] } else { hung }; rows.iter().map(|r| (r[0], (r[c] - hung) * 1e3)).collect() };
+                println!("ORDINARY {name:9} {time:9} side {}  up {}", calm(&line(4), name), calm(&line(6), name));
+            }
+        }
+        crate::top_press::skin::soft::set_gives(0.0);
     }
 
     #[test]
