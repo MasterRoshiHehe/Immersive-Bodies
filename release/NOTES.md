@@ -1,6 +1,6 @@
 For Leonida 1.0.2.1 and VISE. Based on [VICBBE 1.5.3](https://github.com/Fkuloff/VICBBE) by fxceless, who does not support this version. Contains nudity.
 
-Copy the `plugins` and `mods` folders into your VISE folder. Soft breasts and tops that press in need one more step, described in the README. **Goes together with [Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) 0.3.11**: update both.
+Copy the `plugins` and `mods` folders into your VISE folder. Soft breasts and tops that press in need one more step, described in the README. **Goes together with [Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) 0.3.12**: update both.
 
 **New since build 63**
 - Soft breasts are calmer and heavier, swing wide in dances, rest on crossed arms, and move inside her clothes.

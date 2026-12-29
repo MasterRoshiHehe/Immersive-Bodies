@@ -3,7 +3,7 @@
 All builds are on top of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxceless. Each build is one commit, newest first.
 All of it is vibecoded with Claude.
 
-- **78**: A top in a small size presses her breasts in, together and up. Less skin through tops while running. Goes with Immersive Clothing 0.3.11. Tested outside the game only so far.
+- **78**: A top in a small size presses her breasts in, together and up. Less skin through tops while running. Goes with Immersive Clothing 0.3.12. Tested outside the game only so far.
 - **77**: Less skin through moving tops, jackets lie open as in the game, bare upper breasts bounce more. Goes with Immersive Clothing 0.3.10.
 - **76**: A top can go back to the current body preset.
 - **75**: Twelve muscles instead of five groups. Older builds can't read `workout_progress.json` after this one.

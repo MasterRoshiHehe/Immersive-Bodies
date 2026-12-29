@@ -37,7 +37,7 @@ Everything VICBBE does itself is described in [its own page](docs/VICBBE-README.
 | For soft breasts and tops that press in: [Python](https://www.python.org/downloads/) with numpy, and [vicerpf](https://github.com/0x000NULL/vicerpf) | tried with Python 3.10 and vicerpf **0.12.0** |
 
 Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.22.5** (character editor and outfit menu),
-[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.11** (keeps clothes out of her body), Leonida Outfitters.
+[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.12** (keeps clothes out of her body), Leonida Outfitters.
 
 **Not together with** BBC Mods, the original `vi_body.dll` or Modmee Character Editor. They change the same body.
 
