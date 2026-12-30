@@ -116,7 +116,53 @@ fn live_root() -> Option<usize> {
     })
 }
 
-/// The rows on the page now, each as the numbers in its record.
+/// Next to the list of rows: which place of the whole menu each of them shows. The page only has rows for what is
+/// scrolled into view (17), and goes on using them. All events count by the place.
+const PLACES_FIELD: usize = 0x18;
+
+/// A list of whole numbers.
+fn numbers_at(list: usize) -> Option<Vec<i32>> {
+    let (at, n) = (read_safe::<usize>(list + 8).filter(|p| is_valid_ptr(*p))?, read_safe::<u32>(list + 0x10)?);
+    if !(1..=256).contains(&n) {
+        return None;
+    }
+    let head = |x: usize| read_safe::<u32>(at + x).is_some_and(|x| x >= n && x <= 512);
+    let first = if head(8) && head(0xC) { at + 0x28 } else { at };
+    (0..n as usize).map(|i| read_safe::<i32>(first + i * 4)).collect()
+}
+
+/// The rows by their places. A place without a row is empty. As they are, if the places make no sense.
+fn placed(rows: Vec<Vec<u32>>, places: Option<Vec<i32>>) -> Vec<Vec<u32>> {
+    let Some(places) = places.filter(|p| p.len() == rows.len()) else { return rows };
+    let mut out: Vec<Vec<u32>> = Vec::new();
+    for (place, row) in places.iter().zip(&rows) {
+        let Some(place) = usize::try_from(*place).ok().filter(|p| *p < 1_000) else { continue };
+        if place >= out.len() {
+            out.resize(place + 1, Vec::new());
+        }
+        if !out[place].is_empty() {
+            return rows; // no place twice
+        }
+        out[place] = row.clone();
+    }
+    if out.is_empty() { rows } else { out }
+}
+
+/// The page's first menu of outfits: it has Saved Outfits, or, when that is scrolled out of view, the rows below it.
+fn is_first_menu(rows: &[Vec<u32>]) -> bool {
+    let kits = || rows.iter().filter(|r| r.get(3).is_some_and(|x| outfit_data::ROW_SLOTS.iter().any(|k| k.1 == *x))).count();
+    rows.iter().any(|r| r.contains(&ROW_SAVED)) || kits() >= 3
+}
+
+/// Whether the page shows its first menu, and where Saved Outfits is. It is the top row, also when that is out of view.
+fn first_menu(rows: &[Vec<u32>], wanted: &[Wanted]) -> (bool, Option<usize>) {
+    let seen = rows.iter().position(|r| r.contains(&ROW_SAVED));
+    let any = |x: u32| x != 0 && rows.iter().any(|r| r.contains(&x));
+    let first = seen.is_some() || (is_first_menu(rows) && !wanted.iter().any(|w| any(w.2) || w.1.is_some_and(any)));
+    (first, seen.or_else(|| (first && rows[0].is_empty()).then_some(0)))
+}
+
+/// The rows on the page now by their places, each as the numbers in its record.
 fn live_rows() -> Vec<Vec<u32>> {
     let Some(root) = live_root() else { return Vec::new() };
     let known = WAY.lock().ok().and_then(|w| *w);
@@ -132,12 +178,14 @@ fn live_rows() -> Vec<Vec<u32>> {
             *w = way;
         }
     }
-    rows
+    let list = way.or(known).filter(|w| *w == [LIST_FIELD, 0x10, HERE]).and_then(|_| read_safe::<usize>(root + LIST_FIELD));
+    let places = list.and_then(|l| read_safe::<usize>(l + PLACES_FIELD)).filter(|p| is_valid_ptr(*p)).and_then(numbers_at);
+    placed(rows, places)
 }
 
 /// The rows, and the way to them if Saved Outfits is one of them. `all`: look at the whole page if need be.
 fn page_rows(root: usize, known: Option<Way>, all: bool) -> (Vec<Vec<u32>>, Option<Way>) {
-    let has = |rows: &[Vec<u32>]| rows.iter().any(|r| r.contains(&ROW_SAVED));
+    let has = is_first_menu;
     if let Some(way) = known {
         // Other rows there: another menu of the page.
         let rows = rows_on(root, way);
@@ -206,19 +254,22 @@ fn ways(root: usize, field: usize, mut see: impl FnMut(Way, Vec<Vec<u32>>) -> bo
 
 /// What the page has, for the log, when Saved Outfits was not found or did not open. The next try searches anew.
 fn tell_page() {
-    if let Ok(mut w) = WAY.lock() {
-        *w = None;
-    }
     let Some(root) = live_root() else {
         tracing::info!("vi_body [trunk]: there is no page");
         return;
     };
+    let rows = live_rows();
+    let names: Vec<_> = rows.iter().map(|r| r.get(3).map_or("-".to_owned(), |x| format!("{x:x}"))).collect();
+    tracing::info!("vi_body [trunk]: {} places: {}", rows.len(), names.join(" "));
     tracing::info!("vi_body [trunk]: page {root:x}, list {:x?}", read_safe::<usize>(root + LIST_FIELD).and_then(read_safe::<[usize; 8]>));
     ways(root, LIST_FIELD, |way, rows| {
         let first: Vec<_> = rows.iter().take(6).map(|r| r.iter().take(14).map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" ")).collect();
         tracing::info!("vi_body [trunk]: {way:x?} has {} rows: {}", rows.len(), first.join(" | "));
         true
     });
+    if let Ok(mut w) = WAY.lock() {
+        *w = None;
+    }
 }
 
 /// A list: its kind, the array, how many are in it, for how many there is room.
@@ -296,14 +347,24 @@ pub(super) enum End {
     /// It is in the trunk now, or no longer. `None`: the page did not say which.
     Done(Option<bool>),
     Failed(&'static str),
+    /// It would have been one too many.
+    Full,
 }
+
+/// How many outfits the game lets into the trunk.
+pub(super) const ROOM: usize = 5;
 
 pub(super) struct Run {
     pub(super) slot: u32,
     look: Look,
-    /// The row it should be in, and the wardrobe's item for it if that is known.
-    row: usize,
-    item: Option<u32>,
+    /// All saved outfits in the page's order: they tell which row is whose.
+    wanted: Vec<Wanted>,
+    /// The row is this outfit's for certain. Else what the stand-in wears has to tell.
+    sure: bool,
+    /// The row had the trunk's picture before the button was pressed.
+    was_in: bool,
+    /// The page was asked for the button's text once more.
+    again: bool,
     step: Step,
     since: u64,
     /// The rows that were not it.
@@ -312,10 +373,19 @@ pub(super) struct Run {
 }
 
 impl Run {
-    /// `row`: how many saved outfits come before it.
-    pub(super) fn new(slot: u32, look: Look, row: usize, item: Option<u32>, now: u64) -> Self {
+    pub(super) fn new(slot: u32, look: Look, wanted: Vec<Wanted>, now: u64) -> Self {
         let end = End::Failed("");
-        Self { slot, look, row, item, step: Step::Find, since: now, tried: Vec::new(), end }
+        Self { slot, look, wanted, sure: false, was_in: false, again: false, step: Step::Find, since: now, tried: Vec::new(), end }
+    }
+
+    /// Its row, and whether nothing else can be meant: its item, or a name that no other row has.
+    fn find_row(&self, rows: &[Vec<u32>]) -> (usize, bool) {
+        let Some(i) = self.wanted.iter().position(|w| w.0 == self.slot) else { return (0, false) };
+        let (_, item, name) = self.wanted[i];
+        let row = rows_of(&self.wanted, rows)[i];
+        let only = |x: u32| x != 0 && rows.iter().filter(|r| r.contains(&x)).count() == 1;
+        let sure = row.is_some_and(|r| [item.unwrap_or(0), name].into_iter().any(|x| only(x) && rows[r].contains(&x)));
+        (row.or_else(|| place_of(&self.wanted, rows, i)).unwrap_or(0), sure)
     }
 
     fn go(&mut self, step: Step, now: u64) {
@@ -339,7 +409,7 @@ impl Run {
     pub(super) fn tick(&mut self, page: &impl Page, now: u64) -> Option<End> {
         let waited = now.saturating_sub(self.since);
         let rows = page.rows();
-        let saved = rows.iter().position(|r| r.contains(&ROW_SAVED));
+        let (first_menu, saved) = first_menu(&rows, &self.wanted);
         match self.step {
             Step::Find => match saved {
                 Some(row) => {
@@ -354,12 +424,20 @@ impl Run {
                 None => {}
             },
             Step::Open(_) => {
-                if saved.is_none() && !rows.is_empty() {
-                    let by_item = self.item.and_then(|i| rows.iter().position(|r| r.contains(&i)));
-                    if by_item.is_none() && self.row >= rows.len() {
-                        self.row = 0;
+                if !first_menu && !rows.is_empty() {
+                    if waited < SETTLE_MS {
+                        return None;
                     }
-                    self.look_at(by_item.unwrap_or(self.row), page, now);
+                    let (row, sure) = self.find_row(&rows);
+                    let inside: Vec<_> = (0..rows.len()).filter(|&r| has_icon(&rows[r], ICON_TRUNK)).collect();
+                    tracing::info!("vi_body [trunk]: {:08x} is row {row} of {}, sure: {sure}, in the trunk: {inside:?}", self.slot, rows.len());
+                    self.sure = sure;
+                    if sure && inside.len() >= ROOM && !inside.contains(&row) {
+                        // The game's button is dead then.
+                        self.leave(page, End::Full, now);
+                    } else {
+                        self.look_at(row, page, now);
+                    }
                 } else if waited > OPEN_MS {
                     page.not_found();
                     return Some(End::Failed("the wardrobe did not open its saved outfits"));
@@ -367,7 +445,8 @@ impl Run {
             }
             Step::Look(row) => {
                 // A moment for the page to take the row in, also when the stand-in wears the outfit already.
-                if waited > 250 && page.wears(&self.look) {
+                if waited > 250 && (self.sure || page.wears(&self.look)) {
+                    self.was_in = rows.get(row).is_some_and(|r| has_icon(r, ICON_TRUNK));
                     page.forget_button();
                     page.send(EV_ITEM_SELECTED, row, HK_TRUNK);
                     self.go(Step::Pressed(row), now);
@@ -379,18 +458,24 @@ impl Run {
                     }
                 }
             }
-            Step::Pressed(_) => {
+            Step::Pressed(row) => {
+                // The button's text, or the row's picture when that has changed.
+                let pictured = rows.get(row).filter(|r| !r.is_empty()).map(|r| has_icon(r, ICON_TRUNK)).filter(|is| *is != self.was_in);
                 let is_in = match page.button() {
                     TXT_TAKE_OUT => Some(true),
                     TXT_PUT_IN => Some(false),
-                    _ => None,
+                    _ => pictured,
                 };
                 if waited > ANSWER_MS || (waited > 300 && is_in.is_some()) {
                     self.leave(page, End::Done(is_in), now);
+                } else if waited > 450 && !self.again {
+                    // It says the text for a row that is looked at.
+                    self.again = true;
+                    page.send(EV_ITEM_FOCUSED, row, 0);
                 }
             }
             Step::Back => {
-                if saved.is_some() || waited > BACK_MS {
+                if first_menu || waited > BACK_MS {
                     return Some(self.end);
                 }
             }
@@ -412,6 +497,14 @@ fn has_icon(row: &[u32], icon: u64) -> bool {
 
 /// An outfit that is looked for in Saved Outfits: its slot, the wardrobe's item for it, and its name.
 pub(super) type Wanted = (u32, Option<u32>, u32);
+
+/// Where one is whose row is not in view: as far from another one as in the save.
+fn place_of(wanted: &[Wanted], rows: &[Vec<u32>], i: usize) -> Option<usize> {
+    // Only from one that was recognised: by its place alone it proves nothing.
+    let is = |j: usize, at: usize| [wanted[j].1.unwrap_or(0), wanted[j].2].into_iter().any(|x| x != 0 && rows[at].contains(&x));
+    let (j, at) = rows_of(wanted, rows).into_iter().enumerate().find_map(|(j, at)| Some((j, at.filter(|at| is(j, *at))?)))?;
+    (at + i).checked_sub(j)
+}
 
 /// The row of each: by its item, else by its name, else by its place among them.
 fn rows_of(wanted: &[Wanted], rows: &[Vec<u32>]) -> Vec<Option<usize>> {
@@ -474,8 +567,11 @@ impl Glance {
     fn read(&mut self, rows: &[Vec<u32>]) -> Vec<(u32, usize)> {
         let at = rows_of(&self.wanted, rows);
         let mut open = Vec::new();
-        for ((slot, ..), row) in self.wanted.iter().zip(&at) {
-            let Some(row) = *row else { continue };
+        for (i, ((slot, ..), row)) in self.wanted.iter().zip(&at).enumerate() {
+            let Some(row) = *row else {
+                open.extend(place_of(&self.wanted, rows, i).map(|row| (*slot, row)));
+                continue;
+            };
             let is_in = has_icon(&rows[row], ICON_TRUNK);
             if !is_in && ICONS_HEAT.iter().any(|i| has_icon(&rows[row], *i)) {
                 open.push((*slot, row));
@@ -492,7 +588,7 @@ impl Glance {
     pub(super) fn tick(&mut self, page: &impl Page, now: u64) -> Option<Option<Vec<(u32, bool)>>> {
         let waited = now.saturating_sub(self.since);
         let rows = page.rows();
-        let saved = rows.iter().position(|r| r.contains(&ROW_SAVED));
+        let (first_menu, saved) = first_menu(&rows, &self.wanted);
         match self.step.clone() {
             Glancing::Find => match saved {
                 Some(row) => {
@@ -507,7 +603,7 @@ impl Glance {
                 None => {}
             },
             Glancing::Open => {
-                if saved.is_none() && !rows.is_empty() {
+                if !first_menu && !rows.is_empty() {
                     if waited >= SETTLE_MS {
                         let open = self.read(&rows);
                         self.ask(open, page, now);
@@ -531,7 +627,7 @@ impl Glance {
                 }
             }
             Glancing::Back => {
-                if saved.is_some() || waited > BACK_MS {
+                if first_menu || waited > BACK_MS {
                     return Some(Some(std::mem::take(&mut self.known)));
                 }
             }
@@ -601,7 +697,12 @@ mod tests {
         Paper(RefCell::new(Fake { inside: false, outfits: outfits.to_vec(), trunk: vec![], at: 0, button: 0, log: vec![] }))
     }
 
-    fn run(page: &Paper, mut r: Run) -> (End, u64) {
+    /// `before` other outfits, then ours, none with a name or an item.
+    fn nameless(before: u32) -> Vec<Wanted> {
+        (0..before).map(|i| (100 + i, None, 0)).chain([(1, None, 0)]).collect()
+    }
+
+    fn run(page: &impl Page, mut r: Run) -> (End, u64) {
         for now in (0..60_000).step_by(16) {
             if let Some(end) = r.tick(page, now) {
                 return (end, now);
@@ -613,21 +714,76 @@ mod tests {
     #[test]
     fn an_outfit_goes_in_and_out_and_the_page_is_as_before() {
         let p = page(&[11, 12, 13]);
-        assert_eq!(run(&p, Run::new(1, look(12), 1, None, 0)).0, End::Done(Some(true)));
+        assert_eq!(run(&p, Run::new(1, look(12), nameless(1), 0)).0, End::Done(Some(true)));
         assert_eq!((p.0.borrow().trunk.clone(), p.0.borrow().inside), (vec![12], false));
-        assert_eq!(run(&p, Run::new(1, look(12), 1, None, 0)).0, End::Done(Some(false)));
+        assert_eq!(run(&p, Run::new(1, look(12), nameless(1), 0)).0, End::Done(Some(false)));
         assert!(p.0.borrow().trunk.is_empty());
     }
 
     #[test]
     fn the_right_row_is_found_by_its_item_or_by_what_the_stand_in_wears() {
         let p = page(&[11, 12, 13]);
-        assert_eq!(run(&p, Run::new(1, look(13), 0, Some(1013), 0)).0, End::Done(Some(true)));
+        assert_eq!(run(&p, Run::new(1, look(13), vec![(1, Some(1013), 0)], 0)).0, End::Done(Some(true)));
         assert!(!p.0.borrow().log.contains(&(EV_ITEM_FOCUSED, 0, 0)), "went there at once");
-        assert_eq!(run(&p, Run::new(1, look(11), 9, None, 0)).0, End::Done(Some(true)));
+        assert_eq!(run(&p, Run::new(1, look(11), nameless(9), 0)).0, End::Done(Some(true)));
         assert_eq!(p.0.borrow().trunk, [13, 11]);
-        let (end, _) = run(&p, Run::new(1, look(12), 0, None, 0));
+        let (end, _) = run(&p, Run::new(1, look(12), nameless(0), 0));
         assert_eq!((end, p.0.borrow().trunk.clone()), (End::Done(Some(true)), vec![13, 11, 12]));
+    }
+
+    /// The run of 14:31 UTC 12-29: a row above the outfits, no items, the stand-in's clothes never told, five in the trunk.
+    #[test]
+    fn it_goes_straight_to_the_row_and_says_when_the_trunk_is_full() {
+        let half = |i: u64| [i as u32, (i >> 32) as u32];
+        let row = |name: u32, icon: u64| [&[1, name, 0][..], &half(icon), &[0, 0]].concat();
+        let wanted: Vec<Wanted> = (1..=6).map(|n| (n, None, 50 + n)).collect();
+        let rows = |inside: u32| -> Vec<Vec<u32>> {
+            [row(40, 0)].into_iter().chain((1..=6).map(|n| row(50 + n, if n <= inside { ICON_TRUNK } else { 0 }))).collect()
+        };
+        let focused = |p: &Pictures| p.0.borrow().2.iter().filter(|e| e.0 == EV_ITEM_FOCUSED).map(|e| e.1).skip(1).collect::<Vec<_>>();
+        let pressed = |p: &Pictures| p.0.borrow().2.iter().filter(|e| e.2 == HK_TRUNK).map(|e| e.1).collect::<Vec<_>>();
+
+        let p = Pictures(RefCell::default(), rows(5));
+        let (end, now) = run(&p, Run::new(6, look(6), wanted.clone(), 0));
+        assert_eq!((end, pressed(&p), focused(&p)), (End::Full, vec![], vec![]));
+        assert!(now < 500 && !p.0.borrow().0, "{now}");
+        // One that is in may go out of a full trunk, and there is room for a fifth.
+        for (inside, slot) in [(5, 3), (4, 6)] {
+            let p = Pictures(RefCell::default(), rows(inside));
+            let (end, now) = run(&p, Run::new(slot, look(slot), wanted.clone(), 0));
+            assert!(matches!(end, End::Done(Some(_))), "{end:?}: the text comes when the row is looked at again");
+            assert_eq!((pressed(&p), focused(&p)), (vec![slot as usize], vec![slot as usize; 2]));
+            assert!(now < 1_500, "{now}");
+        }
+        // Two of one name: what the stand-in wears decides, so nothing is pressed blindly.
+        let twins = [(1, None, 51), (2, None, 51)].to_vec();
+        let p = Pictures(RefCell::default(), vec![row(40, 0), row(51, 0), row(51, 0)]);
+        assert!(matches!(run(&p, Run::new(2, look(2), twins, 0)).0, End::Failed(_)));
+        assert_eq!((pressed(&p), focused(&p)[0]), (vec![], 2));
+    }
+
+    /// 14:34 UTC 12-29: the page was scrolled down by one, so Saved Outfits had no row, and the trunk was not found.
+    #[test]
+    fn a_scrolled_page_is_read_by_its_places() {
+        let kit = |i: usize| vec![7, 7, 7, outfit_data::ROW_SLOTS[i].1, 0];
+        let rows = vec![kit(0), kit(1), kit(2), kit(3)];
+        let at = placed(rows.clone(), Some(vec![1, 2, 3, 4]));
+        assert_eq!((at.len(), at[0].is_empty(), at[1] == rows[0]), (5, true, true));
+        let wanted = [(1, None, 900), (2, None, 901)];
+        assert_eq!(first_menu(&at, &wanted), (true, Some(0)));
+        assert_eq!(first_menu(&rows, &wanted), (true, None), "the top row is another one: nothing is opened");
+        // The rows are used again in any order, and a list that makes no sense is not believed.
+        assert_eq!(placed(vec![vec![1], vec![2], vec![3]], Some(vec![2, 0, 1])), [[2], [3], [1]]);
+        for bad in [None, Some(vec![0]), Some(vec![0, 0, 0]), Some(vec![-1; 3])] {
+            assert_eq!(placed(vec![vec![1], vec![2], vec![3]], bad), [[1], [2], [3]]);
+        }
+        // Rows left over from the first menu do not make the saved outfits look like it.
+        let inside = [vec![vec![1, 900]], rows].concat();
+        assert_eq!(first_menu(&inside, &wanted), (false, None));
+        assert_eq!(place_of(&[(1, None, 900), (2, None, 0), (3, None, 902)], &[vec![5], vec![], vec![], vec![902]], 1), Some(2));
+        let array = [0u64, 3 | 3 << 32, 0, 0, 0, 4 | 5 << 32, 6];
+        let list = [0u64, array.as_ptr() as u64, 3 | 9 << 32];
+        assert_eq!(numbers_at(list.as_ptr() as usize), Some(vec![4, 5, 6]));
     }
 
     /// Saved Outfits with pictures on its rows, and a button that says for a row looked at what it would do.
@@ -685,7 +841,7 @@ mod tests {
     #[test]
     fn another_outfit_is_never_put_in() {
         let p = page(&[11, 12]);
-        let (end, now) = run(&p, Run::new(1, look(99), 0, None, 0));
+        let (end, now) = run(&p, Run::new(1, look(99), nameless(0), 0));
         assert_eq!(end, End::Failed("the wardrobe does not show this outfit"));
         assert!(now < 6_000 && p.0.borrow().trunk.is_empty() && !p.0.borrow().inside);
         assert!(p.0.borrow().log.iter().all(|e| e.2 != HK_TRUNK));
@@ -710,7 +866,7 @@ mod tests {
             }
         }
         for (rows, why) in [(vec![], "shows no saved"), (vec![vec![ROW_SAVED]], "did not open")] {
-            let mut r = Run::new(1, look(1), 0, None, 0);
+            let mut r = Run::new(1, look(1), nameless(0), 0);
             let end = (0..10_000).step_by(16).find_map(|now| r.tick(&Dead(rows.clone()), now));
             assert!(matches!(end, Some(End::Failed(w)) if w.contains(why)), "{end:?}");
         }

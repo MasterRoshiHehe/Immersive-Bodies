@@ -1303,11 +1303,9 @@ impl Menu {
         } else if what == "trunk" && self.away {
             return Some("The trunk can only be filled at a wardrobe.".to_owned());
         } else if what == "trunk" {
-            let rows: Vec<_> = data::outfit_rows(&self.saved).into_iter().filter(|s| s.look.is_some()).collect();
-            let row = rows.iter().position(|s| s.slot == slot)?;
+            let look = one.look?;
             self.try_on(None);
-            let item = SAVED_SLOTS.iter().find(|(s, _)| *s == slot).map(|(_, i)| *i);
-            self.trunk = Some(Run::new(slot, one.look?, row, item, now));
+            self.trunk = Some(Run::new(slot, look, self.page_outfits(), now));
         }
         None
     }
@@ -1457,14 +1455,19 @@ impl Menu {
         said
     }
 
+    /// The saved outfits as the game's page lists them: slot, the wardrobe's item, name.
+    fn page_outfits(&self) -> Vec<trunk::Wanted> {
+        let item = |slot: u32| SAVED_SLOTS.iter().find(|(s, _)| *s == slot).map(|(_, i)| *i);
+        let rows = data::outfit_rows(&self.saved).into_iter().filter(|s| s.look.is_some());
+        rows.map(|s| (s.slot, item(s.slot), s.label)).collect()
+    }
+
     /// Asks the game's page, once, which saved outfits are in the trunk. If that fails, the next time a page is opened again.
     fn look_into_trunk(&mut self, now: u64) {
         if self.glanced || self.away || self.is_busy() || self.is_at_page() || self.is_leaving() {
             return;
         }
-        let item = |slot: u32| SAVED_SLOTS.iter().find(|(s, _)| *s == slot).map(|(_, i)| *i);
-        let rows = data::outfit_rows(&self.saved).into_iter().filter(|s| s.look.is_some());
-        let wanted: Vec<_> = rows.map(|s| (s.slot, item(s.slot), s.label)).collect();
+        let wanted = self.page_outfits();
         if !wanted.is_empty() {
             (self.glanced, self.glance) = (true, Some(trunk::Glance::new(wanted, now)));
         }
@@ -1504,8 +1507,10 @@ impl Menu {
                 if is_in { format!("{title} is in the trunk.") } else { format!("{title} is no longer in the trunk.") }
             }
             End::Done(None) => {
-                format!("The trunk button was pressed for {title}. The game did not say whether it went in or out.")
+                self.glanced = false; // the list may be old now
+                format!("The game did not say whether {title} went in or out. Open In the Trunk to see.")
             }
+            End::Full => format!("The trunk is full, it holds {} outfits. Take one out first: Outfits, In the Trunk.", trunk::ROOM),
             End::Failed(why) => format!("Nothing changed in the trunk: {why}."),
         })
     }
@@ -2125,7 +2130,11 @@ impl Menu {
             if row == Row::Trunk && self.away {
                 continue; // only the wardrobe's page knows
             }
-            out.push(Line::new(row, 0, heading, name, if n == 0 { String::new() } else { n.to_string() }, 'p', ""));
+            out.push(Line::new(row, 0, heading, name, match (row, n) {
+                (_, 0) => String::new(),
+                (Row::Trunk, n) => format!("{n} of {}", trunk::ROOM),
+                _ => n.to_string(),
+            }, 'p', ""));
         }
     }
 
@@ -2534,7 +2543,7 @@ mod tests {
         assert_eq!(line(m, "oe251a9c6"), "r\toe251a9c6\t0\tIn the Trunk\tOutfit 1\t2 pieces, in the trunk\tf\tt");
         assert_eq!(m.rows().len(), 1);
         do_it(m, "tab\t0");
-        assert!(line(m, "ptrunk").contains("\tIn the Trunk\t1\t"));
+        assert!(line(m, "ptrunk").contains("\tIn the Trunk\t1 of 5\t"));
         (m.away, m.glanced) = (true, false);
         assert!(line(m, "ptrunk").is_empty());
         do_it(m, "page\tpsaved");
