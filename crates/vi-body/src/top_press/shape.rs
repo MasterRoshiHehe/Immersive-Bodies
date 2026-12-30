@@ -1342,6 +1342,15 @@ impl Field {
         most * held.swells * above(at).max(beside).max(inner(at, faces) * PUSH_BETWEEN)
     }
 
+    /// How far a place of the mesh as made goes to the middle of her from the side of a breast, for a top that presses them
+    /// together from the sides: as shown [`SIDES_IN`], nothing in the middle and nothing on her arms.
+    pub fn from_the_side(&self, at: V, side: usize) -> f32 {
+        let aside = at[0].abs();
+        let here = ease((aside - SIDES_FROM[0]) / SIDES_FROM[1]) * (1.0 - ease((aside - 0.16) / 0.04))
+            * ease((at[2] - 0.17) / 0.05) * (1.0 - ease((at[2] - 0.32) / 0.06)) * ease(-at[1] / 0.05);
+        -at[0].signum() * SIDES_IN * self.squeezes[side] * here / self.size.max(1.0)
+    }
+
     /// How much of the way to the other breast this one is pressed.
     pub fn meets(&self, held: Held) -> f32 {
         self.meets[held.side]
@@ -1424,6 +1433,9 @@ const PUSH_IN: f32 = 0.016;
 /// is to press them more together from the sides), from this tight on and over so much more all the way.
 const SQUEEZE_IN: f32 = 0.012;
 const SQUEEZE_TIGHT: (f32, f32) = (0.25, 1.0);
+/// And her skin goes in so far from the outside (user 2026-12-30: 5 cm more), ever more from so far off the middle on.
+const SIDES_IN: f32 = 0.050;
+const SIDES_FROM: [f32; 2] = [0.030, 0.080];
 /// A small top of any kind brings them so far to her body: one that covers this share of the front, over so much more all the way.
 const BRINGS_BACK: f32 = 0.058;
 const BRINGS_FROM: (f32, f32) = (0.02, 0.10);

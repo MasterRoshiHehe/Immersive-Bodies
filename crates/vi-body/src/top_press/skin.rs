@@ -806,7 +806,9 @@ impl Level {
         ways.into_iter().enumerate().map(|(i, way)| {
             // Her mesh is coarse up there: next to skin that stays a place goes no further than a share of the way to it, or
             // there would be a step.
-            let way = way.map(|v| v * (1.0 + (dot(way, way).sqrt() / (self.stays[i] * STEEP + STEP)).powi(4)).powf(-0.25));
+            let mut way = way.map(|v| v * (1.0 + (dot(way, way).sqrt() / (self.stays[i] * STEEP + STEP)).powi(4)).powf(-0.25));
+            // This is smooth by itself, and may go further than that.
+            way[0] += field.from_the_side(self.places[i].0, self.held[i].side) * hold[i];
             // Neither goes into the other one.
             let Some(a) = bends.asides.get(i) else { return way };
             let side = self.places[i].0[0].signum();
