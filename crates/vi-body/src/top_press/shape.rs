@@ -684,12 +684,14 @@ pub fn opens_below(cells: &[Cell; N], points: &[MadePoint; N]) -> f32 {
 
 /// How much a top this tight pushes a breast up, 0 to 1: only one that covers all of it, front and underside. And how much it brings
 /// it to her body: any that covers some of its front.
-fn pushes(cells: &[Cell; N], points: &[MadePoint; N], tight: f32) -> [f32; 3] {
+fn pushes(cells: &[Cell; N], points: &[MadePoint; N], tight: f32) -> [f32; 4] {
     let (over, all) = points.iter().zip(cells).filter(|((p, ..), _)| p[1] < -0.06 && (0.02..0.14).contains(&p[0].abs()) && (PUSHED.0..PUSHED.1).contains(&p[2]))
         .fold((0.0, 0.0), |(sum, all), (p, c)| (sum + if c.height.is_some() { p.2 * c.wide } else { 0.0 }, all + p.2));
     #[cfg(test)]
     if std::env::var("COVERS").is_ok() { let any = points.iter().zip(cells).filter(|((p, ..), _)| p[1] < -0.06 && (0.02..0.14).contains(&p[0].abs()) && (PUSHED.0..PUSHED.1).contains(&p[2])).map(|(p, c)| if c.height.is_some() { p.2 } else { 0.0 }).sum::<f32>(); println!("LIVE covers {:.2} any {:.2} tight {tight:.2}", over / all, any / all) }
-    [PUSH_COVERS, BRINGS_FROM, FLAT_FROM].map(|(from, over_so_much)| ease((over / f32::max(all, 1e-9) - from) / over_so_much) * ((tight - PUSH_TIGHT.0) / PUSH_TIGHT.1).clamp(0.0, 1.0))
+    let [push, brings, flat] = [PUSH_COVERS, BRINGS_FROM, FLAT_FROM].map(|(from, over_so_much)| ease((over / f32::max(all, 1e-9) - from) / over_so_much) * ((tight - PUSH_TIGHT.0) / PUSH_TIGHT.1).clamp(0.0, 1.0));
+    let covers = ease((over / f32::max(all, 1e-9) - BRINGS_FROM.0) / BRINGS_FROM.1);
+    [push, brings, flat, covers * (1.0 - push) * ((tight - SQUEEZE_TIGHT.0) / SQUEEZE_TIGHT.1).clamp(0.0, 1.0)]
 }
 
 /// Two garments over one place: the closer cloth counts, and a bare place has the nearer edge.
@@ -1042,6 +1044,9 @@ pub struct Field {
     /// How much it pushes them up, 0..1: a small top that covers all of a breast presses it to the body, in from the side, and what
     /// finds no room there stands high and round above.
     pushes: [f32; 2],
+    /// How much it presses them together from the sides, 0..1: a small top that covers some of the front but not all, as a
+    /// bikini. One that covers all does that by pushing.
+    squeezes: [f32; 2],
     /// How much it brings them to her body, 0..1: every small top does.
     brings: [f32; 2],
     /// By how much of her front is under it: a few triangles of cloth press her flat hardly at all.
@@ -1056,7 +1061,7 @@ impl Field {
         let size = size.clamp(0.5, 4.0);
         let tight = tight.clamp(0.0, MOST_TIGHT);
         let [left, right] = [(&cells[0], &LEFT), (&cells[1], &RIGHT)].map(|(c, p)| { pushes(c, p, tight) });
-        let mut out = Field { way: [[0.0; N]; 2], high: [(OVER_EDGE * tight).min(ROLL_MOST); 2], goes_in: [1.0; 2], closed: [0.0; 2], less: [0.0; 2], spread: [0.0; 2], meets: [0.0; 2], between: [0.0; 2], settles: [0.0; 2], rises: [1.0; 2], tight, size, alone: false, carries: 0.0, pushes: [left[0], right[0]], brings: [left[1], right[1]], flat: [left[2], right[2]], fills: [0.0; 2], opens: (opens_below(&cells[0], &LEFT) + opens_below(&cells[1], &RIGHT)) / 2.0 };
+        let mut out = Field { way: [[0.0; N]; 2], high: [(OVER_EDGE * tight).min(ROLL_MOST); 2], goes_in: [1.0; 2], closed: [0.0; 2], less: [0.0; 2], spread: [0.0; 2], meets: [0.0; 2], between: [0.0; 2], settles: [0.0; 2], rises: [1.0; 2], tight, size, alone: false, carries: 0.0, pushes: [left[0], right[0]], squeezes: [left[3], right[3]], brings: [left[1], right[1]], flat: [left[2], right[2]], fills: [0.0; 2], opens: (opens_below(&cells[0], &LEFT) + opens_below(&cells[1], &RIGHT)) / 2.0 };
         for (side, points) in [&LEFT, &RIGHT].into_iter().enumerate() {
             let cells = &cells[side];
             let deep = deep(tight, size);
@@ -1163,7 +1168,7 @@ impl Field {
             aside_gone[side] *= EVENED;
             // First they are pressed together, as far as what is pressed away fills the room between them.
             let share = if middle[side] > 1e-9 { (gone[side] * MEETS_TAKES / middle[side]).min(1.0) } else { 1.0 };
-            self.meets[side] = ((self.tight / MEETS_TIGHT).min(1.0) * share).max(self.carries) * (1.0 - OPEN_APART * self.opens);
+            self.meets[side] = (((self.tight / MEETS_TIGHT).min(1.0) * share).max(self.carries) * (1.0 - OPEN_APART * self.opens)).max(self.squeezes[side]);
             gone[side] = (gone[side] - middle[side].max(0.0) * self.meets[side]).max(0.0);
             let rolls = |f: &Field, high: f32, above: bool| -> f32 {
                 open[side].iter().map(|(s, room)| {
@@ -1381,10 +1386,11 @@ impl Field {
             let w = mul(sum, size / held.max(all * 0.2));
             let push = if self.alone { 0.0 } else { self.pushes[side] * big };
             let bring = if self.alone { 0.0 } else { self.brings[side] * big };
-            let aside = (OPEN_ASIDE * open - PUSH_IN * push) * points[0].0[0].signum();
+            let squeeze = if self.alone { 0.0 } else { self.squeezes[side] * big };
+            let aside = (OPEN_ASIDE * open * (1.0 - squeeze) - PUSH_IN * push - SQUEEZE_IN * squeeze) * points[0].0[0].signum();
             let w = mul(w, (MOST_BONE / len(w).max(1e-9)).min(1.0));
             // Pushed to the middle they are not let out to the sides by what presses there.
-            let w = add([w[0] * (1.0 - push), w[1], w[2]], [aside, BRINGS_BACK * bring, (LIFTS * self.carries * big).max(OPEN_LIFTS * open).max(PUSH_LIFTS * push)]);
+            let w = add([w[0] * (1.0 - push.max(squeeze)), w[1], w[2]], [aside, BRINGS_BACK * bring, (LIFTS * self.carries * big).max(OPEN_LIFTS * open).max(PUSH_LIFTS * push)]);
             way[side] = [dot(turn[0], w), dot(turn[1], w), dot(turn[2], w)];
         }
         Press { way }
@@ -1414,6 +1420,10 @@ const PUSH_TIGHT: (f32, f32) = (0.90, 0.85);
 /// out above, there, and so much of it between them.
 const PUSH_LIFTS: f32 = 0.055;
 const PUSH_IN: f32 = 0.016;
+/// A small top that leaves part of the front bare moves each breast so far to the middle (user 2026-12-30: a bikini set small
+/// is to press them more together from the sides), from this tight on and over so much more all the way.
+const SQUEEZE_IN: f32 = 0.012;
+const SQUEEZE_TIGHT: (f32, f32) = (0.25, 1.0);
 /// A small top of any kind brings them so far to her body: one that covers this share of the front, over so much more all the way.
 const BRINGS_BACK: f32 = 0.058;
 const BRINGS_FROM: (f32, f32) = (0.02, 0.10);

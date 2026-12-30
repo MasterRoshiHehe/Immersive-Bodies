@@ -161,17 +161,31 @@ fn slid(ped: usize) -> Regions {
 
 /// Script thread, every scan: these regions are drawn although her clothes leave them out. None gives the game's own back.
 /// Returns how many regions that is, when it changed.
+/// What a towel she wears leaves out, when it is worn smaller than made: its hem goes up, and she is there below it.
+fn under_hem(ped: usize) -> Regions {
+    let mut out = Regions::default();
+    let worn = crate::wardrobe_naked::worn_pieces(ped);
+    for p in worn.iter().filter(|p| p.item != 0 && p.slot == crate::wardrobe_naked::TOWEL_SLOT && crate::breast_support::size_of(p.item) < 1.0) {
+        let more = crate::open_chest::hides(p.item);
+        (0..4).for_each(|i| out[i] |= more[i]);
+    }
+    out
+}
+
 pub fn show(ped: usize, bare: &Regions) -> Option<u32> {
     let mut all = OURS.lock().unwrap_or_else(|e| e.into_inner());
     let at = all.iter().position(|o| o.0 == ped);
     let slid = slid(ped);
-    if at.is_none() && *bare == Regions::default() && slid == Regions::default() {
+    let hem = under_hem(ped);
+    // Her legs and seat, where clothes that have moved since no longer are.
+    let below: Regions = std::array::from_fn(|i| slid[i] | hem[i]);
+    if at.is_none() && *bare == Regions::default() && below == Regions::default() {
         return None;
     }
     let upper: Regions = std::array::from_fn(|i| bare[i] | slid[i]);
     let mut lists: Vec<(usize, Regions)> = left_out(ped, SLOT_BODYUPPERS).unwrap_or_default().into_iter().map(|a| (a, upper)).collect();
-    if slid != Regions::default() || at.is_some() {
-        lists.extend(left_out(ped, SLOT_BODYLOWERS).unwrap_or_default().into_iter().map(|a| (a, slid)));
+    if below != Regions::default() || at.is_some() {
+        lists.extend(left_out(ped, SLOT_BODYLOWERS).unwrap_or_default().into_iter().map(|a| (a, below)));
     }
     let before = at.map(|i| all.swap_remove(i).1).unwrap_or_default();
     let (mut now, mut changed) = (Vec::new(), None);

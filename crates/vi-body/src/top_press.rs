@@ -850,6 +850,20 @@ mod tests {
         assert_eq!(Field::solve(&c, 0.0, 1.8).press(1.8), Press::default());
     }
 
+    #[test]
+    fn a_small_bikini_presses_them_together_from_the_sides() {
+        let mut all = shell(0.003, f32::MAX);
+        all.faces.retain(|f| f.iter().all(|&i| SKIN[i as usize].0[2] > 0.232 && (0.04..0.09).contains(&SKIN[i as usize].0[0].abs())));
+        let cloth = shape::look(&all).1.expect("cloth");
+        // How far each goes out to its side, along the chest.
+        let out = |tight: f32| {
+            let way = Field::solve(&cloth.cells, tight, 1.8).press(1.8).way;
+            [(0, &data::TO_PARENT_L, &data::LEFT), (1, &data::TO_PARENT_R, &data::RIGHT)].map(|(s, t, p)| (0..3).map(|r| way[s][r] * t[r][0]).sum::<f32>() * p[0].0[0].signum())
+        };
+        let (made, small) = (out(0.0), out(2.5));
+        assert!((0..2).all(|s| made[s].abs() < 1e-6 && small[s] < -0.004), "{made:?} {small:?}");
+    }
+
     /// A top that ends on the breasts and leaves them bare below holds them higher and further out; one that covers them, one
     /// that leaves the front bare, and a hanging one do not.
     #[test]
