@@ -1431,10 +1431,10 @@ const PUSH_LIFTS: f32 = 0.055;
 const PUSH_IN: f32 = 0.016;
 /// A small top that leaves part of the front bare moves each breast so far to the middle (user 2026-12-30: a bikini set small
 /// is to press them more together from the sides), from this tight on and over so much more all the way.
-const SQUEEZE_IN: f32 = 0.012;
+const SQUEEZE_IN: f32 = 0.032;
 const SQUEEZE_TIGHT: (f32, f32) = (0.25, 1.0);
-/// And her skin goes in so far from the outside (user 2026-12-30: 5 cm more), ever more from so far off the middle on.
-const SIDES_IN: f32 = 0.050;
+/// And her skin goes in so far from the outside (user 2026-12-30: 5 cm more, then still more), ever more from so far off the middle on.
+const SIDES_IN: f32 = 0.065;
 const SIDES_FROM: [f32; 2] = [0.030, 0.080];
 /// A small top of any kind brings them so far to her body: one that covers this share of the front, over so much more all the way.
 const BRINGS_BACK: f32 = 0.058;
