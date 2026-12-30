@@ -40,7 +40,7 @@ Everything VICBBE does itself is described in [its own page](docs/VICBBE-README.
 | For soft breasts and tops that press in: [Python](https://www.python.org/downloads/) with numpy, and [vicerpf](https://github.com/0x000NULL/vicerpf) | tried with Python 3.10 and vicerpf **0.12.0** |
 
 Optional: [Open RaceMenu Port](https://github.com/MasterRoshiHehe/Open-RaceMenu-Port) **0.23.0** (character editor and outfit menu),
-[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.28** (keeps clothes out of her body), Leonida Outfitters.
+[Immersive Clothing](https://github.com/MasterRoshiHehe/Immersive-Clothing) **0.3.33** (keeps clothes out of her body), Leonida Outfitters.
 
 **Not together with** BBC Mods, the original `vi_body.dll` or Modmee Character Editor. They change the same body.
 
@@ -81,7 +81,7 @@ Don't share the files this makes: they contain game data. Without them everythin
 - Use the newest Immersive Clothing with it. The two work out together where cloth and skin meet; with an older one, skin shows through moving tops.
 - Without [Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training) the game's highest strength level is the full muscular preset. More Jacked's levels 5 to 10 are no longer read.
 - Builds 82 to 90 (open jackets, the new meaning of **Bounce Inside Top**, underwear in the tattoo shop, towels, the trunk) run in the game without errors, but not everything in them is confirmed in play.
-- Build 98 (Lucia keeps her body while Jason is played) and parts of builds 91 to 97 (bikinis, bath towel) are not confirmed in play yet.
+- Build 99 (bikinis), build 98 (Lucia keeps her body while Jason is played) and parts of builds 91 to 97 (bikinis, bath towel) are not confirmed in play yet.
 - From build 90 on, use Open RaceMenu Port 0.23.0 or newer. With an older one the list of clothes stays empty.
 - Don't quit or load a save while she is in the tattoo shop: her clothes might not come back.
 - Back up `workout_progress.json` before you go to build 75 or newer: older builds can't read it afterwards.
