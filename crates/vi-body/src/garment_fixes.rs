@@ -333,17 +333,19 @@ pub struct FixPed<'a> {
 pub fn update_worn(peds: &[FixPed<'_>]) -> bool {
     let (per_ped, slot) = with_rt(|rt| {
         let mut per_ped = Vec::new();
-        let mut slot: Option<CharacterSlot> = None;
         let mut hits: Vec<PieceFix> = Vec::new();
+        // The limits belong to one character: the player where their pieces have fixes, else whoever's do.
+        let slot: Option<CharacterSlot> = peds
+            .iter()
+            .filter(|p| !rt.fixes.matching(p.worn).keys.is_empty())
+            .max_by_key(|p| p.is_player)
+            .map(|p| p.slot);
         for p in peds {
             let a = rt.fixes.matching(p.worn);
-            if p.is_player || slot.is_none() {
-                slot = Some(p.slot);
-            }
             if a.push_m.iter().any(|v| v.abs() > 1e-6) {
                 per_ped.push((p.ped, a.push_m));
             }
-            for k in &a.keys {
+            for k in a.keys.iter().filter(|_| Some(p.slot) == slot) {
                 if let Some(f) = rt.fixes.items.values().find(|f| &f.key == k) {
                     if !hits.iter().any(|h| h.key == f.key) {
                         hits.push(f.clone());
@@ -364,7 +366,7 @@ pub fn update_worn(peds: &[FixPed<'_>]) -> bool {
     per_ped || changed_limits
 }
 
-/// Extra garment push for a ped (zero for anyone but the player and the stand-in).
+/// Extra garment push for a ped (zero for anyone but the player, the stand-in and the companion).
 pub fn push_for_ped(ped: usize) -> [f32; 6] {
     with_rt(|rt| rt.per_ped.iter().find(|(p, _)| *p == ped).map(|(_, v)| *v).unwrap_or([0.0; 6]))
 }

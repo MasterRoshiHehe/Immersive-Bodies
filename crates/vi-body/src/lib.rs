@@ -624,6 +624,15 @@ fn should_allow_body_slot_persist(
     }
 }
 
+/// The Lucia to treat as the played one while somebody else is played: the nearest, as the game may keep copies of her.
+fn companion_of(player_slot: Option<CharacterSlot>, player: rva::Vec3, lucias: impl Iterator<Item = (usize, rva::Vec3)>) -> Option<usize> {
+    if player_slot.is_none() || player_slot == Some(CharacterSlot::Lucia) {
+        return None;
+    }
+    let far = |p: rva::Vec3| (p.x - player.x).powi(2) + (p.y - player.y).powi(2) + (p.z - player.z).powi(2);
+    lucias.min_by(|a, b| far(a.1).total_cmp(&far(b.1))).map(|(ped, _)| ped)
+}
+
 /// Logs a concise one-line summary of non-body worn pieces (`!is_body_slot`) on `ped` at key
 /// Wardrobe & save-reload boundaries so accessory persistence is provable from `vi-body.log`.
 fn log_player_non_body_pieces(stage: &'static str, ped: usize, slot: CharacterSlot) {
@@ -841,9 +850,10 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             model_key: u64,
             is_male: bool,
             story_slot: Option<CharacterSlot>,
+            pos: rva::Vec3,
         }
         let mut live_peds: Vec<LivePedRow> = Vec::with_capacity(64);
-        rva::for_each_live_human_ped(|ped, handle, _pos, model_key, gender, story_slot| {
+        rva::for_each_live_human_ped(|ped, handle, pos, model_key, gender, story_slot| {
             let is_male = story_slot.map_or(gender.is_male(), CharacterSlot::is_male);
             live_peds.push(LivePedRow {
                 ped,
@@ -851,6 +861,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 model_key,
                 is_male,
                 story_slot,
+                pos,
             });
         });
 
@@ -1014,6 +1025,11 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         body_details::refresh_eye_tracked_handlers(&eye_handlers);
         body_details::refresh_hair_tracked_comp_data(&hair_comp_data);
 
+        // Playing somebody else, Lucia beside him keeps everything her body has when she is played.
+        let companion = player.and_then(rva::entity_world_pos).and_then(|at| {
+            companion_of(player_slot, at, live_peds.iter().filter(|r| r.story_slot == Some(CharacterSlot::Lucia)).map(|r| (r.ped, r.pos)))
+        });
+
         // Per-piece fixes: what the player and the wardrobe stand-in wear now. Nobody else.
         {
             let mut worn_lists: Vec<(usize, CharacterSlot, bool, Vec<(u32, u32)>)> = Vec::new();
@@ -1024,9 +1040,10 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 let is_preview = morphs::is_shop_preview(
                     shop_menu_active, player_slot, player_model, row.story_slot, row.model_key,
                 );
-                if let (true, Some(slot)) = (is_player || is_preview, row.story_slot) {
+                let is_companion = companion == Some(row.ped);
+                if let (true, Some(slot)) = (is_player || is_preview || is_companion, row.story_slot) {
                     let pieces = wardrobe_naked::worn_pieces(row.ped);
-                    if !is_player && stand_in.is_none() {
+                    if is_preview && !is_player && stand_in.is_none() {
                         stand_in = Some((slot, report_pieces(&pieces, false)));
                     }
                     let worn = pieces.iter().map(|p| (p.item, p.variant)).collect();
@@ -1082,9 +1099,10 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 is_player || is_preview,
                 row.story_slot,
             );
-            // Body physics: only the adult woman you play, and her stand-in in the wardrobe.
+            // Body physics: only the adult woman you play, her stand-in in the wardrobe, and Lucia while you play Jason.
+            let is_companion = companion == Some(row.ped);
             let mut reshape = false;
-            if (is_player || is_preview) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
+            if (is_player || is_preview || is_companion) && !row.is_male && row.story_slot == Some(CharacterSlot::Lucia) {
                 let worn = wardrobe_naked::worn_pieces(row.ped);
                 let slots: Vec<u32> = worn.iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
                 breast_support::remember_body(desired.as_ref());
@@ -1183,7 +1201,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             );
 
             // Face shape: the character you play and the stand-in in the wardrobe, never people in the street.
-            if (is_player || is_preview) && row.story_slot.is_some() {
+            if (is_player || is_preview || is_companion) && row.story_slot.is_some() {
                 let shape = desired.as_ref().map(|p| p.face_shape.clone()).unwrap_or_default();
                 if is_player {
                     face_mesh::aim(Some((row.ped, &shape)));
@@ -1191,8 +1209,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 shaped_faces.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, shape)));
             }
 
-            // Extra clothing room from per-piece fixes: only the player and the wardrobe stand-in.
-            let extra = if is_player || is_preview { garment_fixes::push_for_ped(row.ped) } else { [0.0; 6] };
+            // Extra clothing room from per-piece fixes: only the player, the wardrobe stand-in and the companion.
+            let extra = if is_player || is_preview || is_companion { garment_fixes::push_for_ped(row.ped) } else { [0.0; 6] };
             if is_player {
                 if let Some(slot) = row.story_slot {
                     garment_fixes::remember_player(slot, desired.as_ref(), extra);
@@ -2218,6 +2236,15 @@ mod tests {
         assert!(should_allow_body_slot_persist(false, false, true, Some(CharacterSlot::Jason), CharacterSlot::Jason, true, true, true));
         assert!(!should_allow_body_slot_persist(false, false, false, Some(CharacterSlot::Jason), CharacterSlot::Jason, true, true, true));
         assert!(should_allow_body_slot_persist(false, false, false, Some(CharacterSlot::Lucia), CharacterSlot::Jason, true, true, true));
+    }
+
+    #[test]
+    fn lucia_beside_jason_is_treated_as_herself() {
+        let at = |x| rva::Vec3 { x, y: 0.0, z: 0.0 };
+        let lucias = || [(1, at(400.0)), (2, at(3.0))].into_iter();
+        assert_eq!(companion_of(Some(CharacterSlot::Jason), at(0.0), lucias()), Some(2), "the near one, not a spare copy");
+        assert_eq!(companion_of(Some(CharacterSlot::Lucia), at(0.0), lucias()), None, "played: nothing changes");
+        assert_eq!(companion_of(None, at(0.0), lucias()), None, "nobody we know is played");
     }
 
     #[test]

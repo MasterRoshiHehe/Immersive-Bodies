@@ -447,7 +447,8 @@ unsafe extern "system" fn hook_apply_bodyshape(ped_cloth_comp: usize, apply_shap
     );
     // The top she wears can have breast sliders of its own. Without them she got her body's breasts here at every change
     // of her pieces, until something else wrote the shape again.
-    if (is_player || is_preview) && story_slot == Some(CharacterSlot::Lucia) {
+    let is_companion = !is_player && player.and_then(rva::identify_ped).is_some_and(|s| s != CharacterSlot::Lucia);
+    if (is_player || is_preview || is_companion) && story_slot == Some(CharacterSlot::Lucia) {
         crate::breast_support::shape_as_worn(ped, &mut preset);
     }
     let Some(preset) = preset else {
