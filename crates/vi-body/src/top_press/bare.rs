@@ -140,6 +140,11 @@ struct Ours {
 static OURS: Mutex<Vec<(usize, Vec<Ours>)>> = Mutex::new(Vec::new());
 const PEOPLE: usize = 8;
 
+/// Underwear bottoms, swimsuits and bodysuits, tights.
+const UNDIES: u32 = 0x768B_C00A;
+const SWIMSUITS: u32 = 0x1FA3_2872;
+const TIGHTS: u32 = 0x4E34_7DC1;
+
 /// What the bottom she wears leaves out, while ogc-cloth has a skirt slid down (`ogc_cloth_slid`): that skin is to be drawn.
 fn slid(ped: usize) -> Regions {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -159,8 +164,6 @@ fn slid(ped: usize) -> Regions {
     out
 }
 
-/// Script thread, every scan: these regions are drawn although her clothes leave them out. None gives the game's own back.
-/// Returns how many regions that is, when it changed.
 /// What a towel she wears leaves out, when it is worn smaller than made: its hem goes up, and she is there below it.
 fn under_hem(ped: usize) -> Regions {
     let mut out = Regions::default();
@@ -172,6 +175,8 @@ fn under_hem(ped: usize) -> Regions {
     out
 }
 
+/// Script thread, every scan: these regions are drawn although her clothes leave them out. None gives the game's own back.
+/// Returns how many regions that is, when it changed.
 pub fn show(ped: usize, bare: &Regions) -> Option<u32> {
     let mut all = OURS.lock().unwrap_or_else(|e| e.into_inner());
     let at = all.iter().position(|o| o.0 == ped);
@@ -185,7 +190,10 @@ pub fn show(ped: usize, bare: &Regions) -> Option<u32> {
     let upper: Regions = std::array::from_fn(|i| bare[i] | slid[i]);
     let mut lists: Vec<(usize, Regions)> = left_out(ped, SLOT_BODYUPPERS).unwrap_or_default().into_iter().map(|a| (a, upper)).collect();
     if below != Regions::default() || at.is_some() {
-        lists.extend(left_out(ped, SLOT_BODYLOWERS).unwrap_or_default().into_iter().map(|a| (a, below)));
+        // The skirt cuts away what lies below it: her skin, and also her underwear, swimwear or tights. Below a towel's hem only her skin is drawn.
+        for (slot, shown) in [(SLOT_BODYLOWERS, below), (UNDIES, slid), (SWIMSUITS, slid), (TIGHTS, slid)] {
+            lists.extend(left_out(ped, slot).unwrap_or_default().into_iter().map(|a| (a, shown)));
+        }
     }
     let before = at.map(|i| all.swap_remove(i).1).unwrap_or_default();
     let (mut now, mut changed) = (Vec::new(), None);
