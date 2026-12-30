@@ -341,6 +341,8 @@ fn owned_at(inventory: usize) -> Option<HashSet<u32>> {
 /// Clothes, shoes, jewelry, bags and masks. Never the body, hair, make-up or tattoos.
 pub(super) fn is_clothes(slot: u32) -> bool {
     FULL_NAKED_STRIP.contains(&slot) || is_mask_slot(slot) || more_slots().contains(&slot)
+        // Put on by Immersive Showers, not by the menu, so it is never learned.
+        || slot == crate::wardrobe_naked::TOWEL_SLOT
 }
 
 /// Slots that a piece the menu put on turned up in, beyond the known ones (user, 28 Dec 2026: towels preview, but do not
@@ -531,6 +533,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_slot_that_the_menus_piece_turns_up_in_counts_as_clothing() {
+        assert!(is_clothes(crate::wardrobe_naked::TOWEL_SLOT), "a towel she wears is listed under Wearing");
         const TOWEL_SLOT: u32 = 0x0000_7077;
         assert!(!is_clothes(TOWEL_SLOT));
         learn_slot(TOWEL_SLOT, 1);

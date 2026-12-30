@@ -105,7 +105,7 @@ fn is_non_protag_genitals_item(item: u32) -> bool {
 
 /// Bath towels (seen in the log of 29 Dec 2026: affeb862 is worn in this slot). Not among the clothes below: nothing
 /// under it is chosen underwear, and nothing is laid under it. But in a towel she is not in the shower.
-const TOWEL_SLOT: u32 = 0x93D8_D754;
+pub(crate) const TOWEL_SLOT: u32 = 0x93D8_D754;
 
 pub(crate) fn wears_towel(worn: &[WornPiece]) -> bool {
     worn.iter().any(|p| p.item != 0 && p.slot == TOWEL_SLOT)
