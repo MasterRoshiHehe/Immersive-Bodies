@@ -3,6 +3,14 @@
 All builds are on top of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxceless. Each build is one commit, newest first.
 All of it is vibecoded with Claude.
 
+- **98**: Lucia keeps her top fit, sag, physics and squeeze while Jason is played. Not tried in game.
+- **97**: Smaller bikini cups and more squeeze. Goes with Immersive Clothing 0.3.28.
+- **96**: Her legs and seat are drawn below the hem of a towel.
+- **95**: Legs below a short towel, and a small bikini presses her breasts in from the sides.
+- **94**: A towel she wears is listed under Wearing.
+- **93**: Her skin is drawn under a skirt that has slid down.
+- **92**: Top Size for the bath towel.
+- **91**: The trunk list and trunk button are read by place, so they also work when the list is scrolled.
 - **90**: Tells the wardrobe menu the model of each piece, so it can sort by model. Goes only with Open RaceMenu Port 0.23.0.
 - **89**: "In the Trunk" in the wardrobe menu, with the saved outfits that are in there now.
 - **88**: Square on a saved outfit puts it in the trunk. It never worked before.
