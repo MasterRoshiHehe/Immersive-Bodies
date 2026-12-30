@@ -113,6 +113,28 @@ fn open_item(def: usize) -> Vec<(u32, u32, u32)> {
         .collect()
 }
 
+/// All that an item leaves out in any way of wearing it, near and far, whatever part of her the lists are for.
+pub(crate) fn hides(item: u32) -> Regions {
+    let mut out = Regions::default();
+    let mut add = |at: usize| if let Some(r) = read_safe::<Regions>(at) { (0..4).for_each(|i| out[i] |= r[i]) };
+    let mut item = item;
+    for _ in 0..6 {
+        let Some(def) = hair_makeup::item_def_ptr(item) else { break };
+        let ways = read_safe::<i32>(def + WAYS).unwrap_or(0);
+        if let Some(list) = read_safe::<usize>(def + WAY_LIST).filter(|_| (1..=64).contains(&ways)) {
+            for way in (0..ways as usize).map(|i| list + i * WAY_SIZE) {
+                entries(way + NEAR, HIDES_SIZE).into_iter().for_each(|e| add(e + 4));
+                entries(way + FAR, FAR_SIZE).into_iter().flat_map(|e| entries(e + FAR_MAP, HIDES_SIZE)).for_each(|l| add(l + 4));
+            }
+        }
+        match read_safe::<u32>(def + PARENT) {
+            Some(parent) if parent != 0 && parent != item => item = parent,
+            _ => break,
+        }
+    }
+    out
+}
+
 /// For clothes that are about to be put on, or are worn.
 pub(crate) fn open_up(pieces: &[WornPiece]) {
     if !WANTED.load(Ordering::Acquire) {

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use super::bare_data::PLACES;
 use super::shape::{Lies, V, Worn};
-use crate::body_details::SLOT_BODYUPPERS;
+use crate::body_details::{SLOT_BODYLOWERS, SLOT_BODYUPPERS};
 use crate::cloth_marks::pointer;
 use crate::face_mesh::write_words;
 use crate::rva;
@@ -108,11 +108,11 @@ const MOST: u32 = 64;
 
 /// Where the regions are that are left out of her upper body: those left out from anywhere, and those of each level of
 /// detail. The game draws a region only if none of them names it.
-fn left_out(ped: usize) -> Option<Vec<usize>> {
+fn left_out(ped: usize, slot: u32) -> Option<Vec<usize>> {
     let look = pointer(pointer(ped + rva::ENT_DRAW_HANDLER_OFF)? + rva::DRAW_HANDLER_VAR_COMP_OFF)?;
     let count = |at: usize| read_safe::<u32>(look + at).filter(|n| (1..=MOST).contains(n));
     let (parts, info) = (count(PARTS)?.min(count(PART_COUNT)?) as usize, pointer(look + PART_INFO)?);
-    let part = (0..parts).find(|i| read_safe::<u32>(info + i * PART_INFO_SIZE + PART_SLOT) == Some(SLOT_BODYUPPERS))?;
+    let part = (0..parts).find(|i| read_safe::<u32>(info + i * PART_INFO_SIZE + PART_SLOT) == Some(slot))?;
     let part = pointer(look + PART_LISTS)? + part * PART_LIST_SIZE;
     // The list with the number that is kept at `number` for this part.
     let list = |number: usize, lists: usize, count: usize, size: usize| {
@@ -140,18 +140,42 @@ struct Ours {
 static OURS: Mutex<Vec<(usize, Vec<Ours>)>> = Mutex::new(Vec::new());
 const PEOPLE: usize = 8;
 
+/// What the bottom she wears leaves out, while ogc-cloth has a skirt slid down (`ogc_cloth_slid`): that skin is to be drawn.
+fn slid(ped: usize) -> Regions {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    type Ask = unsafe extern "system" fn() -> i32;
+    let mut out = Regions::default();
+    let down = unsafe {
+        let host = GetModuleHandleA(c"ogc-cloth.asi".as_ptr().cast());
+        !host.is_null() && GetProcAddress(host, c"ogc_cloth_slid".as_ptr().cast()).is_some_and(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Ask>(f)() != 0)
+    };
+    if down {
+        // Pants, shorts, skirts.
+        for p in crate::wardrobe_naked::worn_pieces(ped).iter().filter(|p| p.item != 0 && [0x1D4C_528A, 0x9173_11A8, 0xA0E3_AB7F].contains(&p.slot)) {
+            let more = crate::open_chest::hides(p.item);
+            (0..4).for_each(|i| out[i] |= more[i]);
+        }
+    }
+    out
+}
+
 /// Script thread, every scan: these regions are drawn although her clothes leave them out. None gives the game's own back.
 /// Returns how many regions that is, when it changed.
 pub fn show(ped: usize, bare: &Regions) -> Option<u32> {
     let mut all = OURS.lock().unwrap_or_else(|e| e.into_inner());
     let at = all.iter().position(|o| o.0 == ped);
-    if at.is_none() && *bare == Regions::default() {
+    let slid = slid(ped);
+    if at.is_none() && *bare == Regions::default() && slid == Regions::default() {
         return None;
     }
-    let lists = left_out(ped).unwrap_or_default();
+    let upper: Regions = std::array::from_fn(|i| bare[i] | slid[i]);
+    let mut lists: Vec<(usize, Regions)> = left_out(ped, SLOT_BODYUPPERS).unwrap_or_default().into_iter().map(|a| (a, upper)).collect();
+    if slid != Regions::default() || at.is_some() {
+        lists.extend(left_out(ped, SLOT_BODYLOWERS).unwrap_or_default().into_iter().map(|a| (a, slid)));
+    }
     let before = at.map(|i| all.swap_remove(i).1).unwrap_or_default();
     let (mut now, mut changed) = (Vec::new(), None);
-    for at in lists {
+    for (at, bare) in lists {
         let Some(is) = read_safe::<Regions>(at) else { continue };
         // Anything but what we left there is new from the game.
         let game = before.iter().find(|o| o.at == at && o.left == is).map_or(is, |o| o.game);
