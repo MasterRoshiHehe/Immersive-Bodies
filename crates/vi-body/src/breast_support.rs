@@ -41,8 +41,9 @@ const POLL_MS: u64 = 500;
 pub(crate) const FIRM_SLOTS: [u32; 3] = [0xA997_270C, 0x3459_6CE1, 0x1FA3_2872];
 /// The bra below nearly all of Lucia's outfits (no slot of its own in some looks).
 pub(crate) const GAME_BRA: u32 = 0x4940_0CA6;
-/// T-shirts, tank tops, sweatshirts, sweaters, and one-pieces (dresses, bodysuits, jumpsuits...).
-const CLOSED: [u32; 11] = [
+/// T-shirts, tank tops, sweatshirts, sweaters, one-pieces (dresses, bodysuits, jumpsuits...) and the bath towel's slot.
+const CLOSED: [u32; 12] = [
+    0x93D8_D754,
     0xB717_4333, 0x3F50_F104, 0x690F_FEE0, 0x1F46_FAEE, 0xE067_789F, 0xA292_6F9B, 0xAC82_AD6B, 0x8024_7D56, 0xA90A_E93C,
     0xBCFE_AD6C, 0xF2A8_5059,
 ];
