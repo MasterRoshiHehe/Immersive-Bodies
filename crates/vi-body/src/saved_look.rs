@@ -14,13 +14,13 @@
 //! `garment_refit.json` `keep_empty_slots: false` gives the game its way back.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use body_core::CharacterSlot;
 
 use crate::live_preview::{
-    SERVICE, clothes_in_request, locked, pieces_in_request, put_back, script_site, without_new_clothes,
+    SERVICE, clothes_in_request, locked, pieces_in_request, take_out, put_back, script_site, without_new_clothes,
     without_new_clothes_but,
 };
 use crate::{detour, layers, rva, state, underwear, wardrobe_naked, wardrobe_studio};
@@ -90,6 +90,13 @@ extern "win64" fn keep(owner: u32, slot: u32, id: u32) -> u32 {
         }
         count
     });
+    if played == Some(owner) && rva::is_valid_ptr(rva::base()) {
+        if let Some((_, items)) = items_of(rva::base(), id) {
+            let pieces: Vec<[u32; 2]> = items.iter().map(|&i| [i, 0]).collect();
+            let here = 0usize;
+            trace_footwear("saved outfit", slot as usize, 0, &pieces, &pieces, &raw const here);
+        }
+    }
     if kept {
         KEPT.set(Some(Instant::now()));
     }
@@ -224,6 +231,21 @@ extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const us
         answer = original(id, ped, a, b, e, f)
     });
     FILLING.set(false);
+    // Without footwear she stays without it: when the game's scripts apply to her what she already wears plus shoes or
+    // boots, as on the way into or out of the apartment, the footwear is taken out before she gets it (user, 30 and 31
+    // Dec 2026). Only Lucia, and only while played.
+    let player = rva::local_player_ped() == Some(ped);
+    if player && lead == Some(CharacterSlot::Lucia) && by_force_apply(base, |i| wardrobe_studio::read_safe::<usize>(entry as usize + i * 8)) {
+        let asked: Vec<u32> = pieces_in_request(base, id).unwrap_or_default().iter().map(|p| p[0]).collect();
+        let shoes = unwanted_footwear(&asked, crate::stay_bare::lucia_wears().as_deref(), crate::hair_makeup::item_def_slot_pub);
+        if !shoes.is_empty() {
+            let gone = take_out(base, id, &shoes);
+            tracing::info!("vi_body [footwear]: she wears none, {gone} of {shoes:08x?} kept off her");
+        }
+    }
+    if player {
+        trace_footwear("fill", ret.wrapping_sub(base), chosen, &before, &pieces_in_request(base, id).unwrap_or_default(), entry);
+    }
     let gone = layered_gone(&before, &pieces_in_request(base, id).unwrap_or_default());
     if !gone.is_empty() {
         let back = put_back(base, id, &gone);
@@ -241,6 +263,67 @@ extern "win64" fn fill(id: u32, ped: usize, a: usize, b: usize, entry: *const us
     }
     0x100 | u32::from(answer)
 }
+
+/// Boots came on her on the way out of the apartment and no line said from where (mark 30 Dec 2026, 15:51). Every
+/// request for the played character that holds footwear, or asks for it, is written with the game's chain of callers.
+fn trace_footwear(what: &str, from: usize, chosen: u32, before: &[[u32; 2]], after: &[[u32; 2]], stack: *const usize) {
+    let feet = |v: &[[u32; 2]]| v.iter().map(|p| p[0]).filter(|&i| is_footwear(i)).collect::<Vec<_>>();
+    let (had, has) = (feet(before), feet(after));
+    let asked = if chosen != 0 && is_footwear(chosen) { chosen } else { 0 };
+    if had.is_empty() && has.is_empty() && asked == 0 {
+        return;
+    }
+    // One line for each new combination, not one for each of the game's repeats.
+    let mut sig = from as u64 ^ (u64::from(asked) << 32);
+    for i in had.iter().chain(&has) {
+        sig = sig.wrapping_mul(0x0000_0100_0000_01B3) ^ u64::from(*i);
+    }
+    if TRACE_LAST.swap(sig, Ordering::Relaxed) == sig || TRACE_LOGS.fetch_add(1, Ordering::Relaxed) >= 400 {
+        return;
+    }
+    let base = rva::base();
+    let chain: Vec<String> = (0..96)
+        .filter_map(|i| wardrobe_studio::read_safe::<usize>(stack as usize + i * 8))
+        .map(|v| v.wrapping_sub(base))
+        .filter(|&v| (0x1000..0x0700_0000).contains(&v))
+        .take(12)
+        .map(|v| format!("{v:x}"))
+        .collect();
+    tracing::info!(
+        "vi_body [footwear]: {what} from {from:#x}: asked {asked:08x}, in the request before {had:08x?}, after {has:08x?}; chain {}",
+        chain.join(" ")
+    );
+}
+
+/// The return address inside the handler of MISC::_FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED, as the game's chain of
+/// callers showed it when the boots came on (mark 30 Dec 2026, 16:48).
+const FORCE_APPLY_RETURN: usize = 0x03E8_466F;
+
+fn by_force_apply(base: usize, stack: impl Fn(usize) -> Option<usize>) -> bool {
+    (0..96).filter_map(stack).any(|v| v.wrapping_sub(base) == FORCE_APPLY_RETURN)
+}
+
+/// The footwear in a request that she is not to get: she wears none, and the request has no garment she does not
+/// already wear, so it is her own look with footwear added. Another outfit comes with its footwear.
+fn unwanted_footwear(asked: &[u32], worn: Option<&[u32]>, slot: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+    let feet = |i: u32| matches!(slot(i), Some(0xD7C6_BADD | 0x777E_C6EF));
+    let Some(worn) = worn else { return Vec::new() };
+    if worn.iter().any(|&i| feet(i))
+        || asked.iter().any(|&i| {
+            !feet(i) && !worn.contains(&i) && slot(i).is_some_and(|s| wardrobe_naked::FULL_NAKED_STRIP.contains(&s))
+        })
+    {
+        return Vec::new();
+    }
+    asked.iter().copied().filter(|&i| feet(i)).collect()
+}
+
+fn is_footwear(item: u32) -> bool {
+    matches!(crate::hair_makeup::item_def_slot_pub(item), Some(0xD7C6_BADD | 0x777E_C6EF))
+}
+
+static TRACE_LAST: AtomicU64 = AtomicU64::new(0);
+static TRACE_LOGS: AtomicU32 = AtomicU32::new(0);
 
 static BACK_LOGS: AtomicU32 = AtomicU32::new(0);
 
@@ -454,6 +537,29 @@ pub(crate) fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footwear_is_kept_off_only_her_own_look_while_she_wears_none() {
+        const BOOTS: u32 = 1;
+        const SHIRT: u32 = 2;
+        const DRESS: u32 = 3;
+        const HAIR: u32 = 4;
+        let slot = |i| match i {
+            BOOTS => Some(0x777E_C6EF),
+            SHIRT | DRESS => Some(wardrobe_naked::FULL_NAKED_STRIP[0]),
+            _ => None,
+        };
+        let off = |asked: &[u32], worn| unwanted_footwear(asked, worn, slot);
+        assert_eq!(off(&[BOOTS, HAIR], Some(&[HAIR])), vec![BOOTS], "nude");
+        assert_eq!(off(&[BOOTS, SHIRT], Some(&[SHIRT])), vec![BOOTS], "dressed, no shoes");
+        assert!(off(&[BOOTS, DRESS], Some(&[SHIRT])).is_empty(), "another outfit keeps its boots");
+        assert!(off(&[BOOTS, SHIRT], Some(&[SHIRT, BOOTS])).is_empty(), "she has footwear on");
+        assert!(off(&[BOOTS], None).is_empty(), "not yet known what she wears");
+        let base = 0x1_4000_0000;
+        let chain = [0x3eb_39c7, 0x3e8_eb30, 0x3e8_466f];
+        assert!(by_force_apply(base, |i| chain.get(i).map(|v| base + v)));
+        assert!(!by_force_apply(base, |i| chain[..2].get(i).map(|v| base + v)));
+    }
 
     #[test]
     fn only_a_leads_saved_look_with_items_is_kept() {

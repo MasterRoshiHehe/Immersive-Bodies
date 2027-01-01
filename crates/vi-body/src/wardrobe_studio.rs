@@ -9066,3 +9066,25 @@ mod tests {
         }
     }
 }
+
+/// The tops on her, with the game's names for them, in `worn_tops.json` beside the other files: the small-top tool picks
+/// from these. Written when they change.
+pub(crate) fn publish_worn_tops(root: &std::path::Path, items: &[u32]) {
+    static LAST: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if items.is_empty() || *last == items {
+        return;
+    }
+    let names = outfit_data::Names::open();
+    let tops: Vec<serde_json::Value> = items
+        .iter()
+        .map(|&item| {
+            let name = names.as_ref().and_then(|n| n.name(item, &outfit_data::text));
+            serde_json::json!({ "item": format!("0x{item:08X}"), "name": name })
+        })
+        .collect();
+    let (to, tmp) = (root.join("worn_tops.json"), root.join("worn_tops.json.tmp"));
+    if std::fs::write(&tmp, serde_json::json!({ "tops": tops }).to_string()).and_then(|()| std::fs::rename(&tmp, &to)).is_ok() {
+        *last = items.to_vec();
+    }
+}

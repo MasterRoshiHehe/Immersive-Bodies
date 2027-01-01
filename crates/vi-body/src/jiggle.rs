@@ -14,7 +14,7 @@
 //! skin (points of her own mesh, skinned to the bones as the game does) is moved out of the capsules of her hands and
 //! takes on their speed, so a hand presses it in, carries it along and lets it swing back when it lets go.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -65,6 +65,8 @@ const DEEP_START: f32 = 0.03;
 /// Skin bones a set can follow (`hand_contact::SKIN_TAGS`).
 const MAX_SKIN: usize = 64;
 /// The capsule ids of one hand (the left one; shifted by `PIECES.len()` for the right).
+use crate::others::{ALL, FIRST_ID};
+
 const SIDE_MASK: u64 = (1 << PIECES.len()) - 1;
 /// The forearm of each side (piece 0).
 const FOREARMS: u64 = 1 | (1 << PIECES.len());
@@ -202,7 +204,7 @@ const FOLLOWERS: [(u32, usize, f32); 39] = [
 
 /// Breast, butt, breast softness and settling, butt height in mm, butt softness and settling, hand contact (1/0),
 /// forearm contact (1/0), hand push in mm, hand grip, hang, how much tops shape the breasts (`f32` bits). Read on the posing thread without a lock.
-static CONFIG: [AtomicU32; 25] = [const { AtomicU32::new(0) }; 25];
+static CONFIG: [AtomicU32; 26] = [const { AtomicU32::new(0) }; 26];
 /// Fast way out for the thousands of other skeletons posed each second.
 static SKELS: [AtomicUsize; MAX_SETS] = [const { AtomicUsize::new(0) }; MAX_SETS];
 /// Size of the breasts and of the butt under clothes (`skin_room`, `f32` bits), 1 for two layers over the chest, and
@@ -240,11 +242,11 @@ static TOUCHES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static DEEPEST: AtomicU32 = AtomicU32::new(0);
 /// Farthest push since the last touch line (1/100 mm), and what the counters held at that line.
 static WINDOW_DEEPEST: AtomicU32 = AtomicU32::new(0);
-static WINDOW: Mutex<Option<(f64, [u32; 2], [u32; CAPSULES])>> = Mutex::new(None);
+static WINDOW: Mutex<Option<(f64, [u32; 2], [u32; ALL])>> = Mutex::new(None);
 /// Seconds between touch lines in the log (only written when a hand touched).
 const TOUCH_LOG_S: f64 = 2.0;
 /// Poses each piece of a hand touched in, and hands let through because they started deep in the skin.
-static PIECE_TOUCHES: [AtomicU32; CAPSULES] = [const { AtomicU32::new(0) }; CAPSULES];
+static PIECE_TOUCHES: [AtomicU32; ALL] = [const { AtomicU32::new(0) }; ALL];
 static IGNORES: AtomicU32 = AtomicU32::new(0);
 const NO_CAPSULE: Capsule = Capsule { was: [Vec3::ZERO; 2], now: [Vec3::ZERO; 2], r: 0.0, id: 0 };
 
@@ -276,6 +278,7 @@ pub fn config() -> BodyPhysicsConfig {
         soft_tissue: v(22),
         cleavage_bounce: v(23),
         top_bounce: v(24),
+        live_wall: v(25) != 0.0,
         ..BodyPhysicsConfig::default()
     }
 }
@@ -309,6 +312,7 @@ pub fn set_config(cfg: BodyPhysicsConfig) {
         c.soft_tissue,
         c.cleavage_bounce,
         c.top_bounce,
+        flag(c.live_wall),
     ];
     for (cell, v) in CONFIG.iter().zip(all) {
         cell.store(v.to_bits(), Ordering::Relaxed);
@@ -890,7 +894,7 @@ fn swing_touching(
             }
             let hold = if is_fast { hold_step } else { hold_frame };
             let shown = s.x.sub(target).scale(amount).add(lift);
-            let Some((n, need, t)) = surface.touch(target, shown, cap.at(u), cap.r) else { continue };
+            let Some((n, need, t)) = surface.meets(target, shown, cap, cap.at(u)) else { continue };
             touched |= 1 << cap.id;
             let free = (start.dot(n) - s.x.sub(target).scale(amount).dot(n)).max(0.0);
             let push = need.min(free + *budget).min(forearm_room(cap.id, shown.sub(lift)));
@@ -1420,8 +1424,14 @@ impl Set {
         let both_butt = self.springs[2].is_some() && self.springs[3].is_some();
         let rear = if both_butt { cfg.butt_height_mm * 0.001 } else { 0.0 };
 
-        let mut caps = [NO_CAPSULE; CAPSULES];
-        let ncaps = unsafe { self.capsules(&pose, cfg, fresh, again, &mut caps) };
+        let mut caps = [NO_CAPSULE; ALL];
+        let mut hers = [NO_CAPSULE; CAPSULES];
+        let mut ncaps = unsafe { self.capsules(&pose, cfg, fresh, again, &mut hers) };
+        caps[..ncaps].copy_from_slice(&hers[..ncaps]);
+        // Other people's bodies, for the breasts only (their ids are from `others::FIRST_ID`).
+        if cfg.hand_contact {
+            ncaps += crate::others::capsules(skel, now_s, fresh, again, &mut caps[ncaps..]);
+        }
         let push_most = cfg.hand_push_mm * 0.001;
 
         // Where each spring bone belongs this pose, before anything swings.
@@ -1534,7 +1544,7 @@ impl Set {
             let (Some(p), Some(s)) = (p, &self.springs[i]) else { continue };
             let swing = s.x.sub(p.target).len() * bounce.max(cfg.butt).max(1.0) + push_most + 0.05;
             let (mid, reach) = s.shape.map_or((p.target, CLOSE), |(mid, reach)| (p.target.add(mid), reach + swing));
-            close[i] = caps[..ncaps].iter().any(|cap| {
+            close[i] = caps[..ncaps].iter().filter(|cap| i < 2 || (cap.id as usize) < FIRST_ID).any(|cap| {
                 let (c, r) = cap.bounds();
                 c.dist(mid) < r + reach
             });
@@ -1632,12 +1642,12 @@ impl Set {
                 s.shape = Some((sf.mid, sf.reach));
             }
             // Near hands only: the rest cannot reach the skin in this frame.
-            let mut near = [NO_CAPSULE; CAPSULES];
+            let mut near = [NO_CAPSULE; ALL];
             let (mut nnear, mut near_ids) = (0, 0u64);
             if let Some(sf) = surface {
                 let reach = s.x.sub(target).len() * amount.max(1.0) + push_most + sf.reach + 0.05;
                 let mid = target.add(lift).add(sf.mid);
-                for cap in &caps[..ncaps] {
+                for cap in caps[..ncaps].iter().filter(|cap| i < 2 || (cap.id as usize) < FIRST_ID) {
                     let (bc, br) = cap.bounds();
                     if bc.dist(mid) < br + reach {
                         near[nnear] = *cap;
@@ -1649,15 +1659,15 @@ impl Set {
             // A hand that is already deep in the skin when this pose starts did not press there (a cut, a snap of
             // the animation, a pose that puts her hand through her): the whole hand is let through until it is out.
             if !again {
-                for side in 0..2 {
-                    let hand = SIDE_MASK << (side * PIECES.len());
+                let hands = (0..2).map(|side| SIDE_MASK << (side * PIECES.len()));
+                for hand in hands.chain((FIRST_ID..ALL).map(|id| 1u64 << id)) {
                     let mine = || near[..nnear].iter().filter(|c| (1u64 << c.id) & hand != 0);
                     let Some(sf) = surface.filter(|_| near_ids & hand != 0) else {
                         s.ignored &= !hand;
                         continue;
                     };
                     let shown = s.x.sub(target).scale(amount).add(lift);
-                    let need = |cap: &Capsule, ends: [Vec3; 2]| sf.touch(target, shown, ends, cap.r).map_or(0.0, |t| t.1);
+                    let need = |cap: &Capsule, ends: [Vec3; 2]| sf.meets(target, shown, cap, ends).map_or(0.0, |t| t.1);
                     if s.ignored & hand != 0 {
                         if mine().all(|c| need(c, c.now) <= 0.0) {
                             s.ignored &= !hand;
@@ -1709,7 +1719,7 @@ impl Set {
                 let before = off;
                 if let Some(sf) = surface {
                     for cap in near {
-                        if let Some((n, need, _)) = sf.touch(target, off, cap.now, cap.r) {
+                        if let Some((n, need, _)) = sf.meets(target, off, cap, cap.now) {
                             off = off.add(n.scale(need.min(forearm_room(cap.id, off.sub(lift)))));
                             touched |= 1 << cap.id;
                         }
@@ -1866,7 +1876,34 @@ pub fn on_pose(skel: usize) {
         return;
     }
     let Some(i) = SKELS.iter().position(|s| s.load(Ordering::Acquire) == skel) else { return };
+    // A scene writes its own pose after this one: the body goes by that (`on_scene_pose`).
+    if in_a_scene(f64::from_bits(SCENE_POSED[i].load(Ordering::Relaxed)), now_s()) {
+        return;
+    }
     crate::arm_room::on_pose(skel, now_s(), config().arm_room);
+    swing_set(i, skel);
+}
+
+/// Called by Immersive OStim (`vi_body_after_pose`) once a scene's pose is finished, for everybody in the scene.
+pub fn on_scene_pose(skel: usize) {
+    if skel == 0 {
+        return;
+    }
+    crate::others::posed(skel, now_s());
+    let Some(i) = SKELS.iter().position(|s| s.load(Ordering::Acquire) == skel) else { return };
+    SCENE_POSED[i].store(now_s().to_bits(), Ordering::Relaxed);
+    swing_set(i, skel);
+}
+
+/// Whether a scene posed a skeleton just now: the calls stop when it ends.
+fn in_a_scene(last: f64, now: f64) -> bool {
+    last > 0.0 && now - last < SCENE_S
+}
+
+const SCENE_S: f64 = 0.25;
+static SCENE_POSED: [AtomicU64; MAX_SETS] = [const { AtomicU64::new(0) }; MAX_SETS];
+
+fn swing_set(i: usize, skel: usize) {
     let [breasts, butt] = [0, 1].map(|n| f32::from_bits(ROOMS[i][n].load(Ordering::Relaxed)));
     let layered = ROOMS[i][2].load(Ordering::Relaxed) != 0;
     let own = |n: usize| Some(f32::from_bits(ROOMS[i][n].load(Ordering::Relaxed))).filter(|v| v.is_finite());
@@ -1908,7 +1945,7 @@ pub fn refresh(skels: &[(usize, Room)]) {
 fn log_touches(now: f64) {
     let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     let touches = [0, 1].map(|i| TOUCHES[i].load(Ordering::Relaxed));
-    let pieces: [u32; CAPSULES] = std::array::from_fn(|i| PIECE_TOUCHES[i].load(Ordering::Relaxed));
+    let pieces: [u32; ALL] = std::array::from_fn(|i| PIECE_TOUCHES[i].load(Ordering::Relaxed));
     let Some((at, t0, p0)) = *w else {
         *w = Some((now, touches, pieces));
         return;
@@ -1930,11 +1967,11 @@ fn log_touches(now: f64) {
         return;
     }
     let mut by: Vec<(u32, usize)> =
-        (0..CAPSULES).map(|i| (pieces[i].saturating_sub(p0[i]), i)).filter(|c| c.0 > 0).collect();
+        (0..ALL).map(|i| (pieces[i].saturating_sub(p0[i]), i)).filter(|c| c.0 > 0).collect();
     by.sort_by(|a, b| b.0.cmp(&a.0));
     let by = by.iter().take(4).map(|&(n, i)| format!("{} {n}", capsule_name(i as u8))).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "vi_body [hand contact]: last {:.0} s: a hand touched a breast in {breast} poses and the butt in {butt}, farthest push {:.1} mm, by {by}",
+        "vi_body [hand contact]: last {:.0} s: a hand or somebody touched a breast in {breast} poses and the butt in {butt}, farthest push {:.1} mm, by {by}",
         now - at,
         deepest as f32 / 100.0
     );

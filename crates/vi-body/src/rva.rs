@@ -501,7 +501,7 @@ impl Vec3 {
     }
 }
 
-const SECTOR_SIZE: f32 = 32.0;
+pub(crate) const SECTOR_SIZE: f32 = 32.0;
 
 /// Unpacks RAGE 9's 16-byte sector world position (`x + sx*32, y + sy*32, z`, verified live in VISF).
 #[inline]

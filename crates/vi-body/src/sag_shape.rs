@@ -48,6 +48,8 @@ pub struct Hold {
     pub turn: f32,
     /// Share of the free bounce taken away, `0..1`; the spring is stiffer by as much.
     pub still: f32,
+    /// Sag less what the top holds, for the shape of her skin (`top_press::sag`).
+    pub hang: f32,
 }
 
 /// Sag and support as the files hold them (out of range values are brought into range).
@@ -61,6 +63,7 @@ pub fn hold(sag: f32, support: f32) -> Hold {
     let lift = LIFT_MAX * (1.0 - (1.0 - firm) * (1.0 - push));
     let height = ((lift - SHAPE_MAX * hang) / STEP).round() * STEP;
     Hold {
+        hang,
         height: if height.abs() < STEP * 0.5 { 0.0 } else { height },
         floor: FLOOR - EXTREME_FLOOR * past,
         turn: hang.min(1.0) + EXTREME_TURN * past - PUSH_UP_TURN * push,
@@ -84,11 +87,26 @@ pub fn lowered(own: f32, height: f32, floor: f32) -> f32 {
     own.min(soft)
 }
 
+static HANGS: Mutex<Vec<(usize, f32)>> = Mutex::new(Vec::new());
+
+/// The hang last set for a person.
+pub fn hang(ped: usize) -> f32 {
+    HANGS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| *p == ped).map_or(0.0, |h| h.1)
+}
+
 static HEIGHTS: Mutex<Vec<(usize, f32, f32)>> = Mutex::new(Vec::new());
 
 /// Remembers the Breast Height change for one person. `true` when it changed, so the body shape must be written again.
 pub fn set(ped: usize, hold: Hold) -> bool {
     let (height, floor) = (hold.height, hold.floor);
+    {
+        let mut hangs = HANGS.lock().unwrap_or_else(|e| e.into_inner());
+        hangs.retain(|(p, _)| *p != ped);
+        if hangs.len() >= KEEP {
+            hangs.remove(0);
+        }
+        hangs.push((ped, hold.hang));
+    }
     let mut all = HEIGHTS.lock().unwrap_or_else(|e| e.into_inner());
     match all.iter_mut().find(|(p, ..)| *p == ped) {
         Some((_, h, f)) if *h == height && *f == floor => false,
@@ -123,14 +141,14 @@ mod tests {
 
     #[test]
     fn old_values_keep_their_meaning() {
-        assert_eq!(hold(0.0, 0.0), Hold { height: 0.0, floor: FLOOR, turn: 0.0, still: 0.0 });
+        assert_eq!(hold(0.0, 0.0), Hold { height: 0.0, floor: FLOOR, turn: 0.0, still: 0.0, hang: 0.0 });
         let full = hold(1.0, 0.0);
         assert!(close(full.height, -1.25) && close(full.floor, FLOOR) && close(full.turn, 1.0) && full.still == 0.0);
         let half = hold(0.5, 0.0);
         assert!(close(half.height, -0.625) && close(half.turn, 0.5));
         assert!(close(hold(1.0, 0.8).height, -0.25), "a bra holds most of it");
         assert!(close(hold(1.0, 0.8).turn, 0.2));
-        assert_eq!(hold(1.0, 1.0), Hold { height: 0.0, floor: FLOOR, turn: 0.0, still: 0.0 });
+        assert_eq!(hold(1.0, 1.0), Hold { height: 0.0, floor: FLOOR, turn: 0.0, still: 0.0, hang: 0.0 });
         assert!(close(hold(0.305, 0.0).height, -0.375), "a small slider move does not rewrite the rig");
         assert_eq!(hold(f32::NAN, f32::NAN), hold(0.0, 0.0));
     }

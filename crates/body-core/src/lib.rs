@@ -201,7 +201,7 @@ impl StretchmarksStyle {
 pub enum TanlinesStyle {
     #[default]
     Off,
-    /// Female: triangle bikini (`0x0C03_6957` + `0x033A_DABF`).
+    /// Female: triangle bikini (`0xDB4A_87E6` + `0x033A_DABF`).
     /// Male: shirtless swim trunks (`0x48FE_D6AE` + `0x48C6_8B9C`).
     Bikini,
     /// Female: halter bikini (`0xE78D_A06C` + `0x033A_DABF`).
@@ -209,10 +209,10 @@ pub enum TanlinesStyle {
     HalterBikini,
     /// Tank top (`0x5E5B_87D3`) + shorts (`0xB450_62AE`).
     TankShorts,
-    /// Female: crop top + bikini bottom (`0x232E_8B0E` + `0x033A_DABF`).
+    /// Female: crop top + shorts (`0x232E_8B0E` + `0xEFBF_598B`).
     /// Male: short-sleeve t-shirt farmer's tan + long shorts (`0x844C_4D58` + `0x033A_DABF`).
     CropBikini,
-    /// Female: sunburn triangle bikini (`0x067A_92B8` + `0x0858_D3DA`).
+    /// Sunburn, both leads (`0x954D_3BDB` + `0x7505_45AC`).
     /// Male: shirtless beach sunburn (`0x2B48_96AC` + `0x383E_CC38`).
     SunburnBikini,
 }
@@ -233,8 +233,8 @@ impl TanlinesStyle {
             Self::Bikini => "Bikini",
             Self::HalterBikini => "Halter Bikini",
             Self::TankShorts => "Tank & Shorts",
-            Self::CropBikini => "Crop & Bikini",
-            Self::SunburnBikini => "Sunburn Bikini",
+            Self::CropBikini => "Crop & Shorts",
+            Self::SunburnBikini => "Sunburn",
         }
     }
 
@@ -412,11 +412,14 @@ pub enum HairColorChoice {
     Blue,
     Purple,
     NeonGreen,
+    /// The character's own undyed colour (the one the game gives the brows), whatever the head hair wears.
+    Natural,
 }
 
 impl HairColorChoice {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::MatchHead,
+        Self::Natural,
         Self::JetBlack,
         Self::NaturalBlack,
         Self::DarkBrown,
@@ -443,6 +446,7 @@ impl HairColorChoice {
     pub const fn label(self) -> &'static str {
         match self {
             Self::MatchHead => "Match Head Hair",
+            Self::Natural => "Natural Hair Colour",
             Self::JetBlack => "Jet Black",
             Self::NaturalBlack => "Natural Black",
             Self::DarkBrown => "Dark Brown",
@@ -469,7 +473,8 @@ impl HairColorChoice {
 
     pub const fn color_set_hash(self) -> u32 {
         match self {
-            Self::MatchHead => 0,
+            // Looked up per character where it is used.
+            Self::MatchHead | Self::Natural => 0,
             Self::JetBlack => 0x2F94_D443,
             Self::NaturalBlack => 0x3F54_FB32,
             Self::DarkBrown => 0xCBD4_7BDB,
@@ -518,6 +523,7 @@ impl HairColorChoice {
             Self::Blue => 19,
             Self::Purple => 20,
             Self::NeonGreen => 21,
+            Self::Natural => 22,
         }
     }
 
@@ -544,6 +550,7 @@ impl HairColorChoice {
             19 => Self::Blue,
             20 => Self::Purple,
             21 => Self::NeonGreen,
+            22 => Self::Natural,
             _ => Self::MatchHead,
         }
     }
@@ -3933,6 +3940,9 @@ pub struct BodyPhysicsConfig {
     pub forearm_contact: bool,
     /// Her elbows move out a little when an upper arm hangs in her own side; her hands stay. `false`: as the game has them.
     pub arm_room: bool,
+    /// Under a tight top her soft breasts go no farther than it is drawn now (with ogc-cloth).
+    #[serde(default = "BodyPhysicsConfig::on")]
+    pub live_wall: bool,
     /// Farthest a hand can push a breast, in millimetres (`0.0..=80.0`). Pressed further, the hand goes in.
     pub hand_push_mm: f32,
     /// How much a hand sliding over a breast takes it along (`0.0` = slides off, `1.0` = holds it).
@@ -3983,6 +3993,7 @@ impl Default for BodyPhysicsConfig {
             hand_contact: true,
             forearm_contact: true,
             arm_room: true,
+            live_wall: true,
             hand_push_mm: 45.0,
             hand_grip: 0.35,
             sag: 0.1,
@@ -4015,6 +4026,10 @@ impl BodyPhysicsConfig {
     const VERSION: u32 = 2;
     const SHOWN_BEFORE_2: f32 = 0.2;
 
+    fn on() -> bool {
+        true
+    }
+
     fn not_given() -> f32 {
         f32::NAN
     }
@@ -4041,6 +4056,7 @@ impl BodyPhysicsConfig {
             hand_contact: self.hand_contact,
             forearm_contact: self.forearm_contact,
             arm_room: self.arm_room,
+            live_wall: self.live_wall,
             hand_push_mm: fix(self.hand_push_mm, 0.0, 80.0, d.hand_push_mm),
             hand_grip: fix(self.hand_grip, 0.0, 1.0, d.hand_grip),
             sag: if self.schema_version < Self::VERSION && sag > 0.0 { sag * Self::SHOWN_BEFORE_2 } else { sag },

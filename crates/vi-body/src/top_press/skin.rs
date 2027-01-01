@@ -803,12 +803,17 @@ impl Level {
             std::array::from_fn(|c| (made[c] + meets[c] - bends.outs.get(i).map_or(0.0, |o| o[c] * back)) * hold[i])
         }).collect();
         self.unfold(&mut ways);
+        let strings = super::strings::taut();
         ways.into_iter().enumerate().map(|(i, way)| {
             // Her mesh is coarse up there: next to skin that stays a place goes no further than a share of the way to it, or
             // there would be a step.
             let mut way = way.map(|v| v * (1.0 + (dot(way, way).sqrt() / (self.stays[i] * STEEP + STEP)).powi(4)).powf(-0.25));
-            // This is smooth by itself, and may go further than that.
-            way[0] += field.from_the_side(self.places[i].0, self.held[i].side) * hold[i];
+            // A small string bikini holds nothing: her breasts keep their own shape under it.
+            let rest = super::strings::of_the_press(field.small);
+            way = way.map(|v| v * rest);
+            // Strings pulled tight cut into her, and she stands up beside them.
+            let cut = super::strings::cut(&strings, self.places[i].0, self.out[i]) * (field.tight / 2.0).min(1.0) * hold[i];
+            (0..3).for_each(|c| way[c] += self.out[i][c] * cut);
             // Neither goes into the other one.
             let Some(a) = bends.asides.get(i) else { return way };
             let side = self.places[i].0[0].signum();
@@ -1086,6 +1091,7 @@ struct Shown {
     bends: Arc<Bends>,
     /// What it should show: the shape for this, or as made.
     aim: Option<Field>,
+    sag: f32,
     now: Vec<V>,
     /// The same with what her soft tissue does, while it does something.
     soft: Option<Vec<V>>,
@@ -1155,6 +1161,8 @@ impl Job {
 /// that for all of them, once, or they would not fit each other.
 struct Asked {
     aim: Option<Field>,
+    /// How much of [`super::sag`] her skin takes.
+    sag: f32,
     finest: (Arc<Level>, Arc<Vec<Cell>>, Arc<Bends>),
     kept: OnceLock<Option<Field>>,
 }
@@ -1169,10 +1177,16 @@ impl Asked {
 /// On a thread of its own: the shapes that take a mesh from `now` to what `aim` makes of it, one after the other. Nothing
 /// when it is there already.
 fn work_out(level: &Level, (cells, bends): (&[Cell], &Bends), asked: &Asked, now: &[V], steps: u32, send: impl Fn(Step) -> bool) {
-    let goal = match asked.kept() {
+    let mut goal = match asked.kept() {
         Some(f) if cells.len() == level.places.len() => level.ways(f, cells, bends),
         _ => vec![[0.0; 3]; level.places.len()],
     };
+    if asked.sag > 0.0 {
+        for (way, place) in goal.iter_mut().zip(&level.places) {
+            let down = super::sag::way(place.0);
+            (0..3).for_each(|c| way[c] += down[c] * asked.sag);
+        }
+    }
     if !goal.iter().zip(now).any(|(a, b)| sub(*a, *b).iter().any(|d| d.abs() > 2e-5)) {
         return;
     }
@@ -1244,6 +1258,8 @@ impl Shown {
 #[derive(Default)]
 struct State {
     /// Whose outfit the skin follows: of her and her stand-in the one who changed last.
+    /// How much of [`super::sag`] the skin of `ped` takes.
+    sag: f32,
     ped: usize,
     worn: Vec<Piece>,
     shown: Vec<Shown>,
@@ -1310,6 +1326,14 @@ pub fn wear(ped: usize, worn: &[Piece], found: Vec<OnHer>, along: &[Arc<Along>],
 }
 
 /// Script thread, each scan of the people around: the way the skin should go, `None` for none.
+pub fn sag(ped: usize, amount: f32) {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut().filter(|s| s.ped == ped && s.sag != amount) {
+        s.sag = amount;
+        s.shown.iter_mut().for_each(|m| (m.sag, m.due) = (amount, true));
+    }
+}
+
 pub fn aim(ped: usize, field: Option<&Field>) {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = guard.as_mut().filter(|s| s.ped == ped) {
@@ -1354,7 +1378,7 @@ impl State {
             let still = vec![[0.0; 3]; level.places.len()];
             let left = level.own.clone();
             self.shown.push(Shown {
-                level, all: with_over(&cells, &bends), cells: Arc::new(cells), bends, aim: None, now: still, soft: None, tucks: Vec::new(), left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
+                level, all: with_over(&cells, &bends), cells: Arc::new(cells), bends, aim: None, sag: self.sag, now: still, soft: None, tucks: Vec::new(), left, due: false, job: None, told: Told::default(), bent: Vec::new(), turn: 0,
             });
         }
         along.iter().for_each(|a| along::Rider::add(&mut self.along, a));
@@ -1402,7 +1426,7 @@ impl State {
                 // While a slider is dragged each job still gets its first shape in, or her skin would stand still.
                 if m.due && m.job.as_ref().is_none_or(|j| j.seen) {
                     let finest = finest.clone().unwrap_or_else(|| (m.level.clone(), m.cells.clone(), m.bends.clone()));
-                    let asked = asked.get_or_insert_with(|| Arc::new(Asked { aim: m.aim, finest, kept: OnceLock::new() }));
+                    let asked = asked.get_or_insert_with(|| Arc::new(Asked { aim: m.aim, sag: m.sag, finest, kept: OnceLock::new() }));
                     m.start(if at_once { 1 } else { STEPS }, asked.clone());
                 }
                 done = false;
@@ -1517,7 +1541,7 @@ impl State {
     }
 }
 
-/// What ogc-cloth reads: the hand-over notes for the cloth mod.
+/// What ogc-cloth reads: the hand-over notes.
 #[repr(C)]
 pub struct TopPress {
     size: u32,
@@ -2951,7 +2975,7 @@ mod tests {
 
     /// With TOP_PRESS_BODY (folder of the three files) and TOP_PRESS_TOPS (garments written by tools/export.py, by `;`): her real body under
     /// real tops. The files are the game's, so they are not part of the source.
-    #[test]
+#[test]
     fn real_body_under_real_tops() {
         let (Ok(dir), Ok(tops)) = (std::env::var("TOP_PRESS_BODY"), std::env::var("TOP_PRESS_TOPS")) else { return };
         let body = |f: usize| load(&std::fs::read(format!("{dir}/{}", FILES[f])).unwrap());
@@ -2970,7 +2994,7 @@ mod tests {
             let mut made = garment(&std::fs::read(top).unwrap());
             let ease = shape::ease_of(&made).filter(|_| alone.is_none());
             println!("{} EASE {:.1}", top.rsplit('/').next().unwrap(), ease.map_or(-1.0, |e| e * 1e3));
-            if let Some(size) = std::env::var("TOP_PRESS_FIT").ok().and_then(|t| t.parse().ok()).filter(|s| *s != 1.0) {
+            if let Some(size) = std::env::var("TOP_PRESS_FIT").ok().and_then(|t| t.parse().ok()).filter(|s: &f32| *s != 1.0) {
                 let small = made.sized(size);
                 let fit = super::super::fit::Fit::new(&made.points, &made.faces, size);
                 let long = |p: &[V], (a, b): (u32, u32)| { let l = sub(p[a as usize], p[b as usize]); dot(l, l).sqrt() };
@@ -3279,4 +3303,6 @@ mod tests {
         assert!(marked(&w));
         assert_eq!(own_model(1), None);
     }
+
 }
+

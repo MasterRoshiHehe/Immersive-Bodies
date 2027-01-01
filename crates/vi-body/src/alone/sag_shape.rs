@@ -20,3 +20,7 @@ pub fn set(_: usize, _: Hold) -> bool {
 pub fn lowered(own: f32, _: f32, _: f32) -> f32 {
     own
 }
+
+pub fn hang(_: usize) -> f32 {
+    0.0
+}

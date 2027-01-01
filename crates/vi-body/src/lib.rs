@@ -48,6 +48,7 @@ mod soft_points;
 mod physics_presets;
 #[cfg_attr(feature = "standalone", path = "alone/jiggle.rs")]
 mod jiggle;
+mod others;
 #[cfg_attr(feature = "standalone", path = "alone/layers.rs")]
 mod layers;
 #[cfg_attr(feature = "standalone", path = "alone/mod_settings.rs")]
@@ -92,13 +93,6 @@ mod cost;
 mod sag_shape;
 #[cfg_attr(feature = "standalone", path = "alone/garment_fixes.rs")]
 mod garment_fixes;
-#[cfg(not(feature = "standalone"))]
-mod sun_exposure;
-#[cfg_attr(feature = "standalone", path = "alone/tan.rs")]
-mod tan;
-mod tan_data;
-#[cfg(not(feature = "standalone"))]
-mod tan_select;
 #[cfg_attr(feature = "standalone", path = "alone/top_press.rs")]
 mod top_press;
 #[cfg_attr(feature = "standalone", path = "alone/stay_bare.rs")]
@@ -412,8 +406,6 @@ struct AppliedPedState {
     face_tries: u8,
     /// The game put its own stored look on. The hair, brows and make-up come back after the face.
     look_was_reset: bool,
-    /// Dynamic tan shown on this ped (`tan::dyn_bits`), u64::MAX before first sight.
-    dyn_tan_bits: u64,
 }
 
 impl AppliedPedState {
@@ -867,6 +859,22 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
 
         PEOPLE.store(live_peds.len(), Ordering::Relaxed);
 
+        // Who may push her breasts (`others.rs`): everyone but herself, for the played Lucia only.
+        {
+            // The played Lucia, or else Lucia beside a played Jason (a scene with the person switched).
+            let player = rva::local_player_ped();
+            let lucia = |r: &&LivePedRow| r.story_slot == Some(CharacterSlot::Lucia);
+            let her = live_peds.iter().filter(lucia).find(|r| Some(r.ped) == player).or_else(|| live_peds.iter().find(lucia));
+            let seen: Vec<others::Seen> = her.map_or(Vec::new(), |her| {
+                live_peds
+                    .iter()
+                    .filter(|r| r.ped != her.ped && r.story_slot != Some(CharacterSlot::Lucia))
+                    .map(|r| others::Seen { ped: r.ped, handle: r.handle, model: r.model_key, distance: r.pos.dist(her.pos) })
+                    .collect()
+            });
+            others::scan(her.map(|r| (r.ped, r.handle)), &seen);
+        }
+
         let refit_cfg = state::garment_refit();
         let player = rva::local_player_ped();
         let player_slot = player.and_then(rva::identify_ped);
@@ -1062,17 +1070,6 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
             }
         }
 
-        // Dynamic tan (off unless mods/body_studio/tan.json says so): the played lead only, never in the
-        // wardrobe, a shop or the first seconds after loading, when what she wears is not hers yet.
-        if let (Some(pp), Some(pslot)) = (player, player_slot) {
-            if tan::due(now) {
-                // Bare skin counts: worn Naked, only body pieces are listed and nothing covers her.
-                let settled = !in_wardrobe && !shop_menu_active && !underwear::just_loaded(now);
-                let pieces = if settled { wardrobe_naked::worn_pieces(pp) } else { Vec::new() };
-                let slots: Vec<u32> = pieces.iter().filter(|p| p.item != 0).map(|p| p.slot).collect();
-                tan::tick(now, pslot, (settled && !pieces.is_empty()).then_some(slots.as_slice()));
-            }
-        }
 
         let mut ambient_logged = 0u32;
         // Everyone but herself: copies of her that the game keeps ready may share her skin.
@@ -1132,6 +1129,9 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 arm_room::breasts_are(breast_support::size(desired.as_ref()));
                 top_press::wears_over(breast_support::outer(&worn));
                 room.press = top_press::tick(row.ped, now, breast_support::tightness(&worn), jiggle::config().top_press, breast_support::size(desired.as_ref()), &people, !is_player || !has_stand_in);
+                if is_player && !has_stand_in {
+                    wardrobe_studio::publish_worn_tops(&state::store_root(), &top_press::worn_items(row.ped));
+                }
                 physics_skels.extend(rva::entity_skeleton(row.ped).map(|skel| (skel, room)));
             }
 
@@ -1161,7 +1161,6 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 reload_settled_logged: false,
                 face_tries: 0,
                 look_was_reset: false,
-                dyn_tan_bits: u64::MAX,
             });
             let mut next = prev_st;
             if reshape {
@@ -1267,12 +1266,6 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                     hair_changed,
                     app_changed,
                 } = evaluate_ped_composer_delta(&mut next, want_tier, want_details, in_wardrobe);
-                // Dynamic tan (tan.rs) is drawn by the same skin overlay hooks: a change needs the same refresh.
-                let want_dyn_tan = if eligible { tan::dyn_bits(slot) } else { 0 };
-                if next.dyn_tan_bits == u64::MAX {
-                    next.dyn_tan_bits = want_dyn_tan;
-                }
-                let skin_changed = skin_changed || next.dyn_tan_bits != want_dyn_tan;
 
                 if hair_changed {
                     next.hair_retry_count = 0;
@@ -1432,10 +1425,10 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             && !stay_bare::chosen_bare()
                             && !wardrobe_naked::wears_towel(&cur_worn)
                             && !wardrobe_naked::has_any_garment_piece(&cur_worn);
-                        let undressed_by_load = is_undressed_by_load(
+                        let undressed_by_load = !stay_bare::washing() && is_undressed_by_load(
                             bare_now, next.in_native_shower, underwear::since_load(now), was_dressed(slot));
                         let in_shower_now = bare_now && !undressed_by_load;
-                        if undressed_by_load && !has_active_shower_outfit_restore(slot, now) {
+                        if stay_bare::off_without_wash(undressed_by_load, now) && !has_active_shower_outfit_restore(slot, now) {
                             tracing::info!("vi_body [saved look]: another mod took the clothes off after the load, the saved outfit goes on again");
                             begin_shower_outfit_guard(slot);
                             arm_post_shower_outfit_restore(slot, now);
@@ -1445,10 +1438,6 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         next.in_native_shower = in_shower_now;
                         if just_entered_shower {
                             begin_shower_outfit_guard(slot);
-                        } else if just_exited_shower && tan::is_outside() {
-                            // Nobody showers outdoors: the clothes were off for another reason, and these were chosen.
-                            tracing::info!("vi_body [shower]: dressed outdoors, that was no shower");
-                            reset_shower_outfit_guard(false);
                         } else if just_exited_shower {
                             arm_post_shower_outfit_restore(slot, now);
                         } else if is_player && underwear::just_loaded(now) {
@@ -1636,6 +1625,9 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                                 let bare_is_meant = stay_bare::chosen_bare() && !stay_bare::stripping(now);
                                 drop_restore_when_bare_is_meant(slot, bare_is_meant, now);
                                 stay_bare::note_worn(wardrobe_naked::has_any_garment_piece(&cur_worn), now);
+                                if slot == CharacterSlot::Lucia {
+                                    stay_bare::note_lucia_wears(cur_worn.iter().map(|p| p.item).collect());
+                                }
                             }
                             // She left a wash: what the game puts on comes off, and nothing of before goes back on.
                             if is_player
@@ -1770,7 +1762,6 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             if live_edit_needed {
                                 next.tier = want_tier;
                                 next.details_bits = want_bits;
-                                next.dyn_tan_bits = want_dyn_tan;
                                 next.facepaint_bits = want_fp_bits;
                                 next.appearance_bits = want_app_bits;
                             }
@@ -1805,7 +1796,6 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         Ok(wardrobe_naked::BodyDetailsSync::UpToDate) => {
                             if live_edit_needed && !need_skin_refresh && !need_app_refresh && !skintone_changed && !bodyhair_persist {
                                 next.details_bits = want_bits;
-                                next.dyn_tan_bits = want_dyn_tan;
                                 next.facepaint_bits = want_fp_bits;
                                 next.appearance_bits = want_app_bits;
                             }
@@ -1821,7 +1811,6 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                                     next.tier = want_tier;
                                 }
                                 next.details_bits = want_bits;
-                                next.dyn_tan_bits = want_dyn_tan;
                                 next.facepaint_bits = want_fp_bits;
                                 next.appearance_bits = want_app_bits;
                             }
@@ -1883,7 +1872,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                         && !stay_bare::chosen_bare()
                         && !wardrobe_naked::wears_towel(&mix_worn)
                         && !wardrobe_naked::has_any_garment_piece(&mix_worn)
-                        && !is_undressed_by_load(true, next.in_native_shower, underwear::since_load(now), was_dressed(slot));
+                        && (stay_bare::washing()
+                            || !is_undressed_by_load(true, next.in_native_shower, underwear::since_load(now), was_dressed(slot)));
                     if mix_in_shower && !next.in_native_shower {
                         begin_shower_outfit_guard(slot);
                         next.in_native_shower = true;
@@ -1955,6 +1945,14 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
     }
 }
 
+/// Immersive OStim calls this once it has written a scene's pose over the game's, for each person in the scene.
+#[unsafe(no_mangle)]
+pub extern "C" fn vi_body_after_pose(skel: usize) {
+    if state::is_enabled() {
+        jiggle::on_scene_pose(skel);
+    }
+}
+
 /// Entry point invoked automatically by `xinput1_4.dll` right before the game's `mainCRTStartup`.
 #[unsafe(no_mangle)]
 pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
@@ -1963,7 +1961,6 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
         rva::BASE.store(base, Ordering::Release);
         rva::TLS_INDEX.store(tls_index, Ordering::Release);
         let root = state::init();
-        tan::init(&root);
         hair_makeup::init_persistent_body_mods();
         char_mix::init_persistent_char_mix();
         let has_sdk = sdk::init();
@@ -2054,7 +2051,6 @@ mod tests {
             reload_settled_logged: false,
             face_tries: 0,
             look_was_reset: false,
-            dyn_tan_bits: u64::MAX,
         }
     }
 

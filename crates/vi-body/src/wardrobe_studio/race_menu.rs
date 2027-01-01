@@ -132,6 +132,8 @@ enum Act {
     ObodyUse,
     ObodyUseAll,
     ObodyUseNone,
+    // Under a tight top the soft breasts stop at it as drawn.
+    LiveWall,
 }
 
 const OBODY: &str = "Bodies on Adult Women";
@@ -238,7 +240,7 @@ impl Act {
     }
 
     fn is_switch(self) -> bool {
-        matches!(self, Self::Bare | Self::HideUnderwear | Self::HerBare) || self.is_obody_switch()
+        matches!(self, Self::Bare | Self::HideUnderwear | Self::HerBare | Self::LiveWall) || self.is_obody_switch()
     }
 }
 
@@ -432,6 +434,7 @@ fn rows(slot: CharacterSlot) -> Vec<(Row, &'static str)> {
         (Act::Bare, "Clothes"),
         (Act::HideUnderwear, "Clothes"),
         (Act::BottomLayer, "Clothes"),
+        (Act::LiveWall, "Motion"),
         (Act::RandomBody, "Body Preset"),
         (Act::SaveBody, "Body Preset"),
         (Act::NewBody, "Body Preset"),
@@ -994,7 +997,36 @@ impl Shot {
     }
 }
 
+/// The hairstyles another mod lets the mirror offer (hair growth: what her hair is long enough for). `None`: the game's.
+static MIRROR_HAIR: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+
+/// Whether the game's own mirror is up.
+fn at_mirror() -> bool {
+    !ALONE && hair_makeup::is_mirror_catalog(active_shop_catalog())
+}
+
+/// Whether the mirror offers this piece. Nothing is left out while its list is not known.
+fn mirror_offers(cat: GroomCategory, piece: &(u32, u32, Vec<(u32, u32, u32)>)) -> bool {
+    let item = piece.0;
+    if cat == GroomCategory::Hairstyle
+        && let Some(only) = MIRROR_HAIR.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        // A mod names the hair pieces; a salon's set carries them among its own.
+        return item == 0 || only.contains(&item) || piece.2.iter().any(|p| only.contains(&p.0));
+    }
+    item == 0 || hair_makeup::mirror_items().is_none_or(|s| s.contains(&item))
+}
+
+/// The rows of the mirror: hair and makeup that it has something for.
+fn mirror_row(row: Row, heading: &str) -> bool {
+    let Row::Studio(_, WardrobeRowKind::Groom(cat)) = row else { return false };
+    matches!(TABS[tab_of(heading)].0, "Hair" | "Makeup")
+        && hair_makeup::pieces(cat).iter().any(|p| p.0 != 0 && mirror_offers(cat, p))
+}
+
 struct Menu {
+    /// Open over the game's mirror page, with its camera, for hair and makeup only.
+    mirror: bool,
     slot: CharacterSlot,
     ped: usize,
     handle: u32,
@@ -1078,6 +1110,8 @@ struct Wire {
     switching: Option<Switch>,
     /// Whether the outfit menu can open now, as last sent.
     wardrobe: bool,
+    /// Whether the game's mirror was up at the last tick.
+    mirror: bool,
     next_read: u64,
 }
 
@@ -1117,13 +1151,21 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
         let mut guard = wire();
         let Some(w) = guard.as_mut() else { return false };
         let wardrobe = outfit_menu::can_open(now, in_wardrobe);
-        if w.menu.is_none() && w.outfit.is_none() && w.switching.is_none() && w.commands.is_empty() && w.wardrobe == wardrobe {
+        let mirror = at_mirror();
+        let seen = std::mem::replace(&mut w.mirror, mirror);
+        if w.menu.is_none() && w.outfit.is_none() && w.switching.is_none() && w.commands.is_empty() && w.wardrobe == wardrobe && seen == mirror
+        {
             return false;
         }
         w.wardrobe = wardrobe;
         (std::mem::take(&mut w.commands), w.menu.take(), w.outfit.take(), w.switching.take(), w.notice.clone(), w.next_read)
     };
     let busy = !commands.is_empty();
+    // The game's page stays open below the mirror's menu and must not react to the player.
+    #[cfg(not(feature = "standalone"))]
+    if menu.as_ref().is_some_and(|m| m.mirror) && at_mirror() {
+        super::outfit_trunk::cover(true);
+    }
     let mut list = None;
     let mut say = |text: String| {
         notice = (notice.0 + 1, text);
@@ -1167,6 +1209,16 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             continue;
         }
         match (verb, &mut menu) {
+            ("allow" | "allow_more", _) => {
+                let ids = a.split(',').filter_map(|h| u32::from_str_radix(h, 16).ok());
+                let mut only = MIRROR_HAIR.lock().unwrap_or_else(|e| e.into_inner());
+                if verb == "allow" {
+                    *only = (!a.is_empty()).then(|| ids.collect());
+                } else if let Some(set) = only.as_mut() {
+                    set.extend(ids);
+                }
+                tracing::info!("vi_body [mirror]: hairstyles allowed by a mod: {:?}", only.as_ref().map(HashSet::len));
+            }
             ("wardrobe", Some(_)) if ALONE => say("There is no outfit menu without the body mod.".to_owned()),
             ("wardrobe", Some(m)) => {
                 // What was already off when this menu opened stays off, and the clothes could not be told then.
@@ -1189,7 +1241,16 @@ pub(super) fn tick(now: u64, in_wardrobe: bool) -> bool {
             },
             ("close", Some(_)) => {
                 if let Some(m) = menu.take() {
+                    // Closing the mirror's menu leaves the mirror, as its own back button does. "game": stay, on the game's page.
+                    let leave = m.mirror && a != "game" && at_mirror();
                     m.close(a == "discard", now);
+                    #[cfg(not(feature = "standalone"))]
+                    {
+                        super::outfit_trunk::cover(false);
+                        if leave {
+                            super::outfit_trunk::leave_shop_page();
+                        }
+                    }
                 }
             }
             (_, Some(m)) => {
@@ -1265,7 +1326,8 @@ const fn in_shop_menu(in_wardrobe: bool, open_shop: u32) -> bool {
 impl Menu {
     fn open(in_wardrobe: bool, now: u64) -> Result<Self, &'static str> {
         let list = LAST_CATALOG.load(Ordering::Acquire);
-        if in_shop_menu(in_wardrobe, active_shop_catalog()) {
+        let mirror = !in_wardrobe && at_mirror();
+        if !mirror && in_shop_menu(in_wardrobe, active_shop_catalog()) {
             tracing::info!("vi_body [race menu]: not opened, wardrobe={in_wardrobe}, shop list {list:#010x} is on screen");
             return Err("Leave the wardrobe or shop first.");
         }
@@ -1295,14 +1357,19 @@ impl Menu {
         refresh_all_labels(now);
         let saved = Shot::take(slot).ok_or("The body could not be read.")?;
         tracing::info!("vi_body [race menu]: opened for {}", slot.display_name());
+        if mirror {
+            let offered = hair_makeup::mirror_items().map_or(0, |s| s.len());
+            tracing::info!("vi_body [mirror]: menu open over list {list:#010x}, the mirror sells {offered} pieces");
+        }
         Ok(Self {
+            mirror,
             slot,
             ped,
             handle,
             other_since: None,
             bared: false,
             her,
-            tab: 0,
+            tab: if mirror { tab_of("Hair") } else { 0 },
             search: String::new(),
             focus: None,
             start: saved.picks.clone(),
@@ -1316,8 +1383,15 @@ impl Menu {
         })
     }
 
+    /// The tabs that are shown, as places in [`TABS`].
+    fn tabs(&self) -> Vec<usize> {
+        if self.mirror { vec![tab_of("Hair"), tab_of("Makeup")] } else { (0..TABS.len()).collect() }
+    }
+
     fn must_close(&self, in_wardrobe: bool) -> Option<&'static str> {
-        if in_shop_menu(in_wardrobe, active_shop_catalog()) {
+        if self.mirror && !at_mirror() {
+            Some("the mirror was left")
+        } else if !self.mirror && in_shop_menu(in_wardrobe, active_shop_catalog()) {
             Some("a wardrobe or shop was opened")
         } else if rva::local_player_ped() != Some(self.ped) || !rva::is_ped_handle_live(self.ped, self.handle) {
             Some("the character changed")
@@ -1455,6 +1529,7 @@ impl Menu {
     fn switched_on(&self, act: Act) -> bool {
         match act {
             Act::HideUnderwear => underwear::is_hidden(workout_lead(self.slot)),
+            Act::LiveWall => jiggle::config().live_wall,
             Act::HerBare => self.her().is_some_and(|h| obody_naked::toggle_label(h.ped, h.handle) == "ON"),
             _ => obody_naked::toggle_label(self.ped, self.handle) == "ON",
         }
@@ -1579,6 +1654,8 @@ impl Menu {
                 }
                 ("list", Act::HerBody) if self.her().is_none() => return Some(NOBODY.to_owned()),
                 ("reset", Act::HerBody) => return self.dress_her(0),
+                // This one is on unless switched off.
+                ("reset", Act::LiveWall) => return if jiggle::config().live_wall { None } else { self.act(Act::LiveWall, "", now) },
                 ("reset", a) if a.is_switch() && self.switched_on(a) => return self.act(a, "", now),
                 ("step", a) if a.is_switch() => return self.act(a, "", now),
                 _ => {}
@@ -1586,7 +1663,8 @@ impl Menu {
         }
         match verb {
             "tab" => {
-                self.tab = a.parse::<usize>().unwrap_or(0).min(TABS.len() - 1);
+                let shown = self.tabs();
+                self.tab = shown[a.parse::<usize>().unwrap_or(0).min(shown.len() - 1)];
                 self.search.clear();
             }
             "find" => self.search = a.trim().to_lowercase(),
@@ -1738,6 +1816,17 @@ impl Menu {
                 let to = (at as isize + dir as isize).rem_euclid(list.len() as isize) as usize;
                 return self.edit(row, now, |slot| choose(row, to, slot, now));
             }
+            if self.mirror
+                && let WardrobeRowKind::Groom(cat) = kind
+            {
+                let Some((at, list)) = choices(kind, self.slot, &draft) else { return };
+                let (pieces, len) = (hair_makeup::pieces(cat), list.len() as isize);
+                let to = (1..len)
+                    .map(|k| (at as isize + k * dir.signum() as isize).rem_euclid(len) as usize)
+                    .find(|&n| pieces.get(n).is_none_or(|p| mirror_offers(cat, p)));
+                let Some(to) = to else { return };
+                return self.edit(row, now, |slot| choose(row, to, slot, now));
+            }
             self.edit(row, now, |_| step_row(i, dir, other, now));
         }
     }
@@ -1800,6 +1889,12 @@ impl Menu {
                     }
                     Err(text) => Some(text),
                 };
+            }
+            Act::LiveWall => {
+                let mut cfg = jiggle::config();
+                cfg.live_wall = !cfg.live_wall;
+                self.edit(Row::Act(act), now, |_| state::set_body_physics(cfg));
+                return None;
             }
             Act::HideUnderwear => {
                 underwear::toggle(workout_lead(slot));
@@ -1997,7 +2092,16 @@ impl Menu {
         out.push('\n');
         let is_male = self.slot.is_male();
         let mut count = [0; hair_makeup::HAIR_KINDS.len()];
+        let sold = match kind {
+            WardrobeRowKind::Groom(cat) if self.mirror => Some((cat, hair_makeup::pieces(cat))),
+            _ => None,
+        };
         for (n, name) in list {
+            if let Some((cat, pieces)) = &sold
+                && pieces.get(n).is_some_and(|p| !mirror_offers(*cat, p))
+            {
+                continue;
+            }
             let _ = write!(out, "{n}\t{}", clean(&name));
             if people && n > 0 {
                 let _ = write!(out, "\t{}", char_mix::kind_of(self.slot, n) + 1);
@@ -2137,6 +2241,7 @@ fn label(row: Row, slot: CharacterSlot, d: &BodyPreset) -> (String, String) {
                 Act::ClearMakeup => ("Clear All Makeup", String::new()),
                 Act::RemoveHair => ("Remove All Body Hair", String::new()),
                 Act::Bare => ("Clothes Off", String::new()),
+                Act::LiveWall => ("Live Wall in Tight Tops", if jiggle::config().live_wall { "ON" } else { "OFF" }.to_owned()),
                 Act::HideUnderwear => {
                     ("Hide Underwear", if underwear::is_hidden(workout_lead(slot)) { "ON" } else { "OFF" }.to_owned())
                 }
@@ -2252,12 +2357,18 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
     if wardrobe {
         put("wardrobe", "1");
     }
+    if at_mirror() {
+        put("mirror", "1");
+    }
     if let Some(o) = outfit {
         o.write_state(&mut out);
         return out;
     }
     let Some(m) = menu else { return out };
     let Some(is) = Shot::take(m.slot) else { return out };
+    if m.mirror {
+        put("mode", "mirror");
+    }
     let (body, face) = names(&is);
     put("lead", m.slot.display_name());
     put("body", &body);
@@ -2281,8 +2392,9 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
     );
     put("bare", if ALONE { "" } else { obody_naked::toggle_label(m.ped, m.handle) });
     put("body_off", if m.slot.is_male() && !state::jason_body_enabled() { "1" } else { "0" });
-    put("tabs", &TABS.iter().map(|t| t.0).collect::<Vec<_>>().join("|"));
-    put("tab", &m.tab.to_string());
+    let shown = m.tabs();
+    put("tabs", &shown.iter().map(|&t| TABS[t].0).collect::<Vec<_>>().join("|"));
+    put("tab", &shown.iter().position(|&t| t == m.tab).unwrap_or(0).to_string());
     put("find", &m.search);
     if let Some((_, to, channel)) = m.trying {
         // 0 it is on, 1 not yet, 2 it does not fit
@@ -2298,7 +2410,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
 
     let (mut draft, mut saved) = (is.draft.clone(), m.saved.draft.clone());
     let skin_off = matches!(face_mesh::status(), face_mesh::Status::OtherHead | face_mesh::Status::NoRefresh);
-    for (row, heading) in rows(m.slot) {
+    for (row, heading) in rows(m.slot).into_iter().filter(|&(r, h)| !m.mirror || mirror_row(r, h)) {
         if m.search.is_empty() && tab_of(heading) != m.tab {
             continue;
         }
@@ -2358,7 +2470,7 @@ fn write_state(menu: Option<&Menu>, outfit: Option<&outfit_menu::Menu>, wardrobe
             out,
             "r\t{}\t{}\t{shown}\t{}\t{}\t{kind}\t{flags}",
             row.id(),
-            tab_of(heading),
+            m.tabs().iter().position(|&t| t == tab_of(heading)).unwrap_or(0),
             clean(&name),
             clean(&value)
         );
@@ -2437,6 +2549,18 @@ mod tests {
     const LEADS: [CharacterSlot; 2] = [CharacterSlot::Lucia, CharacterSlot::Jason];
 
     #[test]
+    fn the_mirror_offers_only_what_a_mod_allows() {
+        let set = (0x10, 0, vec![(0x21, 0, 0), (0x22, 0, 0)]);
+        let other = (0x30, 0, Vec::new());
+        *MIRROR_HAIR.lock().unwrap() = Some([0x22].into_iter().collect());
+        assert!(mirror_offers(GroomCategory::Hairstyle, &set));
+        assert!(!mirror_offers(GroomCategory::Hairstyle, &other));
+        assert!(mirror_offers(GroomCategory::Hairstyle, &(0, 0, Vec::new())));
+        *MIRROR_HAIR.lock().unwrap() = None;
+        assert!(mirror_offers(GroomCategory::Hairstyle, &other));
+    }
+
+    #[test]
     fn a_shop_list_that_was_only_read_does_not_keep_the_menu_shut() {
         let before = LAST_CATALOG.swap(0x9D28_EA9C, Ordering::AcqRel);
         assert!(is_non_wardrobe_catalog_active(LAST_CATALOG.load(Ordering::Acquire)));
@@ -2498,6 +2622,20 @@ mod tests {
     }
 
     #[test]
+    fn the_live_wall_is_on_unless_switched_off() {
+        let d = BodyPhysicsConfig::default();
+        assert!(d.live_wall);
+        let off = BodyPhysicsConfig { live_wall: false, ..d };
+        assert!(!off.sanitized().live_wall);
+        // It is on the Motion page as a switch, and a physics.json from before has it on.
+        assert!(rows(LEADS[0]).iter().any(|r| r.0 == Row::Act(Act::LiveWall) && r.1 == "Motion"));
+        assert!(Act::LiveWall.is_switch());
+        let mut old = serde_json::to_value(d).unwrap();
+        old.as_object_mut().unwrap().remove("live_wall");
+        assert!(serde_json::from_value::<BodyPhysicsConfig>(old).unwrap().live_wall);
+    }
+
+    #[test]
     fn a_number_goes_in_and_out() {
         for slot in LEADS {
             let mut d = BodyPreset::stock("x", if slot.is_male() { BodyGender::Male } else { BodyGender::Female });
@@ -2550,6 +2688,7 @@ mod tests {
         SESSION.lock().unwrap().active_slot = slot;
         let saved = Shot::take(slot).unwrap();
         let mut m = Menu {
+            mirror: false,
             slot, ped: 0, handle: 0, other_since: None, bared: false, her: None, tab: 0, search: String::new(),
             focus: None, start: saved.picks.clone(), saved, undo: Vec::new(), redo: Vec::new(), last_edit: None,
             trying: None, silent: 0, physics: None,
@@ -2598,6 +2737,7 @@ mod tests {
             SESSION.lock().unwrap().active_slot = slot;
             let saved = Shot::take(slot).unwrap();
             let mut m = Menu {
+                mirror: false,
                 slot,
                 ped: 0,
                 handle: 0,
@@ -2931,6 +3071,7 @@ mod tests {
             SESSION.lock().unwrap().active_slot = slot;
             let saved = Shot::take(slot).unwrap();
             let mut m = Menu {
+                mirror: false,
                 slot, ped: 0, handle: 0, other_since: None, bared: false, her: None, tab: 0, search: String::new(),
                 focus: None, start: saved.picks.clone(), saved, undo: Vec::new(), redo: Vec::new(), last_edit: None,
                 trying: None, silent: 0, physics: None,

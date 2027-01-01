@@ -248,6 +248,12 @@ pub(crate) fn pieces_in_request(base: usize, id: u32) -> Option<Vec<Pair>> {
 }
 
 /// Adds pieces to a request that is still being built. How many it took.
+/// Takes these pieces out of a request; how many went.
+pub(crate) fn take_out(base: usize, id: u32, items: &[u32]) -> usize {
+    let take: extern "win64" fn(u32, u32) -> u8 = unsafe { std::mem::transmute(base + clothes::RVA_REQ_REMOVE) };
+    locked(base, || items.iter().filter(|&&item| take(item, id) != 0).count())
+}
+
 pub(crate) fn put_back(base: usize, id: u32, pieces: &[Pair]) -> usize {
     let add: extern "win64" fn(*const Pair, u32, u32, u32) -> u8 = unsafe { std::mem::transmute(base + clothes::RVA_REQ_ADD) };
     locked(base, || pieces.iter().filter(|&p| add(p, id, 0, 0) != 0).count())

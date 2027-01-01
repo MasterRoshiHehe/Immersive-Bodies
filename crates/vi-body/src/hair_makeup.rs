@@ -4933,6 +4933,9 @@ fn ensure_catalog_loaded(st: &mut HairMakeupState) {
                     }
                     continue;
                 };
+                if is_mirror_catalog(root_hash) {
+                    MIRROR_ITEMS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(item);
+                }
                 if cat_node == NODE_FACIAL_HAIR {
                     for &(_, _, sl) in &leaves {
                         if !facial_slots.contains(&sl) {
@@ -5483,6 +5486,19 @@ pub(crate) fn pieces(cat: GroomCategory) -> Vec<(u32, u32, Vec<(u32, u32, u32)>)
 }
 
 /// Whose hair a line of [`GroomCategory::Hairstyle`] is, for the groups of a long list. [`hair_kind`] counts from 1.
+/// What the game's own mirror sells, both leads: filled when the shop lists are read.
+static MIRROR_ITEMS: Mutex<Option<std::collections::HashSet<u32>>> = Mutex::new(None);
+const MIRROR_ROOTS: [u32; 2] = [0xF524_4559, 0xE993_EC0D];
+
+pub(crate) const fn is_mirror_catalog(catalog: u32) -> bool {
+    catalog == MIRROR_ROOTS[0] || catalog == MIRROR_ROOTS[1]
+}
+
+/// `None` if the mirror's list was never read: then nothing can be left out.
+pub(crate) fn mirror_items() -> Option<std::collections::HashSet<u32>> {
+    MIRROR_ITEMS.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|s| !s.is_empty())
+}
+
 pub(crate) const HAIR_KINDS: [&str; 4] = ["Female>Player", "Female>NPC", "Male>Player", "Male>NPC"];
 
 /// What the salons of the unmodded game sell to the two leads, sets and their hair pieces. Everything else that the

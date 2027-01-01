@@ -43,6 +43,31 @@ pub fn original(points: usize, count: usize) -> Option<Vec<u64>> {
     (unsafe { ask(points as u64, out.as_mut_ptr(), out.len() as u32) } as usize == out.len()).then_some(out)
 }
 
+/// The room a tight top leaves her skin as ogc-cloth draws it now: the number of the outfit, and then for each point x, y, z
+/// as made and the room over it (metres), as bits. `false`: there is nothing to go by, or ogc-cloth is older.
+#[cfg(not(test))]
+pub fn wall(out: &mut Vec<u32>) -> bool {
+    type Wall = unsafe extern "C" fn(*mut u32, u32) -> u32;
+    static ASK: std::sync::OnceLock<Wall> = std::sync::OnceLock::new();
+    let ask = ASK.get().copied().or_else(|| {
+        let f = export(c"ogc_cloth_wall")?;
+        Some(*ASK.get_or_init(|| unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Wall>(f) }))
+    });
+    let Some(ask) = ask else { return false };
+    out.resize(1 + 4 * WALL_POINTS, 0);
+    let n = unsafe { ask(out.as_mut_ptr(), out.len() as u32) } as usize;
+    out.truncate(n);
+    n > 4
+}
+
+#[cfg(test)]
+pub fn wall(_: &mut Vec<u32>) -> bool {
+    false
+}
+
+#[cfg(not(test))]
+const WALL_POINTS: usize = 40_000;
+
 /// Is there an ogc-cloth that says which meshes it holds?
 pub fn is_there() -> bool {
     asks().0.is_some()

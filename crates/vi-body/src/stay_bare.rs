@@ -9,7 +9,8 @@
 //! nothing back. As soon as another slot is worn (wardrobe, outfit menu, a mission), nothing is taken off any more,
 //! and the first garment ends the chosen bare look.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::wardrobe_naked::{BASE_VARIANT, FULL_NAKED_STRIP, Step, WornPiece};
 
@@ -44,6 +45,29 @@ pub(crate) fn note_outfit(outfit: u32, _now: u64) {
     }
 }
 
+/// She wears the game's washing slot: without clothes now is a wash, however soon after a load.
+pub(crate) fn washing() -> bool {
+    ACTIVE.load(Ordering::Acquire) == WASH_OUTFIT
+}
+
+/// The outfit slot is read this often at most, so a wash can show that much later than the clothes come off.
+const SLOT_KNOWN_MS: u64 = 1_000;
+static OFF_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the clothes have been `off` long enough that a wash would have shown in the outfit slot.
+pub(crate) fn off_without_wash(off: bool, now: u64) -> bool {
+    if !off || washing() {
+        OFF_SINCE.store(0, Ordering::Release);
+        return false;
+    }
+    let since = OFF_SINCE.load(Ordering::Acquire);
+    if since == 0 {
+        OFF_SINCE.store(now.max(1), Ordering::Release);
+        return false;
+    }
+    now.saturating_sub(since) >= SLOT_KNOWN_MS
+}
+
 /// Whether garments that show up now come off again: after plain Leave, while the bathrobe slot is worn.
 pub(crate) fn stripping(_now: u64) -> bool {
     STRIP.load(Ordering::Acquire)
@@ -66,6 +90,17 @@ pub(crate) fn note_worn(has_garment: bool, now: u64) {
         BARE.store(false, Ordering::Release);
         tracing::info!("vi_body [stay bare]: dressed again, that stays");
     }
+}
+
+static LUCIA_WEARS: Mutex<Option<Vec<u32>>> = Mutex::new(None);
+
+/// From the script thread: the items Lucia wears, while she is played. Unknown right after a start.
+pub(crate) fn note_lucia_wears(items: Vec<u32>) {
+    *LUCIA_WEARS.lock().unwrap_or_else(|e| e.into_inner()) = Some(items);
+}
+
+pub(crate) fn lucia_wears() -> Option<Vec<u32>> {
+    LUCIA_WEARS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Takes off every garment (the same slots as Make Nude); body, hair and face pieces stay.
@@ -98,10 +133,16 @@ mod tests {
         let t = 0;
         note_outfit(OWN, t);
         assert!(!chosen_bare() && !stripping(t));
+        assert!(!washing());
+        // After a load: the clothes go, and only a moment later the slot says why.
+        assert!(!off_without_wash(true, 5_000));
         note_outfit(WASH_OUTFIT, t);
+        assert!(washing() && !off_without_wash(true, 9_000), "a wash right after a load");
         assert!(!chosen_bare(), "washing itself is still the shower guard's");
         note_outfit(OWN, t);
         assert!(!chosen_bare() && !stripping(t), "Leave and dress: dressed as the game does");
+        assert!(!off_without_wash(true, 10_000) && !off_without_wash(true, 10_900) && off_without_wash(true, 11_000));
+        assert!(!off_without_wash(false, 11_100) && !off_without_wash(true, 11_200), "counted from the start again");
         note_outfit(WASH_OUTFIT, t);
         note_outfit(ROBE_OUTFIT, t);
         assert!(chosen_bare() && stripping(t), "plain Leave");

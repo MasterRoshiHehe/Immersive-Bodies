@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 use body_core::{
     ArmpitHairStyle, BodyDetails, BodySkinShade, CharacterSlot, EyeColor, FacepaintMaskChannel,
-    FacepaintStyle, HeadEthnicity, PubicHairStyle, StretchmarksStyle, TanlinesStyle,
+    FacepaintStyle, HairColorChoice, HeadEthnicity, PubicHairStyle, StretchmarksStyle, TanlinesStyle,
 };
 
 use crate::detour;
@@ -38,15 +38,15 @@ const OV_STRETCH_UPPER_TORSO: u32 = 0xAD9C_3CA0;   // zone=1 upper belly / torso
 
 // Female Tanlines (mode=4 chromophore melanin/hemoglobin shifts, paired zone=1 upper + zone=2 lower,
 // hashes verified directly against decoded `1b894000.pso` records and their real mask textures).
-const OV_TAN_BIKINI_UP: u32 = 0x0C03_6957;           // mask 156c31ab43485bfc (halter bikini)
+const OV_TAN_BIKINI_UP: u32 = 0xDB4A_87E6; // full torso, triangle bikini lines
 const OV_TAN_HALTER_UP: u32 = 0xE78D_A06C;           // mask a59bf9042110d482 (bra/bikini)
 const OV_TAN_TANK_UP: u32 = 0x6BD1_22BE;             // mask 12337c30dbaba877 (crisp sleeveless tank top)
 const OV_TAN_CROP_UP: u32 = 0x232E_8B0E;             // mask 6ff98e6ea2b0f5ba (crop top)
-const OV_TAN_SUNBURN_UP: u32 = 0x067A_92B8;          // mask f85f4d22147be95d (bikini sunburn)
+const OV_TAN_SUNBURN_UP: u32 = 0x954D_3BDB; // sunburn, none at the waist
 
 const OV_TAN_BIKINI_LO: u32 = 0x033A_DABF;           // mask 542ffed5e8ae55e9 (bikini bottoms)
 const OV_TAN_SHORTS_LO: u32 = 0xEFBF_598B;           // mask c82f23006fa9b563 (crisp shorts line)
-const OV_TAN_SUNBURN_LO: u32 = 0x0858_D3DA;          // mask e041eb65a66ea265 (bikini bottoms sunburn)
+const OV_TAN_SUNBURN_LO: u32 = 0x7505_45AC; // sunburn, none at the waist
 
 // Male Tanlines & Sunburn (mode=4, exact `1b894000.pso` hashes matched to `tan_tex/` PNGs;
 // zero bra/bikini shapes, zero long-sleeve/blank shifted hashes).
@@ -54,8 +54,8 @@ const OV_TAN_MALE_SHIRTLESS_UP: u32 = 0x3281_29B3;   // mask 16ab50b43c7ff92d: f
 const OV_TAN_MALE_TSHIRT_UP: u32 = 0x6A80_19C0;      // mask 212be6fbad21d688: crisp short-sleeve t-shirt farmer's tan
 const OV_TAN_MALE_TRUNKS_LO: u32 = 0x55F8_A600;      // mask 1f0b98a363e1cdb8: crisp horizontal swim trunks line
 const OV_TAN_MALE_BOARDSHORTS_LO: u32 = 0xB08D_DB41; // mask 8d7a73a05e20df0f: mid-thigh boardshorts line
-const OV_TAN_MALE_SUNBURN_UP: u32 = 0x3D0D_BA36;     // mask f2ff2a888d71b315: shirtless chest/shoulders/arms beach sunburn
-const OV_TAN_MALE_SUNBURN_LO: u32 = 0x468E_68D7;     // mask 1f0b98a363e1cdb8: horizontal swim-trunks sunburn
+const OV_TAN_MALE_SUNBURN_UP: u32 = 0x954D_3BDB; // sunburn, none at the waist
+const OV_TAN_MALE_SUNBURN_LO: u32 = 0x7505_45AC; // sunburn, none at the waist
 
 // Body Oil (mode=7 native skin-roughness overlay in `ped_standard_skin` / `ped_standard_head`).
 // `0x9E0C_FF2E` (zone=1 upper) and `0x33C3_BE42` (zone=0 head) use material `0xAFE5_8A31` with
@@ -245,6 +245,8 @@ static HEAD_HAIR_COLOR: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+/// The colour set the game gives each character's brows: their undyed colour, for `HairColorChoice::Natural`.
+static NATURAL_HAIR_COLOR: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static HEAD_HAIR_MATMAP: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
@@ -329,35 +331,6 @@ static LOG_SKINOV_TAN_BUDGET: [AtomicU32; 4] = [
     AtomicU32::new(6),
 ];
 
-/// Dynamic tan on the head (`tan.rs`): the head gets one full-skin Mode 4 record (no mask, so any `Character Face`
-/// takes it) through the same carrier, layout slot and pack write as the swapped-face tint. Its strength copies the
-/// body's own tan record at the neck: the upper zone's dynamic tan record (zone 1 pack) with its opacity times the
-/// upper layer's mask brightness at the neck. f32 bits of that opacity, 0 = not seen yet.
-static HEAD_TAN_OP: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-/// The body tan record's `+0x14` (the preset's own opacity, e.g. 0.05 at 5%), copied to the head record.
-static HEAD_TAN_OP14: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-static LOG_HEAD_TAN_BUDGET: [AtomicU32; 4] = [AtomicU32::new(12), AtomicU32::new(12), AtomicU32::new(12), AtomicU32::new(12)];
-
-/// Brightness (0..1 of the mask texture) of the shown dynamic upper layer where the body meets the head,
-/// `None` while no dynamic face tan is wanted.
-fn head_tan_neck(slot: CharacterSlot) -> Option<f32> {
-    let d = crate::tan::dyn_for(slot)?;
-    d.face?;
-    let (h, _) = d.upper?;
-    let l = crate::tan_data::UPPER_LAYERS.iter().find(|l| l.layer == h)?;
-    Some(l.neck * crate::tan_data::FACE_NECK_RAW / 255.0)
-}
-
-#[inline]
-/// Share of the tan delta a full-skin (mask 1.0) Mode 4 record applies: strength `+0x10` (capped at 1)
-/// times opacity `+0x14`. Used only to fold the head tan into a swapped-face tint record.
-fn head_weight(op: f32, op14: f32) -> f32 {
-    op.clamp(0.0, 1.0) * op14.clamp(0.0, 1.0)
-}
-
-fn wants_head_tan(slot: CharacterSlot) -> bool {
-    head_tan_neck(slot).is_some()
-}
 static LOG_SKINOV_MODE5_BUDGET: [AtomicU32; 4] = [
     AtomicU32::new(8),
     AtomicU32::new(8),
@@ -804,6 +777,15 @@ fn is_armpit_hair_item(item: u32) -> bool {
     )
 }
 
+/// Colour set to force on a hair piece, `0` for none. `Natural` on brows leaves the game's own colour; elsewhere it
+/// is the brows' colour, or the head's (dark brown failing that) while the brows have not been seen.
+fn natural_or_chosen(choice: HairColorChoice, is_brows: bool, natural: u32, head: u32) -> u32 {
+    if choice != HairColorChoice::Natural || is_brows {
+        return choice.color_set_hash();
+    }
+    [natural, head, FALLBACK_HAIR_COLOR].into_iter().find(|&c| c != 0).unwrap_or(0)
+}
+
 /// Resolves the target native wardrobe item (if any) for a character's pubic hair style.
 pub fn target_pubic_hair_item(slot: CharacterSlot, style: PubicHairStyle) -> Option<u32> {
     if slot.is_male() {
@@ -1153,31 +1135,16 @@ fn identify_slot_from_ped_var(ped_var: usize) -> Option<CharacterSlot> {
 
 /// Collects active `(preset_hash, opacity_0_to_100)` skin overlays for `details`.
 /// `zone_filter`: `0` = all zones (for GPU builder), `1` = Zone 1 upper only, `2` = Zone 2 lower only.
-#[cfg(test)]
+/// True when this slot's preset draws a tan.
+fn wants_tan(details: BodyDetails) -> bool {
+    details.tanlines > 0.0 && !matches!(details.tanlines_style, TanlinesStyle::Off)
+}
+
 fn collect_active_overlays(
     details: BodyDetails,
     is_male: bool,
     zone_filter: u8,
     out: &mut [(u32, i32); 12],
-) -> usize {
-    collect_active_overlays_dyn(details, is_male, zone_filter, out, None)
-}
-
-/// True when this slot draws any tan: the dynamic tan when it is on (`tan.rs`), else the preset's tan style.
-fn wants_tan(slot: CharacterSlot, details: BodyDetails) -> bool {
-    match crate::tan::dyn_for(slot) {
-        Some(d) => d.upper.is_some() || d.lower.is_some(),
-        None => details.tanlines > 0.0 && !matches!(details.tanlines_style, TanlinesStyle::Off),
-    }
-}
-
-/// `dyn_tan`: the dynamic tan (`tan.rs`) replaces the preset's tan style while it is on.
-fn collect_active_overlays_dyn(
-    details: BodyDetails,
-    is_male: bool,
-    zone_filter: u8,
-    out: &mut [(u32, i32); 12],
-    dyn_tan: Option<crate::tan::DynTan>,
 ) -> usize {
     let mut n = 0usize;
     let mut push = |hash: u32, pct: i32| {
@@ -1238,15 +1205,7 @@ fn collect_active_overlays_dyn(
     }
 
     // 3. Tanlines & Sunburn (Zone 1 upper + Zone 2 lower, gender-matched).
-    if let Some(d) = dyn_tan {
-        if let Some((up, pct)) = d.upper.filter(|_| zone_filter == 0 || zone_filter == 1) {
-            push(up, pct);
-        }
-        if let Some((lo, pct)) = d.lower.filter(|_| zone_filter == 0 || zone_filter == 2) {
-            push(lo, pct);
-        }
-    }
-    let tan_pct = if dyn_tan.is_some() { 0 } else { (details.tanlines.clamp(0.0, 1.0) * 100.0).round() as i32 };
+    let tan_pct = (details.tanlines.clamp(0.0, 1.0) * 100.0).round() as i32;
     if tan_pct > 0 {
         let pair = if is_male {
             match details.tanlines_style {
@@ -1263,7 +1222,7 @@ fn collect_active_overlays_dyn(
                 TanlinesStyle::Bikini => Some((OV_TAN_BIKINI_UP, OV_TAN_BIKINI_LO)),
                 TanlinesStyle::HalterBikini => Some((OV_TAN_HALTER_UP, OV_TAN_BIKINI_LO)),
                 TanlinesStyle::TankShorts => Some((OV_TAN_TANK_UP, OV_TAN_SHORTS_LO)),
-                TanlinesStyle::CropBikini => Some((OV_TAN_CROP_UP, OV_TAN_BIKINI_LO)),
+                TanlinesStyle::CropBikini => Some((OV_TAN_CROP_UP, OV_TAN_SHORTS_LO)),
                 TanlinesStyle::SunburnBikini => Some((OV_TAN_SUNBURN_UP, OV_TAN_SUNBURN_LO)),
             }
         };
@@ -1432,8 +1391,7 @@ fn append_swapped_face_carrier_overlays(
         return;
     }
     let tint = swapped_face_mode4_tint(slot);
-    let head_tan = wants_head_tan(slot);
-    if tint.is_none() && !head_tan {
+    if tint.is_none() {
         return;
     }
     let apply_to_body = tint.is_some_and(|t| t.apply_to_body);
@@ -1482,7 +1440,7 @@ unsafe extern "system" fn hook_stream_skin_ov_batch(
         let details = effective_appearance_details(slot, desired_details(slot));
         let shade = details.effective_body_skin_shade();
         let mut extra = [(0u32, 0i32); 12];
-        let mut extra_n = collect_active_overlays_dyn(details, slot.is_male(), zone, &mut extra, crate::tan::dyn_for(slot));
+        let mut extra_n = collect_active_overlays(details, slot.is_male(), zone, &mut extra);
         append_swapped_face_carrier_overlays(slot, details, zone, &mut extra, &mut extra_n);
         if zone == 1 && needs_mandy_native_areola_overlay(slot, shade) && extra_n < extra.len() {
             extra[extra_n] = (OV_AREOLA_FR1_NATIVE, 100);
@@ -1629,7 +1587,7 @@ unsafe extern "system" fn hook_collect_skin_overlays_alt(out_obj: usize, ped_var
                 }
             }
             let details = desired_details(slot);
-            if wants_tan(slot, details) {
+            if wants_tan(details) {
                 if LOG_SKINOV_TONE_BUDGET[si]
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                     .is_ok()
@@ -1713,31 +1671,26 @@ fn tune_mode5_delta_for_skin(delta: [f32; 3], base_chromo: [f32; 3]) -> Option<[
 const OV_GAME_SHINE_UPPER: u32 = 0x4DC3_2DB8;
 /// Sunburn of the legs, 40 %: it starts at the waist, where the upper body's (3239_37A8, 3D0D_BA36) has none.
 const OV_GAME_SUNBURN_LOWER: u32 = 0x5970_2E07;
-/// Full tan of the head, upper and lower body, 20 % each. Even as it is, but not under the dynamic tan, which replaced it on
-/// one half and came on top of it on the other.
-const OV_GAME_TAN: [u32; 3] = [0xFB86_8AB3, 0xEB27_9B01, 0x3167_B718];
 
 /// The opacity one of the game's own skin layers gets so that Lucia's halves are treated alike; `None` leaves it out.
-/// `dynamic_tan`: the tan of `tan.rs` is on.
-fn even_halves(layer: u32, pct: i32, dynamic_tan: bool) -> Option<i32> {
+fn even_halves(layer: u32, pct: i32) -> Option<i32> {
     match layer {
         OV_GAME_SHINE_UPPER => Some(pct / 2),
         OV_GAME_SUNBURN_LOWER => None,
-        l if dynamic_tan && OV_GAME_TAN.contains(&l) => None,
         _ => Some(pct),
     }
 }
 
 /// Shared helper to merge our active `(preset_hash, opacity_pct)` entries into the Xbox title's `AtArrU32`/`AtArrI32`,
 /// also remapping incompatible light-peach vulva overlays on dark skin shades.
-/// `even`: for Lucia, whether the dynamic tan is on (`even_halves`).
+/// `even`: Lucia's halves are evened out (`even_halves`).
 /// Preserves every other original entry's opacity (defaulting to `100` if `preset_ops` was null/mismatched).
 unsafe fn merge_overlay_arrays(
     presets: *const AtArrU32,
     preset_ops: *const AtArrI32,
     extra: &[(u32, i32)],
     shade: Option<BodySkinShade>,
-    even: Option<bool>,
+    even: bool,
     p_buf: &mut [u32; 144],
     o_buf: &mut [i32; 144],
 ) -> (usize, bool) {
@@ -1771,7 +1724,7 @@ unsafe fn merge_overlay_arrays(
                     remapped = true;
                 }
                 let pct = o_src.map_or(100, |s| s[i]);
-                let new_pct = even.map_or(Some(pct), |tan| even_halves(mapped, pct, tan));
+                let new_pct = if even { even_halves(mapped, pct) } else { Some(pct) };
                 remapped |= new_pct != Some(pct);
                 let Some(new_pct) = new_pct else { continue };
                 p_buf[len] = mapped;
@@ -1821,14 +1774,14 @@ unsafe extern "system" fn hook_build_skin_overlays(
         let details = effective_appearance_details(slot, desired_details(slot));
         let shade = details.effective_body_skin_shade();
         let mut extra = [(0u32, 0i32); 12];
-        let mut extra_n = collect_active_overlays_dyn(details, slot.is_male(), 0, &mut extra, crate::tan::dyn_for(slot));
+        let mut extra_n = collect_active_overlays(details, slot.is_male(), 0, &mut extra);
         append_swapped_face_carrier_overlays(slot, details, 0, &mut extra, &mut extra_n);
         if needs_mandy_native_areola_overlay(slot, shade) && extra_n < extra.len() {
             extra[extra_n] = (OV_AREOLA_FR1_NATIVE, 100);
             extra_n += 1;
         }
-        let even = (slot == CharacterSlot::Lucia).then(|| crate::tan::dyn_for(slot).is_some());
-        if extra_n > 0 || even.is_some() || matches!(shade, Some(BodySkinShade::RichBrown | BodySkinShade::DeepEbony)) {
+        let even = slot == CharacterSlot::Lucia;
+        if extra_n > 0 || even || matches!(shade, Some(BodySkinShade::RichBrown | BodySkinShade::DeepEbony)) {
             let mut p_buf = [0u32; 144];
             let mut o_buf = [100i32; 144];
             let (len, remapped) = unsafe {
@@ -1898,14 +1851,14 @@ unsafe extern "system" fn hook_build_skin_overlays_alt(
         let details = effective_appearance_details(slot, desired_details(slot));
         let shade = details.effective_body_skin_shade();
         let mut extra = [(0u32, 0i32); 12];
-        let mut extra_n = collect_active_overlays_dyn(details, slot.is_male(), 0, &mut extra, crate::tan::dyn_for(slot));
+        let mut extra_n = collect_active_overlays(details, slot.is_male(), 0, &mut extra);
         append_swapped_face_carrier_overlays(slot, details, 0, &mut extra, &mut extra_n);
         if needs_mandy_native_areola_overlay(slot, shade) && extra_n < extra.len() {
             extra[extra_n] = (OV_AREOLA_FR1_NATIVE, 100);
             extra_n += 1;
         }
-        let even = (slot == CharacterSlot::Lucia).then(|| crate::tan::dyn_for(slot).is_some());
-        if extra_n > 0 || even.is_some() || matches!(shade, Some(BodySkinShade::RichBrown | BodySkinShade::DeepEbony)) {
+        let even = slot == CharacterSlot::Lucia;
+        if extra_n > 0 || even || matches!(shade, Some(BodySkinShade::RichBrown | BodySkinShade::DeepEbony)) {
             let mut p_buf = [0u32; 144];
             let mut o_buf = [100i32; 144];
             let (len, remapped) = unsafe {
@@ -1970,15 +1923,14 @@ unsafe extern "system" fn hook_calc_overlay_layout(builder: usize, hdr_out: *mut
         return total;
     };
     let tint = swapped_face_mode4_tint(slot);
-    let head_tan = wants_head_tan(slot);
-    if tint.is_none() && !head_tan {
+    if tint.is_none() {
         return total;
     }
     if !is_valid_ptr(builder) || hdr_out.is_null() {
         return total;
     }
     let zone = unsafe { rd::<u8>(builder + 0xF3C) }.unwrap_or(u8::MAX);
-    if !(tint.is_some_and(|t| t.applies_to_zone(zone)) || (head_tan && zone == 0)) {
+    if !tint.is_some_and(|t| t.applies_to_zone(zone)) {
         return total;
     }
     let mut hdr = unsafe { std::ptr::read_unaligned(hdr_out) };
@@ -2021,15 +1973,12 @@ unsafe extern "system" fn hook_pack_mode4_overlays(
     }
 
     let details = desired_details(slot);
-    let want_tan = wants_tan(slot, details);
+    let want_tan = wants_tan(details);
     let face_tint = swapped_face_mode4_tint(slot);
-    let head_neck = head_tan_neck(slot);
     if !want_tan && face_tint.is_none() {
         return;
     }
     let pack_zone = unsafe { rd::<u8>(builder + 0xF3C) }.unwrap_or(u8::MAX);
-    // Strongest tan record of the upper zone = the dynamic one (the game's own light tan is 20%).
-    let mut upper_tan_op: Option<(f32, f32)> = None;
 
     // Count packed Mode 4 entries using the exact validity predicate in `0x140AD13EB..0x140AD1409`.
     let count = unsafe { rd::<i32>(builder + 0x7C0) }.unwrap_or(0);
@@ -2080,17 +2029,6 @@ unsafe extern "system" fn hook_pack_mode4_overlays(
             };
 
             if let Some((kind, rep)) = replacement {
-                if kind == "tan" && pack_zone == 1 {
-                    // `PackMode4Overlays` (`0x140AD13A0`): +0x10 = material strength (x opacity when the
-                    // material's `+0x5F` flag is set), +0x14 = the layer's opacity (`+0x6C`) otherwise.
-                    let op = unsafe { (entry.add(0x10) as *const f32).read_unaligned() };
-                    let op14 = unsafe { (entry.add(0x14) as *const f32).read_unaligned() };
-                    if op.is_finite() && op14.is_finite() && op > 0.0 && op14 > 0.0
-                        && upper_tan_op.is_none_or(|(o, o14)| op * op14 > o * o14)
-                    {
-                        upper_tan_op = Some((op, op14));
-                    }
-                }
                 unsafe {
                     (entry.add(0x04) as *mut f32).write_unaligned(rep[0]);
                     (entry.add(0x08) as *mut f32).write_unaligned(rep[1]);
@@ -2117,85 +2055,9 @@ unsafe extern "system" fn hook_pack_mode4_overlays(
         }
     }
 
-    if let (Some((op, op14)), Some(neck)) = (upper_tan_op, head_neck) {
-        let head_op = op * neck;
-        HEAD_TAN_OP[si].store(head_op.to_bits(), Ordering::Relaxed);
-        HEAD_TAN_OP14[si].store(op14.to_bits(), Ordering::Relaxed);
-        if LOG_HEAD_TAN_BUDGET[si].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
-            tracing::info!(
-                "vi_body [tan-head]: slot={} zone=1 upper tan op={op:.3} opacity={op14:.3} x neck {neck:.3} -> head op {head_op:.3} opacity {op14:.3} (weight {:.4})",
-                slot.display_name(),
-                head_weight(head_op, op14)
-            );
-        }
-    } else if pack_zone == 1 && want_tan && head_neck.is_some() {
-        // Zone 1 packed without a dynamic tan record: no stale head tan.
-        HEAD_TAN_OP[si].store(0, Ordering::Relaxed);
-    }
-
-    // Head: the dynamic tan as one full-skin record, folded into the swapped-face tint's record when there is one.
-    let head_tan = if pack_zone == 0 && head_neck.is_some() {
-        let op = f32::from_bits(HEAD_TAN_OP[si].load(Ordering::Relaxed));
-        let op14 = f32::from_bits(HEAD_TAN_OP14[si].load(Ordering::Relaxed));
-        if op > 0.0 && op14 > 0.0 {
-            let (_, base_chromo) = skin_base_chromo_for_slot(slot);
-            Some((tanline_delta_for_base(base_chromo), op, op14))
-        } else {
-            if LOG_HEAD_TAN_BUDGET[si].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
-                tracing::info!(
-                    "vi_body [tan-head]: slot={} zone=0 packed before the body's tan was seen: head untanned until the next skin refresh",
-                    slot.display_name()
-                );
-            }
-            None
-        }
-    } else {
-        None
-    };
-    if face_tint.is_none() {
-        if let Some((hd, hop, hop14)) = head_tan {
-            let packed_cnt = (offset_u16 >> 28) as usize;
-            let ok = packed_cnt == written + 1;
-            if ok {
-                let entry = unsafe { base_ptr.add(written * 32) };
-                unsafe {
-                    (entry.add(0x00) as *mut u32).write_unaligned(0);
-                    (entry.add(0x04) as *mut f32).write_unaligned(hd[0]);
-                    (entry.add(0x08) as *mut f32).write_unaligned(hd[1]);
-                    (entry.add(0x0C) as *mut f32).write_unaligned(hd[2]);
-                    (entry.add(0x10) as *mut f32).write_unaligned(hop);
-                    (entry.add(0x14) as *mut f32).write_unaligned(hop14);
-                    (entry.add(0x18) as *mut u32).write_unaligned(0);
-                    (entry.add(0x1C) as *mut u32).write_unaligned(0);
-                }
-            }
-            if LOG_HEAD_TAN_BUDGET[si].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
-                tracing::info!(
-                    "vi_body [tan-head]: slot={} zone=0 written={written} packed={packed_cnt} {} delta=[{:+.3},{:+.3},{:+.3}] op={hop:.3} opacity={hop14:.3} weight={:.4}",
-                    slot.display_name(),
-                    if ok { "head tan record WRITTEN" } else { "no free record (carrier missing): NOT written" },
-                    hd[0],
-                    hd[1],
-                    hd[2],
-                    head_weight(hop, hop14)
-                );
-            }
-        }
-    }
-
     if let Some(tint) = face_tint {
         let zone = pack_zone;
         let packed_cnt = (offset_u16 >> 28) as usize;
-        let tint = SwappedFaceTint {
-            delta: match head_tan.filter(|_| zone == 0) {
-                Some((hd, hop, hop14)) => {
-                    let w = head_weight(hop, hop14);
-                    [tint.delta[0] + hd[0] * w, tint.delta[1] + hd[1] * w, tint.delta[2] + hd[2] * w]
-                }
-                None => tint.delta,
-            },
-            ..tint
-        };
         if tint.applies_to_zone(zone) && packed_cnt == written + 1 {
             let entry = unsafe { base_ptr.add(written * 32) };
             unsafe {
@@ -2364,7 +2226,7 @@ unsafe extern "system" fn hook_pack_mode7_overlays(
         // When a swapped-face Mode 4 skin-tone tint injected a 1% Mode 7 carrier overlay so
         // `BuildZoneOverlayObject` would not early-exit on an empty zone, zero its roughness
         // opacity to `0.0f32` so skin gloss stays 100% untouched.
-        if (swapped_face_mode4_tint(slot).is_some() || wants_head_tan(slot)) && is_valid_ptr(builder) && !out_buf.is_null() {
+        if swapped_face_mode4_tint(slot).is_some() && is_valid_ptr(builder) && !out_buf.is_null() {
             let count = unsafe { rd::<i32>(builder + 0xC70) }.unwrap_or(0);
             if count == 1 {
                 let byte_off = (offset_packed >> 16) as usize;
@@ -2542,7 +2404,7 @@ fn write_le_f32(buf: &mut [u8], off: usize, v: f32) {
 /// Thread-safe read-only probe of the Xbox title's global texture store (`0x144F66960`).
 /// Returns `(entry_ptr, first_u32)` so diagnostic logs immediately confirm whether
 /// `CPedDecoration` streaming (`0x1425DBF90`) can resolve a `BC4_UNORM` mask hash.
-fn lookup_texture_by_hash(hash: u64) -> (usize, u32) {
+pub(crate) fn lookup_texture_by_hash(hash: u64) -> (usize, u32) {
     let b = base();
     if b == 0 || hash == 0 {
         return (0, 0);
@@ -3853,18 +3715,29 @@ unsafe extern "system" fn hook_resolve_strand_hair(
         return;
     }
 
+    if is_brows && orig_color != 0 {
+        NATURAL_HAIR_COLOR[slot_idx(slot)].store(orig_color, Ordering::Relaxed);
+    }
+
     let details = desired_details(slot);
     if details.body_hair_sig() == 0 {
         return;
     }
 
-    let want_color = if is_brows {
-        details.eyebrow_color.color_set_hash()
+    let choice = if is_brows {
+        details.eyebrow_color
     } else if is_pubic {
-        details.pubic_hair_color.color_set_hash()
+        details.pubic_hair_color
     } else {
-        details.armpit_hair_color.color_set_hash()
+        details.armpit_hair_color
     };
+    let si = slot_idx(slot);
+    let want_color = natural_or_chosen(
+        choice,
+        is_brows,
+        NATURAL_HAIR_COLOR[si].load(Ordering::Relaxed),
+        HEAD_HAIR_COLOR[si].load(Ordering::Relaxed),
+    );
 
     // For eyebrows, `MatchHead` (`want_color == 0`) leaves the Xbox title's native brow color intact.
     if is_brows && want_color == 0 {
@@ -5342,59 +5215,28 @@ mod tests {
         let (h, o) = (game.map(|g| g.0), game.map(|g| g.1));
         let p = AtArrU32 { cap: 13, count: 13, data: h.as_ptr() };
         let q = AtArrI32 { cap: 13, count: 13, data: o.as_ptr() };
-        let run = |extra: &[(u32, i32)], even: Option<bool>| {
+        let run = |extra: &[(u32, i32)], even: bool| {
             let (mut pb, mut ob) = ([0u32; 144], [100i32; 144]);
             let (n, changed) = unsafe { merge_overlay_arrays(&p, &q, extra, None, even, &mut pb, &mut ob) };
             (pb[..n].iter().copied().zip(ob[..n].iter().copied()).collect::<Vec<_>>(), changed)
         };
         let of = |v: &[(u32, i32)], l: u32| v.iter().find(|e| e.0 == l).map(|e| e.1);
         // Anyone else: as the game made it.
-        assert_eq!(run(&[], None), (game.to_vec(), false));
+        assert_eq!(run(&[], false), (game.to_vec(), false));
         // Tan off: shine 0.25 on all three (opacity x the material's strength), no sunburn at the waist, her own tan stays.
-        let (v, changed) = run(&[], Some(false));
+        let (v, changed) = run(&[], true);
         assert!(changed);
         assert_eq!(v.len(), 12);
         let shine = [(0x4DC3_2DB8, 1.0), (0xE563_72E8, 0.5), (0xB36C_4263, 0.5)].map(|(l, k)| of(&v, l).unwrap() as f32 * k);
         assert_eq!(shine, [25.0; 3]);
         assert_eq!(of(&v, 0x5970_2E07), None);
         assert_eq!((of(&v, 0xEB27_9B01), of(&v, 0x3167_B718)), (Some(20), Some(20)));
-        // Tan on: only the dynamic layers are left of the tan, at their own strength.
-        let (v, _) = run(&[(0xEB27_9B01, 60), (0x3AAA_0001, 60)], Some(true));
-        assert_eq!((of(&v, 0xEB27_9B01), of(&v, 0x3AAA_0001)), (Some(60), Some(60)));
-        assert_eq!((of(&v, 0x3167_B718), of(&v, 0xFB86_8AB3)), (None, None));
-    }
-
-    #[cfg(not(feature = "standalone"))]
-    #[test]
-    fn dynamic_head_tan_matches_the_neck_and_gets_its_carrier() {
-        let full = crate::tan_data::UPPER_LAYERS.iter().position(|l| l.layer == 0xEB27_9B01).unwrap();
-        crate::tan::set_shown_for_test(crate::tan::pack(Some((full, 75)), None));
-        let neck = head_tan_neck(CharacterSlot::Lucia).unwrap();
-        assert!((neck - 147.0 / 255.0).abs() < 0.01, "{neck}");
-        assert!(head_tan_neck(CharacterSlot::Jason).is_none());
-        let mut extra = [(0u32, 0i32); 12];
-        let mut n = 0;
-        append_swapped_face_carrier_overlays(CharacterSlot::Lucia, BodyDetails::default(), 0, &mut extra, &mut n);
-        assert_eq!(&extra[..n], &[(OV_OIL_HEAD, 1)]);
-        // An upper shape bare at the neck: no head tan, no carrier.
-        let bare = crate::tan_data::UPPER_LAYERS.iter().position(|l| l.neck < 0.01).unwrap();
-        crate::tan::set_shown_for_test(crate::tan::pack(Some((bare, 60)), None));
-        assert!(head_tan_neck(CharacterSlot::Lucia).is_none());
-        let mut n = 0;
-        append_swapped_face_carrier_overlays(CharacterSlot::Lucia, BodyDetails::default(), 0, &mut extra, &mut n);
-        assert_eq!(n, 0);
-        crate::tan::set_shown_for_test(0);
-        // Run 2026-12-26 01:26 UTC: body tan record op 1.30, opacity 0.05 (5%). The head must follow the
-        // opacity (about 0.0376 at the neck), not get 0.751 as in vi_body 724eb10c.
-        let w = head_weight(1.30 * neck, 0.05);
-        assert!((w - 0.0376).abs() < 0.001, "{w}");
-        assert!((head_weight(1.30 * neck, 1.0) - (1.30 * neck).min(1.0)).abs() < 1e-6);
     }
 
     #[test]
     fn male_tanlines_use_verified_male_overlays_never_female_bikini() {
         let mut out = [(0u32, 0i32); 12];
-        let female_only_tops = [OV_TAN_BIKINI_UP, OV_TAN_HALTER_UP, OV_TAN_CROP_UP, OV_TAN_SUNBURN_UP, 0x9FF7_9141];
+        let female_only_tops = [OV_TAN_BIKINI_UP, OV_TAN_HALTER_UP, OV_TAN_CROP_UP, 0x9FF7_9141];
 
         for style in TanlinesStyle::ALL {
             if style == TanlinesStyle::Off {
@@ -5502,6 +5344,18 @@ mod tests {
         for &b in &[149u8, 166, 189, 206] {
             assert_eq!(only_chest_hidden[(b >> 5) as usize] & (1u32 << (b & 31)), 0);
         }
+    }
+
+    #[test]
+    fn natural_hair_colour_is_the_brows_colour_not_the_dye() {
+        use super::HairColorChoice as C;
+        assert_eq!(super::natural_or_chosen(C::Natural, false, 0x11, 0x22), 0x11);
+        assert_eq!(super::natural_or_chosen(C::Natural, false, 0, 0x22), 0x22);
+        assert_eq!(super::natural_or_chosen(C::Natural, false, 0, 0), super::FALLBACK_HAIR_COLOR);
+        assert_eq!(super::natural_or_chosen(C::Natural, true, 0x11, 0x22), 0);
+        assert_eq!(super::natural_or_chosen(C::Pink, false, 0x11, 0x22), C::Pink.color_set_hash());
+        assert_eq!(C::from_u8(C::Natural.to_u8()), C::Natural);
+        assert_ne!(super::BodyDetails { pubic_hair_color: C::Natural, ..Default::default() }.body_hair_sig(), 0);
     }
 
     #[test]
@@ -5618,5 +5472,25 @@ mod tests {
             compute_swapped_face_mode4_delta([0.431, 1.000, 0.100], [0.433, 0.998, 0.101]),
             None
         );
+    }
+
+    #[test]
+    fn no_tan_style_leaves_a_line_at_the_waist() {
+        // Masks tanned at the waist (front and back) and masks bare there, measured on Lucia's body.
+        let full = [OV_TAN_BIKINI_UP, OV_TAN_HALTER_UP, OV_TAN_BIKINI_LO];
+        let pairs = [
+            (OV_TAN_BIKINI_UP, OV_TAN_BIKINI_LO),
+            (OV_TAN_HALTER_UP, OV_TAN_BIKINI_LO),
+            (OV_TAN_TANK_UP, OV_TAN_SHORTS_LO),
+            (OV_TAN_CROP_UP, OV_TAN_SHORTS_LO),
+            (OV_TAN_SUNBURN_UP, OV_TAN_SUNBURN_LO),
+            (OV_TAN_MALE_SHIRTLESS_UP, OV_TAN_MALE_TRUNKS_LO),
+            (OV_TAN_MALE_SHIRTLESS_UP, OV_TAN_MALE_BOARDSHORTS_LO),
+            (OV_TAN_MALE_TSHIRT_UP, OV_TAN_SHORTS_LO),
+            (OV_TAN_MALE_SUNBURN_UP, OV_TAN_MALE_SUNBURN_LO),
+        ];
+        for (up, lo) in pairs {
+            assert_eq!(full.contains(&up), full.contains(&lo), "{up:#010x} + {lo:#010x}");
+        }
     }
 }

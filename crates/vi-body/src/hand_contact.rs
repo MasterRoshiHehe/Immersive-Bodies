@@ -282,6 +282,47 @@ impl Surface {
         (s.reach < 0.5).then_some(s)
     }
 
+    /// `cap` at `ends`: her own hands by the skin's facing (`touch`), somebody's body by the distance from its middle.
+    pub(crate) fn meets(&self, at: Vec3, off: Vec3, cap: &Capsule, ends: [Vec3; 2]) -> Option<(Vec3, f32, f32)> {
+        if (cap.id as usize) < CAPSULES {
+            return self.touch(at, off, ends, cap.r);
+        }
+        self.touch_solid(at, off, ends, cap.r)
+    }
+
+    /// As `touch`, for a part far wider than the skin's points stand apart (a chest, a thigh): `touch` looks for the
+    /// part's middle line straight out from a point and would fall between them. The way out leads from that line.
+    fn touch_solid(&self, at: Vec3, off: Vec3, ends: [Vec3; 2], r: f32) -> Option<(Vec3, f32, f32)> {
+        let [a, b] = ends;
+        let (c, _) = closest(at.add(off).add(self.mid), a, b);
+        if c.dist(at.add(off).add(self.mid)) > self.reach + r {
+            return None;
+        }
+        let mut best: Option<(Vec3, f32, f32)> = None;
+        for i in 0..self.n {
+            let follow = self.follow[i];
+            if follow < MIN_FOLLOW {
+                continue;
+            }
+            let p = at.add(self.rel[i]).add(off.scale(follow));
+            let (c, t) = closest(p, a, b);
+            let v = c.sub(p);
+            let d = v.len();
+            // The line behind the skin is a part that came through her: it is not pushed further in.
+            if d >= r || d < 1e-4 || v.dot(self.face[i]) <= 0.0 {
+                continue;
+            }
+            let need = (r - d) / follow;
+            if best.is_none_or(|b| need > b.1) {
+                best = Some((v.scale(-1.0 / d), need, t));
+            }
+        }
+        if self.gives > 0.0 {
+            return best.map(|(n, need, t)| (n, need * (1.0 - self.gives), t)).filter(|_| self.gives < 0.98);
+        }
+        best
+    }
+
     /// How far the capsule `ends`/`r` is in the skin while the spring bone is at `at` and has swung `off`: the way
     /// the swing must go to get the skin out (away from the hand), how far it must go, and where along the capsule.
     /// The point that needs the most counts. Skin that hardly swings (ribs, thighs) is not pushed: a hand there does
@@ -406,6 +447,9 @@ pub(crate) struct Capsule {
 
 /// "right hand's index tip" for a capsule id.
 pub(crate) fn capsule_name(id: u8) -> String {
+    if id as usize >= CAPSULES {
+        return crate::others::part_name(id);
+    }
     let (side, k) = (id as usize / PIECES.len(), id as usize % PIECES.len());
     format!("{} {}", if side == 0 { "left" } else { "right" }, PIECES.get(k).map_or("?", |p| p.name))
 }
@@ -662,6 +706,27 @@ mod tests {
         assert!((soft[0] - 0.6 * plain[0]).abs() < 1e-6 && (soft[1] - 0.6 * plain[1]).abs() < 1e-6, "{plain:?} {soft:?}");
         s.gives = 1.0;
         assert!(s.touch(z, z, deep, 0.009).is_none(), "two things that push one breast would push it twice");
+    }
+
+    #[test]
+    fn a_wide_body_part_is_felt_wherever_it_comes_from() {
+        use crate::soft_points::POSED;
+        let posed = bone_from(&POSED);
+        let table: Vec<bool> = (0..SKIN_BONES.len() as u8).map(swings(0)).collect();
+        let s = Surface::new(SOFT[0], Vec3::ZERO, &posed, move |b: u8| table[b as usize], None).unwrap();
+        let moving: Vec<usize> = (0..s.n).filter(|&k| s.follow[k] >= MIN_FOLLOW).collect();
+        // A chest-wide part, its surface 2 cm into the breast's outermost point along each moving point's facing.
+        for &i in &moving {
+            let way = s.face[i];
+            let outer = *moving.iter().max_by(|&&a, &&b| s.rel[a].dot(way).total_cmp(&s.rel[b].dot(way))).unwrap();
+            let middle = s.rel[outer].add(way.scale(0.10));
+            let side = way.cross(Vec3::new(0.3, 0.5, 0.8));
+            let side = side.scale(0.2 / side.len());
+            let ends = [middle.sub(side), middle.add(side)];
+            let cap = Capsule { was: ends, now: ends, r: 0.12, id: CAPSULES as u8 };
+            let (n, need, _) = s.meets(Vec3::ZERO, Vec3::ZERO, &cap, ends).expect("felt");
+            assert!(need >= 0.019 && n.dot(way) < 0.0, "{i}: {need} {}", n.dot(way));
+        }
     }
 
     #[test]

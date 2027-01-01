@@ -165,6 +165,17 @@ pub extern "C" fn vi_body_top_size(drawable: u64) -> f32 {
     item.map_or(1.0, breast_support::size_of)
 }
 
+/// For ogc-cloth, from any thread: what is set for the garment with this drawable on how it gets smaller
+/// ([`crate::top_press::fit::Tune::pack`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn vi_body_top_fit2(drawable: u64) -> u64 {
+    tune_of_drawable(drawable as usize).pack()
+}
+
+pub(crate) fn tune_of_drawable(drawable: usize) -> crate::top_press::fit::Tune {
+    item_of(drawable).map_or_else(Default::default, breast_support::tune_of)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

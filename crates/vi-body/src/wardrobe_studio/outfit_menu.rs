@@ -10,6 +10,7 @@
 //! that the game does not leave on is given up, and the player is told. As in the game's wardrobe, what the player only
 //! looks at ([`Menu::trial`]) is on the stand-in alone.
 
+use crate::top_press::fit::Tune;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -76,6 +77,10 @@ pub(super) const SHAPE: [(&str, &str, WardrobeRowKind); breast_support::SLIDERS.
 
 /// The slider below a worn top that makes it smaller or bigger, by its place after those of [`SHAPE`].
 const TOP_SIZE: usize = SHAPE.len();
+/// After it, how a smaller size gets there (`breast_support::TUNES`).
+const TUNE: usize = TOP_SIZE + 1;
+const TUNE_NAMES: [&str; 4] = ["Neckline Drop", "Hem Rise", "Cup Narrowing", "Closeness"];
+const LAST_SLIDER: usize = TUNE + TUNE_NAMES.len() - 1;
 const BRIDGE: &str = "Straight Between Breasts";
 
 static BOOK: Mutex<Option<OutfitBook>> = Mutex::new(None);
@@ -1160,6 +1165,7 @@ impl Menu {
                 self.shape(&self.shaped(item)?, k, to);
             }
             ("reset", Some(Row::Slider(item, TOP_SIZE))) => breast_support::set_top_size(&self.shaped(item)?, None),
+            ("reset", Some(Row::Slider(item, k))) if k >= TUNE => breast_support::set_tune(&self.shaped(item)?, k - TUNE, None),
             ("reset", Some(Row::Slider(item, k))) => breast_support::set(&self.shaped(item)?, SHAPE[k].0, None),
             ("step", Some(Row::Bridge(item))) => {
                 let (piece, is) = (self.shaped(item)?, bridged(item)?);
@@ -1845,6 +1851,10 @@ impl Menu {
             let value = if her { 1.0 } else { breast_support::top_size_of(&piece) };
             return Some(Slider { value, min, max, steps: [0.01, 0.05, 0.1], ends: "Small|Loose" });
         }
+        if k >= TUNE {
+            let value = if her { 1.0 } else { breast_support::tune_part_of(&piece, k - TUNE) };
+            return Some(Slider { value, min: 0.0, max: Tune::MOST, steps: [0.05, 0.1, 0.25], ends: "None|Double" });
+        }
         let (key, _, kind) = SHAPE[k];
         let mut s = race_menu::slider(kind, &mut breast_support::body())?;
         if key == breast_support::SAG && !her {
@@ -1889,6 +1899,7 @@ impl Menu {
             // No minus zero.
             match SHAPE.get(k) {
                 Some((key, ..)) => breast_support::set(piece, key, Some(to + 0.0)),
+                None if k >= TUNE => breast_support::set_tune(piece, k - TUNE, Some(to + 0.0).filter(|x| *x != 1.0)),
                 None => breast_support::set_top_size(piece, Some(to).filter(|x| *x != 1.0)),
             }
         }
@@ -1922,7 +1933,8 @@ impl Menu {
         let (s, her) = (self.slider(item, k)?, self.slider_or(item, k, true)?);
         let was = *self.shapes.borrow_mut().entry((item, k)).or_insert(s.value);
         let percent = s.value * 100.0 + 0.0;
-        let (name, is_morph) = SHAPE.get(k).map_or(("Top Size", false), |(_, name, kind)| (*name, matches!(kind, WardrobeRowKind::Morph(..))));
+        let other = k.checked_sub(TUNE).map_or("Top Size", |t| TUNE_NAMES[t]);
+        let (name, is_morph) = SHAPE.get(k).map_or((other, false), |(_, name, kind)| (*name, matches!(kind, WardrobeRowKind::Morph(..))));
         let value = if is_morph { format!("{percent:+.0}%") } else { format!("{percent:.0}%") };
         let flags = if (was - s.value).abs() > 1e-5 { "c" } else { "" };
         let mut line = Line::new(Row::Slider(item, k), tab, heading, name, value, 'n', flags);
@@ -1949,6 +1961,10 @@ impl Menu {
             }
             if let Some(piece) = self.shaped(item) {
                 out.extend(self.slider_row(item, TOP_SIZE, tab, "Pieces"));
+                // Only a smaller top has a way to set.
+                if breast_support::top_size_of(&piece) < 1.0 {
+                    out.extend((TUNE..=LAST_SLIDER).filter_map(|k| self.slider_row(item, k, tab, "Pieces")));
+                }
                 if let Some(is) = bridged(item) {
                     let value = if is { "ON" } else { "OFF" };
                     out.push(Line::new(Row::Bridge(item), tab, "Pieces", BRIDGE, value.to_owned(), 't', ""));
@@ -2333,7 +2349,7 @@ impl Row {
             "v" => Self::Style(hex()?),
             "s" => {
                 let (item, k) = rest.split_once('.')?;
-                Self::Slider(u32::from_str_radix(item, 16).ok()?, k.parse().ok().filter(|k| *k <= TOP_SIZE)?)
+                Self::Slider(u32::from_str_radix(item, 16).ok()?, k.parse().ok().filter(|k| *k <= LAST_SLIDER)?)
             }
             "g" => Self::Bridge(hex()?),
             "h" => Self::HerOwn(hex()?),
@@ -2626,6 +2642,29 @@ mod tests {
         assert_eq!((size(m), m.slider(200, 1).unwrap().value), (0.5 + 0.05, 0.5));
         do_it(m, &format!("reset\t{id}"));
         assert_eq!(size(m), 1.0);
+        breast_support::tests::forget(&[200]);
+    }
+
+    #[test]
+    fn a_small_top_has_rows_of_its_own_on_how_it_gets_smaller() {
+        let _g = alone();
+        let _p = physics_presets::tests::alone();
+        let mut h = Heap::default();
+        let m = &mut menu(&mut h);
+        breast_support::tests::forget(&[200]);
+        breast_support::tests::support(200, 0.0);
+        do_it(m, &format!("tab\t{}", m.tabs().len() - 1));
+        let id = format!("s000000c8.{TUNE}");
+        assert_eq!(line(m, &id), "", "as made there is no way to set");
+        do_it(m, &format!("set\ts000000c8.{TOP_SIZE}\t0.5"));
+        assert!(line(m, &id).contains("\tNeckline Drop\t100%\t"), "{}", line(m, &id));
+        do_it(m, &format!("set\t{id}\t1.5"));
+        assert_eq!((m.slider(200, TUNE).unwrap().value, breast_support::tune_of(200).neck), (1.5, 1.5));
+        // Its own as the size is: the reset of the breast sliders leaves it.
+        do_it(m, "act\th000000c8\t");
+        assert_eq!(breast_support::tune_of(200).neck, 1.5);
+        do_it(m, &format!("reset\t{id}"));
+        assert_eq!(breast_support::tune_of(200), Tune::default());
         breast_support::tests::forget(&[200]);
     }
 

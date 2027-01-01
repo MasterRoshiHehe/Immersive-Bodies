@@ -94,6 +94,13 @@ pub(super) fn close_page(now: u64) {
     wardrobe_naked::on_wardrobe_exit(now);
 }
 
+/// Leaves a shop's page, the mirror's, as its own back button does. The wardrobe is not touched.
+pub(super) fn leave_shop_page() {
+    if can_send() {
+        send(EV_ITEM_SELECTED, 0, HK_EXIT_LO);
+    }
+}
+
 /// The page's list component. Its rows are not in it but in a list that it points to.
 const LIST_FIELD: usize = 0x110;
 

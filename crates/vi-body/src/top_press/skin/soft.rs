@@ -88,6 +88,14 @@ const INTO: f32 = 0.005;
 const CLOTH: f32 = 0.004;
 /// Where her arms move a breast the cloth goes along, this far at most (metres): it is no wall to that.
 const GOES_ALONG: f32 = 0.10;
+/// The room ogc-cloth tells under a tight top: how far a place takes it from a point told about, how much room is left
+/// where there is no top, the least there is, and how soon more room is believed (less is at once), in seconds.
+const TOLD_REACH: f32 = 0.025;
+const NO_TOP: f32 = 0.06;
+const LEAST_ROOM: f32 = 0.001;
+const OPENS_S: f32 = 0.15;
+/// Only a top that holds at least this much is taken at its word: a tight one.
+const TIGHT: f32 = 0.9;
 /// The skin moves freely from so far beside the cloth on.
 const BESIDE: (f32, f32) = (0.004, 0.024);
 /// Under cloth her skin moves by this share of what it does bare: under a loose top, under one that holds it.
@@ -177,6 +185,72 @@ fn tuck(c: &Cell) -> f32 {
 /// The ways of a mesh with that.
 pub(super) fn tucked(level: &Level, way: &[V], tucks: &[f32]) -> Vec<V> {
     way.iter().enumerate().map(|(i, w)| match tucks.get(i) { Some(t) if *t > 0.0 => add(*w, level.places[i].1, -t), _ => *w }).collect()
+}
+
+/// What ogc-cloth says of a tight top, brought to the places of her mesh.
+#[derive(Default)]
+struct Told {
+    words: Vec<u32>,
+    /// The outfit and the count of points `near` is for.
+    of: (u32, usize),
+    /// Of each place, the points told about around it, the nearest first, and how much each counts.
+    near: Vec<Vec<(u32, f32)>>,
+    /// The room over each place. Empty: nothing is told.
+    room: Vec<f32>,
+}
+
+impl Told {
+    /// `words`: as [`super::super::other::wall`] gives them. `places`: her mesh as made, and whether each place is soft.
+    fn take(&mut self, places: &[(V, V)], soft: &[f32], seconds: f32) {
+        let Some((id, points)) = self.words.split_first() else { return };
+        let n = points.len() / 4;
+        let point = |k: usize| -> V { std::array::from_fn(|e| f32::from_bits(points[4 * k + e])) };
+        if self.of != (*id, n) || self.near.len() != places.len() {
+            let all: Vec<V> = (0..n).map(point).collect();
+            self.near = places.iter().zip(soft).map(|(p, s)| {
+                if *s <= 0.0 { return Vec::new() }
+                let mut near: Vec<(u32, f32)> = all.iter().enumerate().filter_map(|(k, a)| {
+                    let d = long(sub(*a, p.0));
+                    (d < TOLD_REACH).then_some((k as u32, d))
+                }).collect();
+                near.sort_by(|a, b| a.1.total_cmp(&b.1));
+                near.truncate(4);
+                near.into_iter().map(|(k, d)| (k, 1.0 / (d * d + 1e-6))).collect()
+            }).collect();
+            self.of = (*id, n);
+            self.room.clear();
+        }
+        self.room.resize(places.len(), NO_TOP);
+        let by = 1.0 - (-seconds / OPENS_S).exp();
+        for (room, near) in self.room.iter_mut().zip(&self.near) {
+            // A top lies over it when one lies over the nearest point.
+            let at = |k: u32| f32::from_bits(points[4 * k as usize + 3]);
+            let to = if near.first().is_some_and(|f| at(f.0) < NO_TOP) {
+                let (all, by) = near.iter().filter(|f| at(f.0) < NO_TOP).fold((0.0, 0.0), |a, f| (a.0 + at(f.0) * f.1, a.1 + f.1));
+                (all / by).max(LEAST_ROOM)
+            } else {
+                NO_TOP
+            };
+            *room = if to < *room { to } else { *room + (to - *room) * by };
+        }
+    }
+
+    /// Asks again.
+    fn ask(&mut self, places: &[(V, V)], soft: &[f32], seconds: f32) {
+        if crate::jiggle::config().live_wall && super::super::other::wall(&mut self.words) {
+            self.take(places, soft, seconds);
+        } else {
+            self.room.clear();
+        }
+    }
+
+    /// How far out a place can go: `guess` from the top as made, and under a tight one no farther than what is told.
+    fn over(&self, i: usize, guess: f32, holds: f32) -> f32 {
+        match self.room.get(i) {
+            Some(room) if *room < NO_TOP && holds >= TIGHT => guess.min(*room),
+            _ => guess,
+        }
+    }
 }
 
 /// How far out a place can go before the cloth over it, or at the edge beside it, holds it. `out`: how far out the top has it already.
@@ -412,6 +486,8 @@ struct Tissue {
     shown: Vec<f32>,
     /// How far out a place can go in the mesh as made before cloth holds it.
     wall: Vec<f32>,
+    /// The same under a tight top as ogc-cloth draws it.
+    told: Told,
     /// How much deeper each place lies, under cloth, what that becomes, and whether it is on its way there.
     tuck: Vec<f32>,
     tucks: Vec<f32>,
@@ -478,6 +554,7 @@ impl Tissue {
             self.shows.clone_from(&self.shown);
         }
         self.wall = if look.cells.len() == n { look.cells.iter().zip(still).zip(&l.places).map(|((c, w), p)| wall(c, dot(*w, p.1))).collect() } else { vec![f32::MAX; n] };
+        self.told.ask(&l.places, &body.soft, look.seconds);
         let by = 1.0 - (-look.seconds / FREES_S).exp();
         self.free.iter_mut().zip(&self.frees).chain(self.shows.iter_mut().zip(&self.shown)).for_each(|(f, to)| *f = if (to - *f).abs() < 0.01 { *to } else { *f + (to - *f) * by });
         // What is worked out now is seen a frame later: the hands are taken where they will be by then.
@@ -823,7 +900,7 @@ impl Tissue {
             body.holds[i].iter().filter(|h| h.1 > 0.0).for_each(|(b, share)| place.add(&bones[*b as usize], *share));
             let way = place.inverse().map_or([0.0; 3], |p| p.way(add(own[i], self.way[i], 1.0))).map(|v| v * self.shows[i]);
             let n = body.level.places[i].1;
-            let way = add(way, n, held(dot(way, n), self.wall[i] + GOES_ALONG * moved) - dot(way, n));
+            let way = add(way, n, held(dot(way, n), self.told.over(i, self.wall[i] + GOES_ALONG * moved, self.of.as_ref().and_then(|c| c.get(i)).map_or(-1.0, |c| c.holds))) - dot(way, n));
             if long(way) < FARTHEST { way } else { way.map(|v| v * FARTHEST / long(way)) }
         }).collect()
     }
@@ -1423,5 +1500,33 @@ mod tuck_tests {
         assert_eq!(tuck(&cell(false, TUCKS.1, 1.0)), 0.0);
         assert_eq!(tuck(&super::super::super::shape::FREE), 0.0);
         assert!((tuck(&cell(true, 0.05, 2.0)) - TUCK.0 / 2.0).abs() < 1e-6, "as deep as shown, however much she has grown");
+    }
+}
+
+#[cfg(test)]
+mod told_tests {
+    use super::*;
+
+    #[test]
+    fn a_tight_top_that_is_told_holds_the_skin() {
+        let places = [([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), ([0.5, 0.0, 0.0], [0.0, 0.0, 1.0])];
+        let mut told = Told::default();
+        let say = |room: f32| [7, 0.0f32.to_bits(), 0.0f32.to_bits(), 0.01f32.to_bits(), room.to_bits()].to_vec();
+        told.words = say(0.005);
+        told.take(&places, &[1.0, 1.0], 0.025);
+        // Under the top: no farther than the cloth. Far from any point told: as guessed.
+        assert_eq!((told.over(0, 0.013, 1.0), told.over(1, 0.013, 1.0), told.over(0, 0.002, 1.0)), (0.005, 0.013, 0.002));
+        // Skin never gets past it, however hard it is thrown, and going in is as before.
+        assert!(held(0.1, told.over(0, 0.013, 1.0)) <= 0.005);
+        assert_eq!(held(-0.01, told.over(0, 0.013, 1.0)), -0.01);
+        // A loose top is left to the guess.
+        assert_eq!(told.over(0, 0.013, 0.65), 0.013);
+        // Less room is taken at once, more over a moment.
+        told.words = say(0.003);
+        told.take(&places, &[1.0, 1.0], 0.025);
+        assert_eq!(told.over(0, 0.013, 1.0), 0.003);
+        told.words = say(0.009);
+        told.take(&places, &[1.0, 1.0], 0.025);
+        assert!(told.over(0, 0.013, 1.0) > 0.003 && told.over(0, 0.013, 1.0) < 0.009);
     }
 }

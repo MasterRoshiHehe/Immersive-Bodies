@@ -66,10 +66,31 @@ const BELLY: [(u8, f32); 39] = [
 ];
 
 /// Her front and sides over a hem as high as `hem`. One can look up there where ogc-cloth leaves out what closes a short top on
-/// the inside. What lies below the hem other clothes cover, and it stays left out.
+/// the inside, and the front of a short shirt goes up over her breasts. A region that reaches a little below the hem is shown too.
 pub fn belly(hem: f32) -> Regions {
     let mut out = Regions::default();
-    BELLY.iter().filter(|b| b.1 > hem).for_each(|b| out[usize::from(b.0 / 64)] |= 1 << (b.0 % 64));
+    BELLY.iter().filter(|b| b.1 > hem - 0.04).for_each(|b| out[usize::from(b.0 / 64)] |= 1 << (b.0 % 64));
+    out
+}
+
+/// Regions of her back, and how high the middle of each is.
+const BACK: [(u8, f32); 53] = [
+    (70, 0.229), (71, 0.205), (72, 0.195), (78, 0.027), (79, 0.019), (80, 0.438),
+    (83, 0.436), (84, 0.436), (86, 0.432), (88, 0.427), (89, 0.409), (90, 0.396),
+    (91, 0.376), (92, 0.319), (93, 0.281), (94, 0.262), (95, 0.235), (96, 0.419),
+    (97, 0.404), (98, 0.380), (99, 0.356), (100, 0.310), (101, 0.303), (102, 0.270),
+    (103, 0.422), (104, 0.356), (105, 0.201), (106, 0.197), (107, 0.181), (108, 0.148),
+    (109, 0.175), (110, 0.121), (111, 0.104), (112, 0.092), (113, 0.055), (114, 0.021),
+    (115, 0.005), (127, 0.436), (129, 0.325), (130, 0.293), (131, 0.259), (132, 0.263),
+    (133, 0.226), (143, 0.302), (157, 0.231), (158, 0.375), (182, 0.327), (184, 0.413),
+    (185, 0.394), (198, 0.325), (222, 0.331), (224, 0.410), (225, 0.368),
+];
+
+/// Her back over a hem as high as `hem`. A short top that rides up leaves it in the open, with what it covers as made left out.
+/// A region that reaches a little below the hem is shown too.
+pub fn back(hem: f32) -> Regions {
+    let mut out = Regions::default();
+    BACK.iter().filter(|b| b.1 > hem - 0.04).for_each(|b| out[usize::from(b.0 / 64)] |= 1 << (b.0 % 64));
     out
 }
 
@@ -145,7 +166,8 @@ const UNDIES: u32 = 0x768B_C00A;
 const SWIMSUITS: u32 = 0x1FA3_2872;
 const TIGHTS: u32 = 0x4E34_7DC1;
 
-/// What the bottom she wears leaves out, while ogc-cloth has a skirt slid down (`ogc_cloth_slid`): that skin is to be drawn.
+/// What the skirt she wears leaves out: always, since a skirt swings and goes up and her seat and legs are to be whole
+/// under it. While ogc-cloth has a bottom slid down (`ogc_cloth_slid`), what pants and shorts leave out as well.
 fn slid(ped: usize) -> Regions {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     type Ask = unsafe extern "system" fn() -> i32;
@@ -154,21 +176,81 @@ fn slid(ped: usize) -> Regions {
         let host = GetModuleHandleA(c"ogc-cloth.asi".as_ptr().cast());
         !host.is_null() && GetProcAddress(host, c"ogc_cloth_slid".as_ptr().cast()).is_some_and(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Ask>(f)() != 0)
     };
-    if down {
-        // Pants, shorts, skirts.
-        for p in crate::wardrobe_naked::worn_pieces(ped).iter().filter(|p| p.item != 0 && [0x1D4C_528A, 0x9173_11A8, 0xA0E3_AB7F].contains(&p.slot)) {
-            let more = crate::open_chest::hides(p.item);
-            (0..4).for_each(|i| out[i] |= more[i]);
-        }
+    // Skirts; pants, shorts.
+    let slots: &[u32] = if down { &[0xA0E3_AB7F, 0x1D4C_528A, 0x9173_11A8] } else { &[0xA0E3_AB7F] };
+    for p in crate::wardrobe_naked::worn_pieces(ped).iter().filter(|p| p.item != 0 && slots.contains(&p.slot)) {
+        let more = crate::open_chest::hides(p.item);
+        (0..4).for_each(|i| out[i] |= more[i]);
     }
     out
 }
 
-/// What a towel she wears leaves out, when it is worn smaller than made: its hem goes up, and she is there below it.
+/// Socks, a part of their own under a shoe.
+const SOCKS: u32 = 0x7B42_0F92;
+/// The regions of her legs and feet that lie on one side only (feet_fr1_000_nude_cull): none below the knee crosses over.
+const LEFT: Regions = [0xF000_0000_0800_00C0, 0x07FF_C000_7FE7_81BF, 0x0000_0000_0000_001E, 0x0000_003F_80F4_0000];
+const RIGHT: Regions = [0x0000_0000_1000_0300, 0, 0xFE00_03FF_3C0D_FF80, 0x03F8_0F40_0000_F03F];
+
+/// Her ankle and foot on either side: the regions that begin less than 0.2 m above the sole.
+const FOOT_LEFT: Regions = [0, 0x0780_0000_0000_01A0, 0, 0x0000_003F_80F4_0000];
+const FOOT_RIGHT: Regions = [0, 0, 0x0000_0000_000D_0000, 0x03F8_0F40_0000_003C];
+
+/// What is drawn of a leg out of its shoe, on her legs and on her socks or tights: the whole side. What the boot names is
+/// not all that stays hidden with it (toes, heel and a ring above the ankle stayed cut). Below the ankle only socks and
+/// tights count as covering it, since other pieces name those regions for ways they are not worn; above, any of them.
+fn out_of_shoe(over: &Regions, rest: &Regions, mask: i32) -> (Regions, Regions) {
+    let feet = of_side(&std::array::from_fn(|i| FOOT_LEFT[i] | FOOT_RIGHT[i]), mask);
+    let under = of_side(&[!0; 4], mask);
+    (std::array::from_fn(|i| (under[i] & !rest[i] & !feet[i]) | (feet[i] & !over[i])), under)
+}
+
+/// Of what her footwear leaves out, the part on the sides of `mask` (bit 1 left, bit 2 right).
+fn of_side(footwear: &Regions, mask: i32) -> Regions {
+    std::array::from_fn(|i| footwear[i] & ((if mask & 1 != 0 { LEFT[i] } else { 0 }) | (if mask & 2 != 0 { RIGHT[i] } else { 0 })))
+}
+
+/// The foot that is out of its shoe while ogc-cloth does not draw it (`ogc_cloth_shoes_off`): what her footwear leaves out on
+/// that side, and of it what nothing else she wears leaves out, which is bare skin.
+fn unshod(ped: usize) -> (Regions, Regions) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    type Ask = unsafe extern "system" fn() -> i32;
+    let off = unsafe {
+        let host = GetModuleHandleA(c"ogc-cloth.asi".as_ptr().cast());
+        if host.is_null() { 0 } else { GetProcAddress(host, c"ogc_cloth_shoes_off".as_ptr().cast()).map_or(0, |f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Ask>(f)()) }
+    };
+    if off == 0 || crate::rva::local_player_ped() != Some(ped) {
+        return Default::default();
+    }
+    let [mut over, mut rest] = [Regions::default(); 2];
+    let mut named = Vec::new();
+    for p in crate::wardrobe_naked::worn_pieces(ped).iter().filter(|p| p.item != 0) {
+        let more = crate::open_chest::hides(p.item);
+        let footwear = [0xD7C6_BADD, 0x777E_C6EF].contains(&p.slot);
+        let feet: u32 = (0..4).map(|i| (more[i] & (FOOT_LEFT[i] | FOOT_RIGHT[i])).count_ones()).sum();
+        if feet != 0 {
+            named.push((p.slot, p.item, feet));
+        }
+        (0..4).for_each(|i| {
+            if !footwear {
+                rest[i] |= more[i];
+                if [TIGHTS, SOCKS].contains(&p.slot) {
+                    over[i] |= more[i];
+                }
+            }
+        });
+    }
+    static SAID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    if SAID.swap(off, std::sync::atomic::Ordering::Relaxed) != off {
+        tracing::info!("vi_body [shoe]: foot mask {off} is out; (slot, item, foot regions named) {named:x?}");
+    }
+    out_of_shoe(&over, &rest, off)
+}
+
+/// What a towel she wears leaves out. It hangs from her as cloth and stands open at its top and hem: she is all there under it.
 fn under_hem(ped: usize) -> Regions {
     let mut out = Regions::default();
     let worn = crate::wardrobe_naked::worn_pieces(ped);
-    for p in worn.iter().filter(|p| p.item != 0 && p.slot == crate::wardrobe_naked::TOWEL_SLOT && crate::breast_support::size_of(p.item) < 1.0) {
+    for p in worn.iter().filter(|p| p.item != 0 && p.slot == crate::wardrobe_naked::TOWEL_SLOT) {
         let more = crate::open_chest::hides(p.item);
         (0..4).for_each(|i| out[i] |= more[i]);
     }
@@ -184,14 +266,16 @@ pub fn show(ped: usize, bare: &Regions) -> Option<u32> {
     let hem = under_hem(ped);
     // Her legs and seat, where clothes that have moved since no longer are.
     let below: Regions = std::array::from_fn(|i| slid[i] | hem[i]);
-    if at.is_none() && *bare == Regions::default() && below == Regions::default() {
+    let (foot, under) = unshod(ped);
+    if at.is_none() && *bare == Regions::default() && below == Regions::default() && under == Regions::default() {
         return None;
     }
-    let upper: Regions = std::array::from_fn(|i| bare[i] | slid[i]);
+    let upper: Regions = std::array::from_fn(|i| bare[i] | slid[i] | hem[i]);
     let mut lists: Vec<(usize, Regions)> = left_out(ped, SLOT_BODYUPPERS).unwrap_or_default().into_iter().map(|a| (a, upper)).collect();
-    if below != Regions::default() || at.is_some() {
+    if below != Regions::default() || under != Regions::default() || at.is_some() {
         // The skirt cuts away what lies below it: her skin, and also her underwear, swimwear or tights. Below a towel's hem only her skin is drawn.
-        for (slot, shown) in [(SLOT_BODYLOWERS, below), (UNDIES, slid), (SWIMSUITS, slid), (TIGHTS, slid)] {
+        let with = |a: Regions, b: Regions| -> Regions { std::array::from_fn(|i| a[i] | b[i]) };
+        for (slot, shown) in [(SLOT_BODYLOWERS, with(below, foot)), (UNDIES, slid), (SWIMSUITS, slid), (TIGHTS, with(slid, under)), (SOCKS, under)] {
             lists.extend(left_out(ped, slot).unwrap_or_default().into_iter().map(|a| (a, shown)));
         }
     }
@@ -244,6 +328,27 @@ mod tests {
     }
 
     #[test]
+    fn a_foot_out_of_its_shoe_shows_its_own_side_only() {
+        let both: Regions = std::array::from_fn(|i| LEFT[i] | RIGHT[i]);
+        assert!((0..4).all(|i| LEFT[i] & RIGHT[i] == 0));
+        assert_eq!(of_side(&both, 1), LEFT);
+        assert_eq!(of_side(&both, 2), RIGHT);
+        assert_eq!(of_side(&both, 3), both);
+        assert_eq!(of_side(&both, 0), Regions::default());
+    }
+
+    #[test]
+    fn a_leg_out_of_its_shoe_is_whole() {
+        let both: Regions = std::array::from_fn(|i| FOOT_LEFT[i] | FOOT_RIGHT[i]);
+        assert!((0..4).all(|i| FOOT_LEFT[i] & !LEFT[i] == 0 && FOOT_RIGHT[i] & !RIGHT[i] == 0));
+        let none = Regions::default();
+        assert_eq!(out_of_shoe(&none, &none, 1), (LEFT, LEFT), "nothing else worn: all of that side, whatever the boot names");
+        assert_eq!(out_of_shoe(&none, &both, 1), (LEFT, LEFT), "odd names do not keep the foot cut");
+        assert_eq!(out_of_shoe(&LEFT, &LEFT, 1), (none, LEFT), "socks and what covers her shin keep it hidden");
+        assert_eq!(out_of_shoe(&none, &none, 0), (none, none));
+    }
+
+    #[test]
     fn what_a_lower_edge_leaves_is_bare() {
         let (made, low) = ([sheet(0.40)], [sheet(0.28)]);
         assert_eq!(bare(&made, &made), Regions::default(), "as made nothing is");
@@ -276,6 +381,9 @@ mod tests {
         assert_eq!((n(-0.1), n(0.3)), (BELLY.len() as u32, 0));
         assert!(n(0.05) > n(0.12) && n(0.12) > n(0.16));
         assert!((0..4).all(|i| belly(0.12)[i] & !belly(0.05)[i] == 0));
+        // Her lower back too, left and right of the spine.
+        let has = |hem: f32, r: usize| back(hem)[r / 64] >> (r % 64) & 1 == 1;
+        assert!([71, 72, 108].iter().all(|&r| has(0.15, r)) && !has(0.15, 115));
     }
 
     #[test]

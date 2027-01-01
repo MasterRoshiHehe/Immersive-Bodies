@@ -3,6 +3,7 @@
 All builds are on top of [VICBBE](https://github.com/Fkuloff/VICBBE) 1.5.3 by fxceless. Each build is one commit, newest first.
 All of it is vibecoded with Claude.
 
+- **100**: Breasts collide with other bodies, new sag shape, small-top settings, reworked string bikinis and towel, legs whole under skirts, tan lines removed, bug report button for testers. Goes with Immersive Clothing 0.3.78. Not tried in game.
 - **99**: Narrower bikini cups centred on the nipples, breasts pressed further to the middle. Goes with Immersive Clothing 0.3.33. Not tried in game.
 - **98**: Lucia keeps her top fit, sag, physics and squeeze while Jason is played. Not tried in game.
 - **97**: Smaller bikini cups and more squeeze. Goes with Immersive Clothing 0.3.28.

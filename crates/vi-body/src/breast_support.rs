@@ -24,6 +24,7 @@ use std::time::SystemTime;
 use body_core::{BodyGender, BodyPreset};
 
 use crate::skin_room::Motion;
+use crate::top_press::fit::Tune;
 use crate::wardrobe_naked::WornPiece;
 
 /// Of the slider and the file: 0 holds nothing, 1 holds the breasts fully up against their hang, 2 is a push-up.
@@ -136,6 +137,8 @@ pub(crate) struct Entry {
     /// Whether the cloth goes straight from one breast to the other (`bridge`). `None`: as the rule says. The piece's own,
     /// as its size.
     bridge: Option<bool>,
+    /// The user's own share of the usual way a smaller size takes ([`Tune`]), the piece's own as its size. `None`: the usual.
+    tune: [Option<f32>; 8],
     /// `tightness` (`top_press`), which the menu has no slider for, and what this version does not know.
     more: serde_json::Map<String, serde_json::Value>,
 }
@@ -147,11 +150,11 @@ impl Entry {
 
     /// What belongs to the piece and not to the shape of the breasts, and nothing else.
     fn piece(&self) -> Self {
-        Self { size: self.size, bridge: self.bridge, ..Default::default() }
+        Self { size: self.size, bridge: self.bridge, tune: self.tune, ..Default::default() }
     }
 
     fn is_same_piece(&self, other: &Self) -> bool {
-        (self.size, self.bridge) == (other.size, other.bridge)
+        (self.size, self.bridge, self.tune) == (other.size, other.bridge, other.tune)
     }
 
     fn has_no_shape(&self) -> bool {
@@ -174,7 +177,7 @@ impl Entry {
             return support(v).map(|x| Self { support: Some(x), ..Default::default() });
         };
         let is_known =
-            |k: &str| ["support", "size", "bridge", "set", "preset", UP_DOWN, BACK_FORTH].contains(&k) || SLIDERS.contains(&k);
+            |k: &str| ["support", "size", "bridge", "set", "preset", UP_DOWN, BACK_FORTH].contains(&k) || TUNES.contains(&k) || SLIDERS.contains(&k);
         Some(Self {
             support: o.get("support").and_then(support),
             sliders: SLIDERS
@@ -193,6 +196,7 @@ impl Entry {
             preset: o.get("preset").and_then(|n| n.as_str()).map(str::to_owned),
             size: o.get("size").and_then(number).map(|x| x.clamp(TOP_SIZE_RANGE.0, TOP_SIZE_RANGE.1)),
             bridge: o.get("bridge").and_then(|b| b.as_bool()),
+            tune: std::array::from_fn(|k| o.get(TUNES[k]).and_then(number).map(|x| x.clamp(0.0, Tune::LIMITS[k]))),
             more: o.iter().filter(|(k, _)| !is_known(k)).map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
     }
@@ -209,6 +213,7 @@ impl Entry {
         all.extend(support.map(|x| ("support".to_owned(), x)));
         all.extend(self.size.map(|x| ("size".to_owned(), number(x))));
         all.extend(self.bridge.map(|b| ("bridge".to_owned(), b.into())));
+        all.extend(TUNES.iter().zip(self.tune).filter_map(|(k, x)| Some(((*k).to_owned(), number(x?)))));
         all.extend(self.preset.clone().map(|n| ("preset".to_owned(), n.into())));
         all.insert("set".to_owned(), self.set.into());
         all.into()
@@ -359,6 +364,29 @@ pub(crate) fn set_top_size(piece: &WornPiece, to: Option<f32>) {
 
 pub(crate) fn top_size_of(piece: &WornPiece) -> f32 {
     with_rt(|rt| entry_in(&rt.items, piece)?.size).unwrap_or(1.0)
+}
+
+/// Of the piece's tune, by the names in the file, in the order of [`Tune`]'s parts.
+pub(crate) const TUNES: [&str; 8] = ["neckline", "hem", "cups", "closeness", "front_hem", "loose", "longer", "bulge"];
+
+/// One part of the piece's tune (`k` of [`TUNES`]), `None` for the usual.
+pub(crate) fn set_tune(piece: &WornPiece, k: usize, to: Option<f32>) {
+    with_rt(|rt| {
+        let mut entry = entry_in(&rt.items, piece).cloned().unwrap_or_default();
+        entry.tune[k] = to;
+        rt.put(piece.item, entry);
+    });
+}
+
+pub(crate) fn tune_part_of(piece: &WornPiece, k: usize) -> f32 {
+    with_rt(|rt| entry_in(&rt.items, piece)?.tune[k]).unwrap_or(1.0)
+}
+
+/// What is set for this item, in whatever style.
+pub(crate) fn tune_of(item: u32) -> Tune {
+    let of = with_rt(|rt| rt.items.iter().filter(|(k, _)| k.0 == item).map(|(_, e)| e.tune).find(|t| *t != [None; 8]));
+    let (of, usual) = (of.unwrap_or_default(), Tune::default().parts());
+    Tune::of(std::array::from_fn(|k| of[k].unwrap_or(usual[k])))
 }
 
 /// The size set for this item, in whatever style: ogc-cloth shows it in that one.
